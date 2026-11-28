@@ -1413,6 +1413,30 @@ function empresaComboLabel(e){
   if(e.cnpj) partes.push(fmtCnpjCpf(e.cnpj));
   return partes.join(' · ');
 }
+// Produtor rural com várias "fazendas" cadastradas sob o MESMO CPF (ex.: ELOI ZATTA, 6 cadastros) —
+// cada uma concorre pelo mesmo certificado/Busca de XML na Sefaz, mas só UMA fica ativa (as outras
+// tomam "Consumo Indevido" se buscarem em paralelo). Em comboboxes que escolhem UMA empresa pra
+// analisar (ex.: Reforma Tributária), listar as 6 só confunde — esconde as fazendas-irmãs que não têm
+// a Busca de XML ativa, deixando só a que concentra as buscas (o backend já agrega o grupo inteiro na
+// análise quando ela é selecionada). Se nenhuma do grupo estiver ativa, mantém todas (não dá pra saber
+// qual é a concentradora) — e grupos de CNPJ (matriz/filial) nunca entram aqui.
+function filtrarEmpresasConcentradorasBusca(lista){
+  const porCpf = {};
+  for(const e of lista){
+    const d = String(e.cnpj||'').replace(/\D/g,'');
+    if(d.length!==11) continue;
+    (porCpf[d] = porCpf[d] || []).push(e);
+  }
+  const ocultarIds = new Set();
+  for(const grupo of Object.values(porCpf)){
+    if(grupo.length<2) continue;
+    const ativas = grupo.filter(e=>e.buscaXmlAtiva);
+    if(!ativas.length) continue;
+    const manterIds = new Set(ativas.map(e=>e.id));
+    for(const e of grupo) if(!manterIds.has(e.id)) ocultarIds.add(e.id);
+  }
+  return ocultarIds.size ? lista.filter(e=>!ocultarIds.has(e.id)) : lista;
+}
 // CPF/CNPJ guardados só com dígitos (importação do Domínio) aparecem com máscara: 000.000.000-00 ou 00.000.000/0000-00.
 // Valor que não tem 11 nem 14 dígitos volta como estava digitado.
 function fmtCnpjCpf(v){
@@ -11039,7 +11063,8 @@ async function pageReformaTributaria(){
   const painel = document.getElementById('rtPainel');
   let empresas = [];
   try{ empresas = await empresasAtivas(); }catch(e){ painel.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
-  setupComboSelect('rtEmpresaCombo', empresas.map(e=>({ id:e.id, label: empresaComboLabel(e) })), id=>{ RT_EMPRESA_ID = id ? Number(id) : null; carregar(); });
+  const empresasCombo = filtrarEmpresasConcentradorasBusca(empresas);
+  setupComboSelect('rtEmpresaCombo', empresasCombo.map(e=>({ id:e.id, label: empresaComboLabel(e) })), id=>{ RT_EMPRESA_ID = id ? Number(id) : null; carregar(); });
   if(RT_EMPRESA_ID){
     const e = empresas.find(x=>x.id===RT_EMPRESA_ID);
     if(e){ const root=document.getElementById('rtEmpresaCombo'); root.querySelector('.combo-input').value = empresaComboLabel(e); root.querySelector('.combo-value').value = e.id; }
@@ -11605,6 +11630,7 @@ function rtPainelHtml(d, urlPdf){
         <div class="rt-hero-kicker">⚖️ Auditoria da Reforma Tributária · Notas de ${S?'saída (emitidas pela empresa)':'entrada'}</div>
         <div class="rt-hero-nome">${esc(e.nome)} ${empresaMatrizFilialHtml(e.cnpj)}</div>
         <div class="rt-hero-sub">CNPJ ${esc(fmtCnpjCpf(e.cnpj||''))} · ${fmtDateIso(d.periodo.de)} a ${fmtDateIso(d.periodo.ate)} · ${rtNum(k.notas - (k.cte||0))} NF-e${k.cte?` · ${rtNum(k.cte)} CT-e`:''} · ${rtNum(k.itens)} itens auditados</div>
+        ${e.grupoCpf && e.grupoCpf.length ? `<div class="rt-hero-sub">📎 Mesmo CPF de ${e.grupoCpf.length} outro(s) cadastro(s) — a análise já inclui as notas de todos: ${e.grupoCpf.map(g=>esc(g.nome)).join(', ')}.</div>` : ''}
         ${k.resumosSemItens>0 ? `<div class="rt-hero-sub" style="color:#d08a1b;">⚠️ ${rtNum(k.resumosSemItens)} nota(s) do período chegaram só como resumo (sem itens) e ficaram fora da auditoria — a Sefaz não entrega o XML completo da nota emitida pela própria empresa. Cadastre a empresa no Extrato NFE pra vir completa.</div>` : ''}
       </div>
       <div class="row" style="gap:8px; flex-wrap:wrap;">
@@ -17681,7 +17707,7 @@ async function renderContratosPropostas(){
   }));
 }
 async function novaPropostaModal(){
-  const empresas = (await api('/empresas')).items.filter(e=>e.ativo);
+  const empresas = filtrarEmpresasConcentradorasBusca((await api('/empresas')).items.filter(e=>e.ativo));
   openModal(`
     <h3>Nova proposta · Reforma Tributária + Busca de XML</h3>
     <div class="field"><label>Cliente (empresa principal, que assina o contrato)</label>
@@ -17913,7 +17939,9 @@ async function renderPropostaEditor(id){
     catch(e){ toast(e.message,'err'); b.disabled=false; b.textContent='↻ Reanalisar notas'; }
   });
   document.getElementById('ppEditarEmpresas')?.addEventListener('click', async ()=>{
-    const todas = (await api('/empresas')).items.filter(e=>e.ativo);
+    // Fazenda-irmã do mesmo CPF (ver filtrarEmpresasConcentradorasBusca) fica fora da lista: a análise já
+    // soma o grupo inteiro quando a concentradora é marcada — incluir as duas contaria a mesma nota 2x.
+    const todas = filtrarEmpresasConcentradorasBusca((await api('/empresas')).items.filter(e=>e.ativo));
     const outras = todas.filter(e=>e.id!==P.empresaId).sort((a,b)=>a.nome.localeCompare(b.nome));
     const marcadas = P.empresasIds.filter(eid=>eid!==P.empresaId);
     openModal(`

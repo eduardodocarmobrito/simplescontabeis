@@ -5735,8 +5735,9 @@ app.get("/api/empresas", blockCliente, requirePermissao("empresas", "visualizar"
   const visiveis = empresasVisiveis(user);
   let rows = sqlite
     .prepare(
-      `SELECT e.*, c.opcao_simples_nacional as opcao_simples_nacional_nfse, c.regime_apuracao_sn as regime_apuracao_sn_nfse, c.percentual_total_tributos_sn as percentual_total_tributos_sn_nfse
-       FROM empresas e LEFT JOIN nfse_empresa_config c ON c.empresa_id = e.id ORDER BY e.nome`
+      `SELECT e.*, c.opcao_simples_nacional as opcao_simples_nacional_nfse, c.regime_apuracao_sn as regime_apuracao_sn_nfse, c.percentual_total_tributos_sn as percentual_total_tributos_sn_nfse,
+              bx.ativo as busca_xml_ativo
+       FROM empresas e LEFT JOIN nfse_empresa_config c ON c.empresa_id = e.id LEFT JOIN nfe_busca_config bx ON bx.empresa_id = e.id ORDER BY e.nome`
     )
     .all() as any[];
   if (visiveis !== null) rows = rows.filter((r) => visiveis.includes(r.id));
@@ -5768,6 +5769,7 @@ app.get("/api/empresas", blockCliente, requirePermissao("empresas", "visualizar"
       visivelRelatorios: !!r.visivel_relatorios,
       isentoAssinatura: !!r.isento_assinatura,
       buscaFgts: !!r.busca_fgts,
+      buscaXmlAtiva: !!r.busca_xml_ativo,
       fgtsUltimaBuscaEm: r.fgts_ultima_busca_em,
       fgtsUltimoErro: r.fgts_ultimo_erro,
       comparativoMovimentoDiario: !!r.comparativo_movimento_diario,
@@ -13426,6 +13428,22 @@ const REFORMA_RECO_SAIDA_PADRAO = "Corrigir a parametrização do IBS/CBS no emi
 // crédito presumido), salvo se optar pelo regime regular. Antes daqui todo produtor rural caía em "não toma
 // crédito" (achado 2026-11-25: produtor PF com dezenas de milhões em compras ficava fora da soma da proposta).
 const PRODUTOR_RURAL_LIMITE_RECEITA = 3_600_000;
+// Produtor rural PF às vezes tem várias "fazendas" cadastradas como empresas separadas, cada uma com
+// seu próprio empresa_id, todas sob o MESMO CPF (achado real, grupo ELOI ZATTA, 2026-11: 6 cadastros
+// com CPF 177.129.989-49, cada um com sua própria nfe_busca_config — mas a Sefaz bloqueia "Consumo
+// Indevido" quando várias buscam em paralelo com o mesmo certificado, então na prática só UMA fica
+// ativa). Pra não perder nem duplicar notas na auditoria, qualquer análise por CPF precisa somar os
+// empresa_id do grupo inteiro. Só agrupa CPF (11 dígitos) — CNPJ (14 dígitos, matriz/filial) já tem
+// um conceito próprio e separado em /api/propostas/empresas-grupo (raiz de 8 dígitos), não se mistura
+// com este aqui.
+function reformaEmpresasGrupoCpf(escritorioId: number, empresaId: number): number[] {
+  const emp = sqlite.prepare(`SELECT cnpj FROM empresas WHERE id = ? AND escritorio_id = ?`).get(empresaId, escritorioId) as any;
+  const doc = String(emp?.cnpj || "").replace(/\D/g, "");
+  if (doc.length !== 11) return [empresaId];
+  const todas = sqlite.prepare(`SELECT id, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[];
+  const ids = todas.filter((e) => String(e.cnpj || "").replace(/\D/g, "") === doc).map((e) => e.id);
+  return ids.includes(empresaId) ? ids : [empresaId];
+}
 function produtorRuralContribuinte(escritorioId: number, empresaId: number): { contribuinte: boolean; origem: "opcao_sim" | "opcao_nao" | "receita_dominio" | "receita_notas" | "compras" | "abaixo"; estimado: boolean; motivo: string } {
   const brl = (v: number) => "R$ " + (v / 1e6).toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " mi";
   let opcao = "auto";
@@ -13446,7 +13464,22 @@ function produtorRuralContribuinte(escritorioId: number, empresaId: number): { c
   const canc = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%')`;
   const emp = sqlite.prepare(`SELECT REPLACE(REPLACE(REPLACE(cnpj,'.',''),'/',''),'-','') AS doc FROM empresas WHERE id = ?`).get(empresaId) as any;
   const doc = emp?.doc || "";
-  const soma = (cond: string) => Number((sqlite.prepare(`SELECT SUM(COALESCE(d.valor_total,0)) AS v FROM nfe_documentos d WHERE d.escritorio_id = ? AND d.empresa_id = ? AND d.tipo IN ('nfe','nfce') AND ${cond} AND substr(d.data_emissao,1,10) BETWEEN ? AND ? AND NOT ${canc}`).get(escritorioId, empresaId, doc, iso(de), iso(ate)) as any)?.v) || 0;
+  const grupoIds = reformaEmpresasGrupoCpf(escritorioId, empresaId);
+  const grupoPh = grupoIds.map(() => "?").join(",");
+  // Mesma nota pode ter sido baixada sob mais de um empresa_id do grupo (busca em paralelo nas várias
+  // "fazendas" do mesmo CPF) — DISTINCT por chave_acesso evita somar a mesma compra/venda duas vezes.
+  const soma = (cond: string) =>
+    Number(
+      (sqlite
+        .prepare(
+          `SELECT SUM(valor_total) AS v FROM (
+             SELECT DISTINCT COALESCE(d.chave_acesso, 'ID:' || d.id) AS k, d.valor_total
+             FROM nfe_documentos d WHERE d.escritorio_id = ? AND d.empresa_id IN (${grupoPh}) AND d.tipo IN ('nfe','nfce') AND ${cond}
+               AND substr(d.data_emissao,1,10) BETWEEN ? AND ? AND NOT ${canc}
+           )`
+        )
+        .get(escritorioId, ...grupoIds, doc, iso(de), iso(ate)) as any)?.v
+    ) || 0;
   // 2) Notas emitidas por ele: só CONFIRMA (vendas de produtor costumam faltar — nota avulsa/emitida pelo comprador).
   const vendas = soma(`d.emitente_cnpj = ?`);
   if (vendas >= PRODUTOR_RURAL_LIMITE_RECEITA) return { contribuinte: true, origem: "receita_notas", estimado: false, motivo: `contribuinte do IBS/CBS: vendas de ${brl(vendas)} nos últimos 12 meses, acima de R$ 3,6 mi (LC 214, art. 164)` };
@@ -13472,14 +13505,30 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const tomaCredito = regime === "lucro_real" || regime === "lucro_presumido" || !!produtor?.contribuinte;
   const emitExpr = `d.emitente_cnpj = REPLACE(REPLACE(REPLACE(e.cnpj,'.',''),'/',''),'-','')`;
   const canceladaExpr = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  // Produtor rural com várias "fazendas" do mesmo CPF (ver reformaEmpresasGrupoCpf): a auditoria junta
+  // as notas do grupo inteiro, não só do empresa_id escolhido — senão perde o que foi baixado só sob
+  // uma fazenda irmã. Dedup por chave_acesso (preferindo o XML mais completo entre duplicatas) evita
+  // contar a mesma NF-e duas vezes quando mais de uma fazenda baixou a mesma nota.
+  const gruposIds = reformaEmpresasGrupoCpf(escritorioId, empresaId);
+  const gruposPh = gruposIds.map(() => "?").join(",");
+  const filtroEmpresa = `d.empresa_id IN (${gruposPh})`;
   const docs = sqlite
     .prepare(
-      `SELECT d.id, d.xml FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
-       WHERE d.escritorio_id = ? AND d.empresa_id = ? AND (d.tipo IN ('nfe','nfce') OR (d.tipo = 'cte' AND ${saida ? "1" : "0"})) AND ${saida ? "" : "NOT"} (${emitExpr})
-         AND substr(d.data_emissao,1,10) >= ? AND substr(d.data_emissao,1,10) <= ? AND NOT ${canceladaExpr}
-       ORDER BY d.data_emissao LIMIT 6000`
+      gruposIds.length > 1
+        ? `WITH candidatos AS (
+             SELECT d.id, d.xml, d.data_emissao,
+               ROW_NUMBER() OVER (PARTITION BY COALESCE(d.chave_acesso,'ID:'||d.id) ORDER BY length(d.xml) DESC, d.id DESC) AS rn
+             FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
+             WHERE d.escritorio_id = ? AND ${filtroEmpresa} AND (d.tipo IN ('nfe','nfce') OR (d.tipo = 'cte' AND ${saida ? "1" : "0"})) AND ${saida ? "" : "NOT"} (${emitExpr})
+               AND substr(d.data_emissao,1,10) >= ? AND substr(d.data_emissao,1,10) <= ? AND NOT ${canceladaExpr}
+           )
+           SELECT id, xml FROM candidatos WHERE rn = 1 ORDER BY data_emissao LIMIT 6000`
+        : `SELECT d.id, d.xml FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
+           WHERE d.escritorio_id = ? AND ${filtroEmpresa} AND (d.tipo IN ('nfe','nfce') OR (d.tipo = 'cte' AND ${saida ? "1" : "0"})) AND ${saida ? "" : "NOT"} (${emitExpr})
+             AND substr(d.data_emissao,1,10) >= ? AND substr(d.data_emissao,1,10) <= ? AND NOT ${canceladaExpr}
+           ORDER BY d.data_emissao LIMIT 6000`
     )
-    .all(escritorioId, empresaId, de, ate) as any[];
+    .all(escritorioId, ...gruposIds, de, ate) as any[];
   let notas = docs.map((d) => reformaAuditoria.lerNotaReforma(d.id, d.xml)).filter(Boolean) as reformaAuditoria.NotaRT[];
   // Nota de ENTRADA (tpNF=0, ex.: CFOP 1101 "Compra para industrialização") emitida por OUTRA empresa com
   // a nossa como <dest> não é uma compra nossa — é o inverso: quem emite é o COMPRADOR (ex.: frigorífico) e
@@ -13638,7 +13687,13 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const perda2027 = Math.max(0, r2(ref27 - aprov27));
   return {
     direcao,
-    empresa: { id: empresa.id, nome: empresa.nome, cnpj: empresa.cnpj, regime, regimeLabel: REGIME_CLIENTE_LABEL[regime] || regime, tomaCredito, tomaCreditoMotivo: produtor?.motivo || null, tomaCreditoEstimado: !!produtor?.estimado, nfseHabilitado: !!empresa.nfse_habilitado },
+    empresa: {
+      id: empresa.id, nome: empresa.nome, cnpj: empresa.cnpj, regime, regimeLabel: REGIME_CLIENTE_LABEL[regime] || regime,
+      tomaCredito, tomaCreditoMotivo: produtor?.motivo || null, tomaCreditoEstimado: !!produtor?.estimado, nfseHabilitado: !!empresa.nfse_habilitado,
+      grupoCpf: gruposIds.length > 1
+        ? (sqlite.prepare(`SELECT id, nome FROM empresas WHERE id IN (${gruposPh})`).all(...gruposIds) as any[]).filter((g) => g.id !== empresaId)
+        : null,
+    },
     periodo: { de, ate, meses },
     fontes: {
       tabela: reformaAuditoria.VERSAO_TABELAS.cClassTrib,
@@ -13669,10 +13724,10 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       // (achado 2026-11-25: "Mês atual" com 1 nota parecia que a auditoria não lia as notas da Busca de XML).
       foraDoPeriodo: (() => {
         const r = sqlite.prepare(
-          `SELECT COUNT(*) n, MIN(substr(d.data_emissao,1,10)) de, MAX(substr(d.data_emissao,1,10)) ate FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
-            WHERE d.escritorio_id = ? AND d.empresa_id = ? AND d.tipo IN ('nfe','nfce') AND ${saida ? "" : "NOT"} (${emitExpr})
+          `SELECT COUNT(DISTINCT COALESCE(d.chave_acesso,'ID:'||d.id)) n, MIN(substr(d.data_emissao,1,10)) de, MAX(substr(d.data_emissao,1,10)) ate FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
+            WHERE d.escritorio_id = ? AND ${filtroEmpresa} AND d.tipo IN ('nfe','nfce') AND ${saida ? "" : "NOT"} (${emitExpr})
               AND substr(d.data_emissao,1,10) >= date('now','-12 months') AND (substr(d.data_emissao,1,10) < ? OR substr(d.data_emissao,1,10) > ?)`
-        ).get(escritorioId, empresaId, de, ate) as any;
+        ).get(escritorioId, ...gruposIds, de, ate) as any;
         return r?.n ? { notas: r.n, de: r.de, ate: r.ate } : null;
       })(),
     },
