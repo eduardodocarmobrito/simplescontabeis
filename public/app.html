@@ -4190,8 +4190,8 @@ function cardDetalheModal(c){
       } else if(tipo==='sefa_debitos'){
         const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
         const fmtD = iso => iso ? iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4) : '—';
-        const nomeConta = d => ({126:'Dívida ativa ICMS', 129:'Dívida ativa não tributária', 135:'IPVA'})[d.codigoImposto]
-          || (String(d.conta||'Débito').charAt(0)+String(d.conta||'Débito').slice(1).toLowerCase()).replace(/\b(icms|ipva|ipi|iss|cda)\b/gi, m=>m.toUpperCase()).replace(/\bdivida\b/gi, 'dívida').replace(/^./, m=>m.toUpperCase());
+        const nomeConta = d => ({126:'Dívida ativa ICMS', 129:'Dívida ativa não tributária', 132:'AINF — ICMS', 135:'IPVA'})[d.codigoImposto]
+          || (String(d.conta||'Débito').charAt(0)+String(d.conta||'Débito').slice(1).toLowerCase()).replace(/\b(icms|ipva|ipi|iss|cda|ainf)\b/gi, m=>m.toUpperCase()).replace(/\bdivida\b/gi, 'dívida').replace(/^./, m=>m.toUpperCase());
         const podeConsultar = can('dashboard','visualizar');
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Débitos em aberto na SEFA</th><th style="text-align:right;">Vencido (atualizado)</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
           ${items.map(i=>`<tr><td><b>${esc(i.empresaNome)}</b></td>
