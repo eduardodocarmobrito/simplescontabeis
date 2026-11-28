@@ -195,6 +195,9 @@
   }
   .nfeEmpresaRow:hover{background:var(--paper); border-radius:6px;}
   .tag{display:inline-block; padding:2px 9px; border-radius:20px; font-size:11px; font-weight:600;}
+  /* Detalhe dos cards do Início: cabeçalho, etiquetas e colunas curtas (valor, data, botão — marcadas
+     com .cd-nw) nunca quebram linha; só as colunas de texto longo ou de lista de etiquetas se ajustam. */
+  #cardDetalheBody table.data-table th, #cardDetalheBody .tag, #cardDetalheBody .cd-nw{white-space:nowrap;}
   .tag.ok{background:var(--accent-pale); color:var(--accent-deep);}
   .tag.warn{background:#F5E7D0; color:var(--amber);}
   .tag.bad{background:#F6E6E3; color:var(--debit);}
@@ -4047,7 +4050,7 @@ function cardDetalheModal(c){
           ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td>
             <td>${i.competencias.map(c=>`<span class="tag ${c.diasAtraso>30?'bad':'warn'}" style="margin:2px 6px 2px 0; display:inline-block; white-space:nowrap; font-size:11px;" title="${c.numeroDas?'Último DAS gerado: '+esc(c.numeroDas):''}">${esc(c.competencia)} · venceu em ${fmtD(c.vencimento)} · ${c.diasAtraso} dia(s) em atraso</span>`).join('')}</td>
             <td style="white-space:nowrap;">${i.verificadoEm?fmtDateHora(i.verificadoEm):'—'}${i.ultimoErro?`<div style="font-size:11px; color:var(--debit);" title="${esc(i.ultimoErro)}">falhou na última tentativa</div>`:''}</td>
-            <td style="text-align:right;"><button class="btn small das-np-verif" data-emp="${i.empresaId}">Verificar agora</button></td></tr>`).join('')}
+            <td class="cd-nw" style="text-align:right;"><button class="btn small das-np-verif" data-emp="${i.empresaId}">Verificar agora</button></td></tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Consulta na Receita (PGDAS-D, coluna "Pago" do e-CAC) uma vez por mês, todo dia 23 — ou em "Executar agora". Pagamento feito hoje pode levar até ${2} dias pra aparecer. Só entram DAS já vencidos (o do mês corrente só aparece depois do vencimento, dia 20); competências em parcelamento não entram. Vermelho = mais de 30 dias em atraso; laranja = até 30 dias.</div>`;
         box.querySelectorAll('.das-np-verif').forEach(b=>b.addEventListener('click', async ()=>{
@@ -4060,7 +4063,7 @@ function cardDetalheModal(c){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Débitos na PGFN</th><th style="text-align:right;">Total consolidado</th></tr></thead><tbody>
           ${items.map(i=>`<tr class="linha-clicavel" data-empresa="${i.empresaId}" style="cursor:pointer;" title="Ver detalhe na empresa"><td>${esc(i.empresaNome)}</td>
             <td>${(i.debitos||[]).length?i.debitos.map(d=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block; white-space:nowrap; font-size:11px;">${esc(d.receita)} · venc. ${esc(d.vencimento||'—')} · ${esc(d.situacao)}</span>`).join(''):'<span class="tag warn" style="white-space:nowrap;">Parcelamento/omissão — ver detalhe</span>'}</td>
-            <td style="text-align:right;"><b>${fmtBRL(i.totalConsolidado)}</b></td></tr>`).join('')}
+            <td class="cd-nw" style="text-align:right;"><b>${fmtBRL(i.totalConsolidado)}</b></td></tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Lido do Relatório de Situação Fiscal (SITFIS), que é integrado Receita Federal + PGFN. Clique numa linha pra ver o detalhe completo na empresa.</div>`;
         box.querySelectorAll('.linha-clicavel').forEach(tr=>tr.addEventListener('click', ()=>{
@@ -4074,7 +4077,7 @@ function cardDetalheModal(c){
           ${items.map(i=>`<tr class="linha-clicavel" data-empresa="${i.empresaId}" style="cursor:pointer;" title="Ver detalhe na empresa">
             <td><b>${esc(i.empresaNome)}</b></td>
             <td>${i.debitos.map(d=>`<div style="white-space:nowrap;"><span class="tag bad" style="margin:2px 4px 2px 0; display:inline-block; font-size:11px;">${esc(d.receita)}</span><span style="font-size:11.5px; color:var(--ink-soft);">PA ${esc(d.periodo||'—')} · venc. ${esc(d.vencimento||'—')}</span></div>`).join('')}</td>
-            <td style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(i.totalMaed)}</td></tr>`).join('')}
+            <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(i.totalMaed)}</td></tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">MAED = Multa por Atraso na Entrega de Declaração (PGDAS-D). Lido do Relatório de Situação Fiscal. Clique numa empresa para ver o detalhe completo.</div>`;
         box.querySelectorAll('.linha-clicavel').forEach(tr=>tr.addEventListener('click', ()=>{
@@ -4084,7 +4087,7 @@ function cardDetalheModal(c){
         }));
       } else if(tipo==='situacao_fiscal'){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Alerta</th><th></th></tr></thead><tbody>
-          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.alerta)}</td><td style="text-align:right;">${i.docId?`<a class="btn small" href="/api/integracontador/documentos/${i.docId}/pdf" target="_blank" rel="noopener">Baixar Situação Fiscal</a>`:''}</td></tr>`).join('')}
+          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.alerta)}</td><td class="cd-nw" style="text-align:right;">${i.docId?`<a class="btn small" href="/api/integracontador/documentos/${i.docId}/pdf" target="_blank" rel="noopener">Baixar Situação Fiscal</a>`:''}</td></tr>`).join('')}
         </tbody></table>`;
       } else if(tipo==='caixapostal_nao_lida'){
         const podeVisto = can('dashboard','visualizar');
@@ -4095,7 +4098,7 @@ function cardDetalheModal(c){
             ${podeVisto?`<button class="btn small regVisto" data-empresa="${r.empresaId||''}" data-doc="${esc(r.documento||'')}" data-noclick="1">✓ Visto</button>`:''}
           </div>`;
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Não lidas</th><th>Assuntos recentes</th></tr></thead><tbody>
-          ${items.map(i=>`<tr class="${i.quantidade?'linha-clicavel':''}" data-empresa="${i.empresaId||''}" style="${i.quantidade?'cursor:pointer;':''}"><td>${esc(i.empresaNome)}</td><td>${i.quantidade?i.quantidade:'—'}${i.regularize?` <span class="mut" style="font-size:11px;">+${i.regularize.quantidade} PGFN</span>`:''}</td><td>${i.mensagens.map(m=>esc(m.assunto||'(sem assunto)')).join(', ')}${i.regularize?(i.mensagens.length?'<div style="height:6px"></div>':'')+regHtml(i.regularize):''}</td></tr>`).join('')}
+          ${items.map(i=>`<tr class="${i.quantidade?'linha-clicavel':''}" data-empresa="${i.empresaId||''}" style="${i.quantidade?'cursor:pointer;':''}"><td>${esc(i.empresaNome)}</td><td class="cd-nw">${i.quantidade?i.quantidade:'—'}${i.regularize?` <span class="mut" style="font-size:11px;">+${i.regularize.quantidade} PGFN</span>`:''}</td><td>${i.mensagens.map(m=>esc(m.assunto||'(sem assunto)')).join(', ')}${i.regularize?(i.mensagens.length?'<div style="height:6px"></div>':'')+regHtml(i.regularize):''}</td></tr>`).join('')}
         </tbody></table>`;
         box.querySelectorAll('[data-noclick]').forEach(el=>el.addEventListener('click', ev=>ev.stopPropagation()));
         box.querySelectorAll('.regVisto').forEach(b=>b.addEventListener('click', async ()=>{
@@ -4113,11 +4116,11 @@ function cardDetalheModal(c){
         }));
       } else if(tipo==='checklist_atraso' || tipo==='solicitacao_atraso'){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Modelo</th><th>Competência</th><th>Prazo</th><th>Itens faltando</th></tr></thead><tbody>
-          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.templateNome)}</td><td>${esc(i.competencia)}${i.manual?' <span class="tag warn" style="font-size:10px; margin-left:4px;">cobrança manual</span>':''}</td><td>${i.manual?'<span style="color:var(--ink-soft);">—</span>':'Dia '+i.prazoDia}</td><td>${i.itensFaltando.map(esc).join(', ')}</td></tr>`).join('')}
+          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.templateNome)}</td><td class="cd-nw">${esc(i.competencia)}${i.manual?' <span class="tag warn" style="font-size:10px; margin-left:4px;">cobrança manual</span>':''}</td><td class="cd-nw">${i.manual?'<span style="color:var(--ink-soft);">—</span>':'Dia '+i.prazoDia}</td><td>${i.itensFaltando.map(esc).join(', ')}</td></tr>`).join('')}
         </tbody></table>`;
       } else if(tipo==='solicitacoes_pendentes'){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Modelo</th><th>Competência</th><th>Solicitado em</th></tr></thead><tbody>
-          ${items.map(i=>`<tr class="linha-clicavel" data-atribuicao="${i.atribuicaoId}" data-periodo="${i.periodoId}" style="cursor:pointer;"><td>${esc(i.empresaNome)}</td><td>${esc(i.templateNome)}</td><td>${i.mes?String(i.mes).padStart(2,'0')+'/'+i.ano:esc(i.rotulo||String(i.ano))}</td><td>${fmtDateHora(i.solicitadoEm)}</td></tr>`).join('')}
+          ${items.map(i=>`<tr class="linha-clicavel" data-atribuicao="${i.atribuicaoId}" data-periodo="${i.periodoId}" style="cursor:pointer;"><td>${esc(i.empresaNome)}</td><td>${esc(i.templateNome)}</td><td class="cd-nw">${i.mes?String(i.mes).padStart(2,'0')+'/'+i.ano:esc(i.rotulo||String(i.ano))}</td><td class="cd-nw">${fmtDateHora(i.solicitadoEm)}</td></tr>`).join('')}
         </tbody></table>`;
         box.querySelectorAll('.linha-clicavel').forEach(tr=>tr.addEventListener('click', async ()=>{
           closeModal();
@@ -4142,7 +4145,7 @@ function cardDetalheModal(c){
       } else if(tipo==='efd_omisso'){
         const podeLimpar = can('dashboard','visualizar');
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Insc. Estadual</th><th>Competências omissas</th><th>Importado</th>${podeLimpar?'<th></th>':''}</tr></thead><tbody>
-          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.inscricao||'—')}</td><td>${i.competencias.map(comp=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block;">${esc(comp)}</span>`).join('')}</td><td style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td>${podeLimpar?`<td style="text-align:right;"><a href="#" class="efd-limpar" data-emp="${i.empresaId}" data-nome="${esc(i.empresaNome)}" title="Remover da lista — a empresa regularizou o EFD" style="text-decoration:none; color:var(--debit); font-weight:700;">✕</a></td>`:''}</tr>`).join('')}
+          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td>${i.competencias.map(comp=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block;">${esc(comp)}</span>`).join('')}</td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td>${podeLimpar?`<td style="text-align:right;"><a href="#" class="efd-limpar" data-emp="${i.empresaId}" data-nome="${esc(i.empresaNome)}" title="Remover da lista — a empresa regularizou o EFD" style="text-decoration:none; color:var(--debit); font-weight:700;">✕</a></td>`:''}</tr>`).join('')}
         </tbody></table>${podeLimpar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Clique no <b>✕</b> quando a empresa regularizar — ou apenas reimporte a Consulta SEFA atualizada (ela substitui a lista da empresa).</div>':''}`;
         if(podeLimpar) box.querySelectorAll('.efd-limpar').forEach(a=>a.addEventListener('click', async (ev)=>{
           ev.preventDefault();
@@ -4198,7 +4201,7 @@ function cardDetalheModal(c){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>${colIE}</th><th>Certidão</th><th>Válida até</th><th>Alerta</th><th>Importado</th></tr></thead><tbody>
           ${items.map(i=>{
             const tag = i.comDebito?'bad':(i.vencida?'bad':'warn');
-            return `<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.inscricao||'—')}</td><td>${esc(tipoLabel[i.tipo]||i.tipo||'—')}</td><td style="font-size:12px;">${i.validade?fmtDateIso(i.validade):'—'}</td><td><span class="tag ${tag}">${esc(i.alerta)}</span></td><td style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td></tr>`;
+            return `<tr><td>${esc(i.empresaNome)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td class="cd-nw">${esc(tipoLabel[i.tipo]||i.tipo||'—')}</td><td class="cd-nw" style="font-size:12px;">${i.validade?fmtDateIso(i.validade):'—'}</td><td><span class="tag ${tag}">${esc(i.alerta)}</span></td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td></tr>`;
           }).join('')}
         </tbody></table>${podeEditar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Reimporte a certidão atualizada (substitui a da empresa) ou consulte uma empresa específica na <b>edição da empresa › aba Configurações</b>.</div>':''}`;
       } else {
