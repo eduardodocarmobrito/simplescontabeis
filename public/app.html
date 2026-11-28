@@ -198,6 +198,8 @@
   /* Detalhe dos cards do Início: cabeçalho, etiquetas e colunas curtas (valor, data, botão — marcadas
      com .cd-nw) nunca quebram linha; só as colunas de texto longo ou de lista de etiquetas se ajustam. */
   #cardDetalheBody table.data-table th, #cardDetalheBody .tag, #cardDetalheBody .cd-nw{white-space:nowrap;}
+  /* Mesma regra na tabela do Financeiro › Assinaturas. */
+  #assTabela th, #assTabela .tag, #assTabela .btn, #assTabela .cd-nw{white-space:nowrap;}
   .tag.ok{background:var(--accent-pale); color:var(--accent-deep);}
   .tag.warn{background:#F5E7D0; color:var(--amber);}
   .tag.bad{background:#F6E6E3; color:var(--debit);}
@@ -17049,6 +17051,7 @@ async function pageFinanceiro(){
       <div class="tab" data-tab="relatorios">Relatórios</div>
       <div class="tab" data-tab="cadastro">Cadastro</div>
       <div class="tab" data-tab="robo-boletos">Configuração envio de boletos</div>
+      ${STATE.user.perfil==='Administrador'?'<div class="tab" data-tab="assinaturas">Assinaturas</div>':''}
     </div>
     <div id="finContent"></div>
   `;
@@ -17059,6 +17062,7 @@ function renderFinTabs(){
   main().querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.tab===FIN_TAB));
   if(FIN_TAB==='honorarios') renderHonorarios();
   else if(FIN_TAB==='robo-boletos') renderHonorariosRobo();
+  else if(FIN_TAB==='assinaturas' && STATE.user.perfil==='Administrador') renderAssinaturas();
   else if(FIN_TAB==='receber'||FIN_TAB==='pagar'||FIN_TAB==='adiantamentos'||FIN_TAB==='contas'||FIN_TAB==='conciliacao'||FIN_TAB==='naturezas'||FIN_TAB==='relatorios'||FIN_TAB==='cadastro') renderFinEmpresaScoped(FIN_TAB);
   else renderLancamentos();
 }
@@ -17215,6 +17219,254 @@ async function renderLancamentos(){
     carregar();
   });
   carregar();
+}
+// ---- Financeiro › Assinaturas: o que o escritório PAGA pra operar (integrações por consumo, hospedagem,
+// CRM…), com saldo/consumo quando o fornecedor informa, boleto anexado e a conferência do pagamento a
+// cada mês — a linha de conferência existe pra todo serviço, tenha ou não boleto automático. ----
+const ASSIN_TIPOS = { mensal:'Mensal', consumo:'Por consumo', pre_pago:'Pré-pago (saldo)', anual:'Anual' };
+const ASSIN_MESES = ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+let ASSIN_COMP = null, ASSIN_SEQ = 0;
+async function renderAssinaturas(){
+  const podePostar = true, podeEditar = true; // a aba inteira é só do Administrador (ver assinaturasSoAdmin no servidor)
+  const box = document.getElementById('finContent');
+  if(!ASSIN_COMP){ const h = new Date(); ASSIN_COMP = h.getFullYear()+'-'+String(h.getMonth()+1).padStart(2,'0'); }
+  box.innerHTML = `
+    <div class="row" style="margin-bottom:10px; align-items:flex-end;">
+      <div class="field" style="margin-bottom:0;"><label>Competência</label>${monthInputHtml('assComp', ASSIN_COMP, 'max-width:200px;')}</div>
+      ${podePostar?`<button class="btn primary" id="assNovo">+ Novo serviço</button>`:''}
+    </div>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Tudo o que o escritório paga pra operar, num lugar só. Saldo, consumo e renovação aparecem sozinhos onde o fornecedor informa; o boleto ou a fatura você anexa aqui, e a conferência do pagamento é marcada mês a mês.</p>
+    <div id="assSugestoes"></div>
+    <div class="kpi-grid" id="assResumo"></div>
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table" id="assTabela">
+        <thead><tr><th>Serviço</th><th>Cobrança</th><th>Saldo / consumo</th><th style="text-align:right;">Valor do mês</th><th>Boleto / fatura</th><th>Conferência do mês</th><th></th></tr></thead>
+        <tbody id="assBody"><tr><td colspan="7"><div class="empty-state">Carregando…</div></td></tr></tbody>
+      </table>
+    </div>
+  `;
+  const dm = iso => iso ? iso.slice(8,10)+'/'+iso.slice(5,7) : '';
+  async function carregar(){
+    const seq = ++ASSIN_SEQ;
+    const comp = ASSIN_COMP;
+    let d;
+    try{ d = await api('/financeiro/assinaturas?competencia='+comp); }
+    catch(e){ document.getElementById('assBody').innerHTML = `<tr><td colspan="7"><div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div></td></tr>`; return; }
+    if(seq!==ASSIN_SEQ || !document.getElementById('assBody')) return;
+    const nomeMes = ASSIN_MESES[Number(comp.slice(5,7))-1];
+    const r = d.resumo;
+    document.getElementById('assResumo').innerHTML = `
+      <div class="kpi"><div class="eyebrow">Previsto no mês</div><div class="val">${fmtMoney(r.previsto)}</div><div class="sub">${r.total} serviço(s)</div></div>
+      <div class="kpi"><div class="eyebrow">Pago e conferido</div><div class="val">${fmtMoney(r.pago)}</div><div class="sub">${r.pagos} de ${r.total}</div></div>
+      <div class="kpi"><div class="eyebrow">A conferir</div><div class="val">${r.aConferir}</div><div class="sub">ainda no prazo</div></div>
+      <div class="kpi"><div class="eyebrow">Em atraso</div><div class="val" style="${r.atrasados?'color:var(--debit);':''}">${r.atrasados}</div><div class="sub">sem conferência depois do vencimento</div></div>
+    `;
+    const sug = document.getElementById('assSugestoes');
+    sug.innerHTML = (podePostar && d.sugestoes.length) ? `<div class="card" style="margin-bottom:14px; padding:12px 16px;">
+        <div style="font-size:12.5px; margin-bottom:8px;">Integrações em uso que ainda não estão na lista:</div>
+        <div class="row" style="gap:8px; flex-wrap:wrap;">${d.sugestoes.map(x=>`<button class="btn small" data-sug="${esc(x.chave)}" title="${esc(x.finalidade)}">+ ${esc(x.nome)}</button>`).join('')}</div>
+      </div>` : '';
+    sug.querySelectorAll('[data-sug]').forEach(b=>b.addEventListener('click', async ()=>{
+      try{ await api('/financeiro/assinaturas', { method:'POST', body:{ integracao: b.dataset.sug } }); toast('Serviço adicionado.','ok'); carregar(); }
+      catch(e){ toast(e.message,'err'); }
+    }));
+    const cobrancaHtml = i=>{
+      const venc = i.tipoCobranca==='anual'
+        ? (i.diaVencimento ? `vence dia ${i.diaVencimento}${i.mesVencimento?' de '+ASSIN_MESES[i.mesVencimento-1]:''}` : 'sem dia fixo')
+        : i.tipoCobranca==='pre_pago' ? 'recarrega quando o saldo baixar'
+        : (i.diaVencimento ? `vence dia ${i.diaVencimento}` : 'sem dia fixo');
+      return `<div class="cd-nw">${esc(ASSIN_TIPOS[i.tipoCobranca]||i.tipoCobranca)}</div><div style="font-size:11.5px; color:var(--ink-soft);">${venc}</div>`;
+    };
+    const consumoHtml = i=>{
+      const partes = [];
+      if(i.consumo){
+        const c = i.consumo, pc = c.porCategoria||{};
+        if(c.estimado){
+          // SERPRO: ciclo de faturamento (dia 21 a dia 20) e só o que ele cobra — ver assinaturaConsumoNoMes.
+          const rot = { Consultar:['consulta','consultas'], Emitir:['emissão','emissões'], Declarar:['declaração','declarações'] };
+          const det = Object.keys(rot).filter(k=>pc[k]).map(k=>`${pc[k]} ${rot[k][pc[k]===1?0:1]}`).join(', ');
+          partes.push(`<div><b>${c.chamadas}</b> requisição(ões) cobrada(s) no ciclo</div><div style="font-size:11.5px; color:var(--ink-soft);">${dm(c.de)} a ${dm(c.ate)}${det?' · '+det:''}</div>`);
+        } else {
+          partes.push(`<div><b>${c.chamadas}</b> consulta(s) pelo sistema em ${nomeMes}</div>`);
+        }
+        if(c.semRegistro) partes.push(`<div style="font-size:11px; color:var(--ink-soft);">O sistema só passou a registrar as chamadas em ${dm(d.consumoInicio)} — esse período não tem contagem.</div>`);
+        else if(c.incompletoDesde) partes.push(`<div style="font-size:11px; color:var(--ink-soft);">Contagem parcial: o registro começou em ${dm(c.incompletoDesde)}.</div>`);
+      }
+      if(i.aoVivo) partes.push(`<div class="ass-vivo" data-vivo="${i.id}" style="font-size:12.5px;"><span style="color:var(--ink-soft);">Consultando o fornecedor…</span></div>`);
+      else if(i.integracao==='hostinger' && !i.temToken && podeEditar) partes.push(`<div><a href="#" data-act="editar" style="font-size:12px;">Cadastrar o token da API pra ver a renovação</a></div>`);
+      return partes.join('<div style="height:4px;"></div>') || '<span style="color:var(--ink-soft);">—</span>';
+    };
+    const valorHtml = i=>{
+      if(i.mes.valor!=null) return `<b>${fmtMoney(i.mes.valor)}</b>`;
+      if(i.valorPrevisto!=null) return `${fmtMoney(i.valorPrevisto)}<div style="font-size:11px; color:var(--ink-soft);">previsto</div>`;
+      if(i.consumo && i.consumo.custo>0) return `≈ ${fmtMoney(i.consumo.custo)}<div style="font-size:11px; color:var(--ink-soft);">${i.consumo.estimado?'estimativa pela tabela':'pelo consumo'}</div>`;
+      return '<span style="color:var(--ink-soft);">—</span>';
+    };
+    const boletoHtml = i=>{
+      const base = `/api/financeiro/assinaturas/${i.id}/meses/${comp}/boleto`;
+      const anexar = podeEditar ? `<label class="btn small" style="cursor:pointer;">${i.mes.temBoleto?'Trocar':'Anexar'}<input type="file" accept="application/pdf" data-boleto="${i.id}" style="display:none;"></label>` : '';
+      return `<div class="row" style="gap:4px; flex-wrap:wrap;">${i.mes.temBoleto?`<a class="btn small" href="${base}" target="_blank" rel="noopener" title="${esc(i.mes.boletoNome||'')}">Ver</a>`:''}${anexar}${i.mes.temBoleto&&podeEditar?`<button class="btn small" data-act="tirar-boleto" title="Remover o arquivo anexado">✕</button>`:''}</div>
+        ${i.mes.temBoleto?'':`<div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Sem boleto aqui — confira o pagamento no fornecedor</div>`}`;
+    };
+    const conferenciaHtml = i=>{
+      const s = i.situacao;
+      const sub = t => t ? `<div style="font-size:11px; color:var(--ink-soft); margin-top:3px;">${t}</div>` : '';
+      let tag;
+      if(s==='pago') tag = `<span class="tag ok">Pago · conferido ${dm(String(i.mes.conferidoEm||'').slice(0,10))}</span>${sub([i.mes.conferidoPor?'por '+esc(i.mes.conferidoPor):'', esc(i.mes.observacao||'')].filter(Boolean).join(' · '))}`;
+      else if(s==='a_vencer') tag = `<span class="tag warn">A conferir</span>${sub('vence '+dm(i.vencimento))}`;
+      else if(s==='vencido') tag = `<span class="tag bad">Sem conferência</span>${sub('venceu '+dm(i.vencimento))}`;
+      else if(s==='a_conferir') tag = `<span class="tag warn">A conferir</span>${sub('neste mês')}`;
+      else if(s==='nao_conferido') tag = `<span class="tag bad">Não conferido</span>`;
+      else tag = `<span class="tag muted">Não vence neste mês</span>`;
+      const botao = !podeEditar || s==='fora_do_mes' ? '' : s==='pago'
+        ? `<button class="btn small" data-act="desfazer" style="margin-top:6px;">Desfazer</button>`
+        : `<button class="btn small primary" data-act="pagar" style="margin-top:6px;">Marcar pago</button>`;
+      return `<div>${tag}</div>${botao}`;
+    };
+    document.getElementById('assBody').innerHTML = d.items.length ? d.items.map(i=>`
+      <tr data-id="${i.id}" style="${i.ativo?'':'opacity:.55;'}">
+        <td style="min-width:200px;"><b>${esc(i.nome)}</b>${i.ativo?'':' <span class="tag muted">Inativo</span>'}
+          ${[i.fornecedor && i.fornecedor!==i.nome ? i.fornecedor : '', i.finalidade||''].filter(Boolean).length?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc([i.fornecedor && i.fornecedor!==i.nome ? i.fornecedor : '', i.finalidade||''].filter(Boolean).join(' · '))}</div>`:''}
+          ${i.linkCobranca?`<div style="font-size:11.5px; margin-top:2px;"><a href="${esc(i.linkCobranca)}" target="_blank" rel="noopener" title="Página do fornecedor onde se paga ou baixa o boleto">Abrir cobrança ↗</a></div>`:''}</td>
+        <td>${cobrancaHtml(i)}</td>
+        <td>${consumoHtml(i)}</td>
+        <td class="cd-nw" style="text-align:right;">${valorHtml(i)}</td>
+        <td>${boletoHtml(i)}</td>
+        <td>${i.ativo?conferenciaHtml(i):'<span style="color:var(--ink-soft);">—</span>'}</td>
+        <td style="text-align:right;">${podeEditar?`<button class="btn small" data-act="editar">Editar</button>`:''}</td>
+      </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nenhum serviço cadastrado ainda${podePostar?' — use “+ Novo serviço”.':'.'}</div></td></tr>`;
+    const corpo = document.getElementById('assBody');
+    const itemDe = el => d.items.find(x=>x.id===Number(el.closest('tr').dataset.id));
+    corpo.querySelectorAll('[data-act="editar"]').forEach(b=>b.addEventListener('click', ev=>{ ev.preventDefault(); assinaturaModal(itemDe(b), carregar); }));
+    corpo.querySelectorAll('[data-act="pagar"]').forEach(b=>b.addEventListener('click', ()=>assinaturaPagarModal(itemDe(b), comp, carregar)));
+    corpo.querySelectorAll('[data-act="desfazer"]').forEach(b=>b.addEventListener('click', async ()=>{
+      const i = itemDe(b);
+      if(!confirmar(`Desfazer a conferência de ${i.nome} em ${nomeMes}?`)) return;
+      try{ await api(`/financeiro/assinaturas/${i.id}/meses/${comp}`, { method:'PUT', body:{ conferido:false } }); carregar(); }
+      catch(e){ toast(e.message,'err'); }
+    }));
+    corpo.querySelectorAll('[data-act="tirar-boleto"]').forEach(b=>b.addEventListener('click', async ()=>{
+      const i = itemDe(b);
+      if(!confirmar(`Remover o arquivo anexado de ${i.nome} em ${nomeMes}?`)) return;
+      try{ await api(`/financeiro/assinaturas/${i.id}/meses/${comp}/boleto`, { method:'DELETE' }); toast('Arquivo removido.','ok'); carregar(); }
+      catch(e){ toast(e.message,'err'); }
+    }));
+    corpo.querySelectorAll('[data-boleto]').forEach(inp=>inp.addEventListener('change', async e=>{
+      const arquivo = e.target.files[0]; if(!arquivo) return;
+      const fd = new FormData(); fd.append('boleto', arquivo);
+      try{ await api(`/financeiro/assinaturas/${inp.dataset.boleto}/meses/${comp}/boleto`, { method:'POST', body: fd }); toast('Arquivo anexado.','ok'); carregar(); }
+      catch(err){ toast(err.message,'err'); }
+    }));
+    // Leituras direto do fornecedor: uma chamada por serviço, sem travar a tabela.
+    corpo.querySelectorAll('[data-vivo]').forEach(async el=>{
+      try{
+        const v = await api(`/financeiro/assinaturas/${el.dataset.vivo}/ao-vivo?competencia=${comp}`);
+        if(seq!==ASSIN_SEQ) return;
+        el.innerHTML = v.linhas.map(l=>`<div><span style="color:var(--ink-soft);">${esc(l.rotulo)}:</span> <b style="${l.alerta?'color:var(--debit);':''}">${esc(l.valor)}</b></div>`).join('');
+      }catch(e){
+        if(seq!==ASSIN_SEQ) return;
+        el.innerHTML = `<span style="color:var(--ink-soft); font-size:11.5px;" title="${esc(e.message)}">Não consegui ler do fornecedor agora — ${esc(e.message)}</span>`;
+      }
+    });
+  }
+  setupMonthPicker('assComp','assComp_text');
+  document.getElementById('assComp').addEventListener('change', ()=>{ ASSIN_COMP = document.getElementById('assComp').value; carregar(); });
+  if(podePostar) document.getElementById('assNovo').addEventListener('click', ()=>assinaturaModal(null, carregar));
+  carregar();
+}
+function assinaturaModal(i, aoSalvar){
+  const ehHostinger = !!i && i.integracao==='hostinger';
+  openModal(`
+    <h3>${i?'Editar serviço':'Novo serviço pago'}</h3>
+    <div class="field"><label>Nome do serviço</label><input id="asNome" value="${esc(i?i.nome:'')}" placeholder="Ex.: Servidor (VPS)"></div>
+    <div class="row" style="gap:12px;">
+      <div class="field grow"><label>Fornecedor</label><input id="asFornecedor" value="${esc(i&&i.fornecedor||'')}" placeholder="Ex.: Hostinger"></div>
+      <div class="field" style="width:220px;"><label>Tipo de cobrança</label><select id="asTipo">${Object.keys(ASSIN_TIPOS).map(k=>`<option value="${k}" ${(i?i.tipoCobranca:'mensal')===k?'selected':''}>${ASSIN_TIPOS[k]}</option>`).join('')}</select></div>
+    </div>
+    <div class="field"><label>Para que serve</label><input id="asFinalidade" value="${esc(i&&i.finalidade||'')}" placeholder="Ex.: servidor onde roda o sistema"></div>
+    <div class="row" style="gap:12px;">
+      <div class="field grow"><label>Valor previsto (R$)</label><input id="asValor" inputmode="decimal" value="${i?fmtMoedaCampo(i.valorPrevisto):''}" placeholder="em branco se varia"></div>
+      <div class="field" id="asDiaWrap" style="width:150px;"><label>Dia do vencimento</label><input id="asDia" type="number" min="1" max="31" value="${i&&i.diaVencimento||''}"></div>
+      <div class="field" id="asMesWrap" style="width:170px;"><label>Mês do vencimento</label><select id="asMes"><option value="">—</option>${ASSIN_MESES.map((m,k)=>`<option value="${k+1}" ${i&&i.mesVencimento===k+1?'selected':''}>${m}</option>`).join('')}</select></div>
+    </div>
+    <div class="field"><label>Link da cobrança</label><input id="asLink" value="${esc(i&&i.linkCobranca||'')}" placeholder="https://… página do fornecedor onde você paga ou baixa o boleto"></div>
+    <div id="asPreWrap">
+      <div class="field"><label>Avisar quando o saldo ficar abaixo de (R$)</label><input id="asSaldoMin" inputmode="decimal" value="${i?fmtMoedaCampo(i.saldoMinimo):''}" placeholder="${i&&i.integracao==='infosimples'?'em branco usa o limite configurado na Infosimples':''}"></div>
+    </div>
+    ${ehHostinger?`<div class="field"><label>Token da API da Hostinger</label><input id="asToken" type="password" autocomplete="new-password" placeholder="${i.temToken?'•••••••• já cadastrado — preencha só pra trocar':'cole o token gerado em hPanel › Conta › API'}"></div>
+      <div style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 10px;">Com o token a tela mostra sozinha a próxima renovação e o valor de cada assinatura. A Hostinger não tem token só de leitura: ele dá acesso à conta toda e fica guardado cifrado aqui.${i.temToken?' <label style="margin-left:6px;"><input type="checkbox" id="asTokenRemover"> remover o token</label>':''}</div>`:''}
+    ${i?`<label class="checkbox-row"><input type="checkbox" id="asAtivo" ${i.ativo?'checked':''}> Serviço ativo (entra na conferência do mês)</label>`:''}
+    <div class="modal-actions">
+      ${i?`<span class="link-discreto" id="asExcluir" style="margin-right:auto; color:var(--debit); cursor:pointer;">Excluir serviço</span>`:''}
+      <button class="btn" id="asCancel">Cancelar</button>
+      <button class="btn primary" id="asSalvar">Salvar</button>
+    </div>
+  `, '640px');
+  ['asValor','asSaldoMin'].forEach(id=>{ const el = document.getElementById(id); if(el) ligarMascaraMoeda(el, 'R$ '); });
+  const tipoEl = document.getElementById('asTipo');
+  const ajustar = ()=>{
+    const t = tipoEl.value;
+    document.getElementById('asMesWrap').style.display = t==='anual' ? '' : 'none';
+    document.getElementById('asDiaWrap').style.display = t==='pre_pago' ? 'none' : '';
+    document.getElementById('asPreWrap').style.display = t==='pre_pago' ? '' : 'none';
+  };
+  tipoEl.addEventListener('change', ajustar); ajustar();
+  document.getElementById('asCancel').addEventListener('click', closeModal);
+  const moedaOuNull = id=>{ const el = document.getElementById(id); return el && el.value.trim() ? moedaInputParaNumero(el) : null; };
+  document.getElementById('asSalvar').addEventListener('click', async ()=>{
+    const tipo = tipoEl.value;
+    const body = {
+      nome: document.getElementById('asNome').value.trim(),
+      fornecedor: document.getElementById('asFornecedor').value.trim(),
+      finalidade: document.getElementById('asFinalidade').value.trim(),
+      tipoCobranca: tipo,
+      valorPrevisto: moedaOuNull('asValor'),
+      diaVencimento: tipo==='pre_pago' ? null : (Number(document.getElementById('asDia').value)||null),
+      mesVencimento: tipo==='anual' ? (Number(document.getElementById('asMes').value)||null) : null,
+      linkCobranca: document.getElementById('asLink').value.trim(),
+      saldoMinimo: tipo==='pre_pago' ? moedaOuNull('asSaldoMin') : null,
+    };
+    if(!body.nome){ toast('Informe o nome do serviço.','err'); return; }
+    if(i){
+      body.ativo = document.getElementById('asAtivo').checked;
+      if(ehHostinger){
+        const tk = document.getElementById('asToken').value.trim();
+        if(tk) body.token = tk;
+        else if(document.getElementById('asTokenRemover')?.checked) body.removerToken = true;
+      }
+    }
+    try{
+      await api(i?'/financeiro/assinaturas/'+i.id:'/financeiro/assinaturas', { method: i?'PUT':'POST', body });
+      closeModal(); toast(i?'Serviço atualizado.':'Serviço cadastrado.','ok'); aoSalvar();
+    }catch(e){ toast(e.message,'err'); }
+  });
+  if(i) document.getElementById('asExcluir').addEventListener('click', async ()=>{
+    if(!confirmar(`Excluir ${i.nome}? O histórico de conferências e os boletos anexados desse serviço também são apagados.`)) return;
+    try{ await api('/financeiro/assinaturas/'+i.id, { method:'DELETE' }); closeModal(); toast('Serviço excluído.','ok'); aoSalvar(); }
+    catch(e){ toast(e.message,'err'); }
+  });
+}
+function assinaturaPagarModal(i, comp, aoSalvar){
+  const sugerido = i.mes.valor!=null ? i.mes.valor : i.valorPrevisto!=null ? i.valorPrevisto : (i.consumo && i.consumo.custo>0 ? i.consumo.custo : null);
+  openModal(`
+    <h3>Conferir pagamento — ${esc(i.nome)}</h3>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-4px;">Competência ${ASSIN_MESES[Number(comp.slice(5,7))-1]} de ${comp.slice(0,4)}. Marque depois de conferir no fornecedor (ou no banco) que o pagamento saiu.</p>
+    <div class="field"><label>Valor pago (R$)</label><input id="apValor" inputmode="decimal" value="${fmtMoedaCampo(sugerido)}" placeholder="opcional"></div>
+    <div class="field"><label>Observação</label><input id="apObs" value="${esc(i.mes.observacao||'')}" placeholder="Ex.: pago no cartão, débito automático…"></div>
+    <div class="modal-actions">
+      <button class="btn" id="apCancel">Cancelar</button>
+      <button class="btn primary" id="apSalvar">Marcar como pago</button>
+    </div>
+  `, '480px');
+  const v = document.getElementById('apValor');
+  ligarMascaraMoeda(v, 'R$ ');
+  document.getElementById('apCancel').addEventListener('click', closeModal);
+  document.getElementById('apSalvar').addEventListener('click', async ()=>{
+    try{
+      await api(`/financeiro/assinaturas/${i.id}/meses/${comp}`, { method:'PUT', body:{ conferido:true, valor: v.value.trim() ? moedaInputParaNumero(v) : null, observacao: document.getElementById('apObs').value.trim() } });
+      closeModal(); toast('Pagamento conferido.','ok'); aoSalvar();
+    }catch(e){ toast(e.message,'err'); }
+  });
 }
 // ---- Robô de cobrança de honorários pelo WhatsApp: liga/desliga + quais empresas participam ----
 async function renderHonorariosRobo(){

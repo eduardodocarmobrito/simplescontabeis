@@ -93,6 +93,12 @@ export async function obterOuCriarCliente(params: { cpfCnpj: string; nome: strin
   return criacao.corpo.id;
 }
 
+// Saldo disponível na conta (GET /finance/balance → { balance }).
+export async function consultarSaldo(): Promise<number> {
+  const r = await chamarAsaas("GET", "/finance/balance");
+  if (!r.ok || typeof r.corpo?.balance !== "number") throw new Error(mensagemErroAsaas(r));
+  return r.corpo.balance;
+}
 export interface CobrancaAsaas {
   id: string;
   status: string;

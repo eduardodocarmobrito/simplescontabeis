@@ -176,6 +176,14 @@ interface RespostaIntegraContador {
   dados: any; // já decodificado de JSON, se a Receita mandar string JSON escapada dentro de "dados"
   etagProtocolo: string | null; // só preenchido quando status===304 no SITFIS — ver extrairProtocoloDoETag
 }
+// Registro de consumo: toda chamada ao gateway é cobrada pelo SERPRO, e este módulo não tem banco —
+// quem importa (server.ts) se inscreve aqui pra gravar cada chamada que chegou a ter resposta. Erro no
+// observador nunca interfere na chamada.
+export type ChamadaIntegraContador = { base: string; idSistema: string; idServico: string; contratanteCnpj: string; contribuinteDocumento: string; status: number };
+let observadorDeChamadas: ((c: ChamadaIntegraContador) => void) | null = null;
+export function observarChamadas(fn: (c: ChamadaIntegraContador) => void): void {
+  observadorDeChamadas = fn;
+}
 export async function chamarServico(token: TokenIntegraContador, pedido: PedidoIntegraContador): Promise<RespostaIntegraContador> {
   const documentoLimpo = pedido.contribuinteDocumento.replace(/\D/g, "");
   const cnpjContratanteLimpo = pedido.contratanteCnpj.replace(/\D/g, "");
@@ -207,6 +215,9 @@ export async function chamarServico(token: TokenIntegraContador, pedido: PedidoI
     },
     corpo,
   });
+  try {
+    observadorDeChamadas?.({ base: pedido.base, idSistema: pedido.idSistema, idServico: pedido.idServico, contratanteCnpj: cnpjContratanteLimpo, contribuinteDocumento: documentoLimpo, status });
+  } catch { /* registro de consumo nunca derruba a chamada */ }
   // 304 (Not Modified) no SITFIS não é erro — é o mecanismo de cache deles: o protocolo (pedido
   // anterior, ainda não consumido no /emitir) vem no header ETag em vez do corpo, que fica vazio.
   if (status === 304) return { status, mensagens: [], dados: null, etagProtocolo: extrairProtocoloDoETag(respHeaders.etag) };

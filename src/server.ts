@@ -16884,6 +16884,12 @@ async function infosimplesConsultarCnd(escritorioId: number, empresa: any, esfer
     const resp = await fetch(`https://api.infosimples.com/api/v2/consultas/${ep.path}`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
     json = await resp.json();
   } catch (e: any) { return { ok: false, erro: "Falha de rede: " + e.message }; }
+  // Consumo: o cabeçalho da resposta diz se a consulta foi cobrada e por quanto (Financeiro › Assinaturas).
+  {
+    const h = json?.header || {};
+    const preco = Number(h.price);
+    apiConsumoRegistrar({ escritorioId, provedor: "infosimples", servico: ep.path, documento: cnpj, status: Number(json?.code) || null, cobravel: typeof h.billable === "boolean" ? h.billable : null, custo: Number.isFinite(preco) ? preco : null });
+  }
   if (json?.code !== 200) {
     const msg = (json?.errors && json.errors[0]) || json?.code_message || `Erro ${json?.code}`;
     return { ok: false, erro: msg };
@@ -26014,6 +26020,447 @@ app.get("/api/financeiro/lancamentos/:id/boleto", blockCliente, requirePermissao
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", nfseContentDisposition("inline", `Boleto ${existing.competencia}.pdf`));
   res.send(fs.readFileSync(existing.boleto_path));
+});
+// ======================= Financeiro › Assinaturas (o que o escritório PAGA pra operar) =======================
+// Central dos serviços pagos: integrações cobradas por uso (SERPRO/Integra Contador, Infosimples…),
+// assinaturas fixas (hospedagem, CRM…) e saldos pré-pagos. Cada serviço tem uma linha de conferência
+// por competência (pago/conferido + fatura anexada): quando o fornecedor não entrega o boleto por API,
+// é essa linha que cobra a conferência do pagamento todo mês. `api_consumo` registra cada chamada paga
+// feita pelo sistema (antes não ficava rastro nenhum), pra mostrar o consumo e estimar a fatura.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS financeiro_assinaturas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL REFERENCES escritorios(id) ON DELETE CASCADE,
+    nome TEXT NOT NULL,
+    fornecedor TEXT,
+    finalidade TEXT,
+    tipo_cobranca TEXT NOT NULL DEFAULT 'mensal', -- 'mensal' | 'consumo' | 'pre_pago' | 'anual'
+    valor_previsto REAL,          -- mensalidade ou estimativa; NULL = varia
+    dia_vencimento INTEGER,       -- NULL = sem dia fixo
+    mes_vencimento INTEGER,       -- só no 'anual': mês em que vence
+    link_cobranca TEXT,           -- página do fornecedor onde se paga/baixa a fatura
+    integracao TEXT,              -- chave de ASSINATURAS_CATALOGO quando é um serviço que o sistema conhece
+    saldo_minimo REAL,            -- pré-pago: abaixo disso a tela avisa pra recarregar
+    token_cifrado TEXT,           -- credencial só de leitura da cobrança do fornecedor (ex.: API da hospedagem)
+    ativo INTEGER NOT NULL DEFAULT 1,
+    criado_em TEXT DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS financeiro_assinaturas_meses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    assinatura_id INTEGER NOT NULL REFERENCES financeiro_assinaturas(id) ON DELETE CASCADE,
+    competencia TEXT NOT NULL,    -- 'AAAA-MM'
+    valor REAL,
+    conferido_em TEXT,            -- preenchido = pagamento conferido
+    conferido_por INTEGER,
+    observacao TEXT,
+    boleto_path TEXT,
+    boleto_nome TEXT,
+    UNIQUE(assinatura_id, competencia)
+  );
+  CREATE TABLE IF NOT EXISTS financeiro_assinaturas_seed (escritorio_id INTEGER PRIMARY KEY, feito_em TEXT DEFAULT (datetime('now')));
+  CREATE TABLE IF NOT EXISTS api_consumo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER,
+    provedor TEXT NOT NULL,       -- 'serpro' | 'infosimples'
+    categoria TEXT,               -- serpro: Consultar | Emitir | Declarar | Apoiar | Monitorar
+    servico TEXT,
+    documento TEXT,               -- CNPJ/CPF consultado
+    status INTEGER,               -- código devolvido pelo fornecedor
+    cobravel INTEGER,             -- 1/0 quando o fornecedor informa; NULL = não informado
+    custo REAL,                   -- quando o fornecedor informa o preço da chamada
+    criado_em TEXT DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_api_consumo_mes ON api_consumo(escritorio_id, provedor, criado_em);
+`);
+function apiConsumoRegistrar(c: { escritorioId: number | null; provedor: string; categoria?: string | null; servico?: string | null; documento?: string | null; status?: number | null; cobravel?: boolean | null; custo?: number | null }): void {
+  try {
+    sqlite
+      .prepare(`INSERT INTO api_consumo (escritorio_id, provedor, categoria, servico, documento, status, cobravel, custo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(c.escritorioId, c.provedor, c.categoria ?? null, c.servico ?? null, c.documento ?? null, c.status ?? null, c.cobravel == null ? null : c.cobravel ? 1 : 0, c.custo ?? null);
+  } catch (e: any) { console.error("[api_consumo] falha ao registrar:", e.message); }
+}
+// Toda chamada ao gateway do SERPRO passa por integracontador.chamarServico — o escritório é achado
+// pelo CNPJ contratante (o mesmo cadastrado em Integra Contador › Configuração).
+integracontador.observarChamadas((c) => {
+  const esc = sqlite.prepare(`SELECT escritorio_id FROM integracontador_config WHERE REPLACE(REPLACE(REPLACE(cnpj,'.',''),'/',''),'-','') = ?`).get(c.contratanteCnpj) as any;
+  apiConsumoRegistrar({ escritorioId: esc?.escritorio_id ?? null, provedor: "serpro", categoria: c.base, servico: `${c.idSistema}/${c.idServico}`, documento: c.contribuinteDocumento, status: c.status });
+});
+// A aba mostra saldos de contas e guarda credencial de fornecedor: fica só com o Administrador do
+// escritório (com o Financeiro liberado), não com todo colaborador que tem o módulo.
+const assinaturasSoAdmin = [blockCliente, requireAdmin, requirePermissao("financeiro", "visualizar")];
+// O registro de consumo começou junto com esta aba — ciclo que começa antes disso está incompleto.
+const API_CONSUMO_INICIO = "2026-11-28";
+type AssinaturaTipo = "mensal" | "consumo" | "pre_pago" | "anual";
+const ASSINATURA_TIPOS: AssinaturaTipo[] = ["mensal", "consumo", "pre_pago", "anual"];
+// Serviços pagos que o sistema conhece. `detecta` diz se o escritório usa (tem a integração
+// configurada); os de plataforma (hospedagem, gateway, assinatura eletrônica) só valem pro escritório
+// principal, que é quem paga por eles. Na 1ª abertura da aba os detectados entram sozinhos; depois,
+// integração nova aparece como sugestão.
+const ASSINATURAS_ESCRITORIO_PRINCIPAL = 1;
+const ASSINATURAS_CATALOGO: { chave: string; nome: string; fornecedor: string; finalidade: string; tipo: AssinaturaTipo; link: string | null; detecta: (escritorioId: number) => boolean }[] = [
+  {
+    chave: "serpro", nome: "Integra Contador", fornecedor: "SERPRO", tipo: "consumo", link: "https://cliente.serpro.gov.br",
+    finalidade: "Consultas e emissões na Receita: DAS, DCTFWeb, Situação Fiscal, Caixa Postal e parcelamentos",
+    detecta: (id) => !!sqlite.prepare(`SELECT 1 FROM integracontador_config WHERE escritorio_id = ? AND COALESCE(consumer_key,'') <> ''`).get(id),
+  },
+  {
+    chave: "infosimples", nome: "Infosimples", fornecedor: "Infosimples", tipo: "pre_pago", link: "https://infosimples.com",
+    finalidade: "Consulta automática de certidões (CND estadual)",
+    detecta: (id) => !!infosimplesToken(id),
+  },
+  {
+    chave: "extratonfe", nome: "Extrato NFE", fornecedor: "Extrato NFE", tipo: "mensal", link: "https://extratonfe.com.br",
+    finalidade: "Notas fiscais completas das empresas (Busca de XML)",
+    detecta: (id) => !!sqlite.prepare(`SELECT 1 FROM extratonfe_config WHERE escritorio_id = ? AND COALESCE(api_key_cifrada,'') <> ''`).get(id),
+  },
+  {
+    chave: "whatsapp_meta", nome: "WhatsApp Business (API oficial)", fornecedor: "Meta", tipo: "consumo", link: "https://business.facebook.com",
+    finalidade: "Envio de documentos e avisos pelo número oficial do escritório",
+    detecta: (id) => !!sqlite.prepare(`SELECT 1 FROM whatsapp_config WHERE escritorio_id = ? AND COALESCE(access_token_cifrado,'') <> ''`).get(id),
+  },
+  {
+    chave: "crm", nome: "CRM de atendimento (banco de dados)", fornecedor: "Supabase", tipo: "mensal", link: "https://supabase.com/dashboard",
+    finalidade: "Banco do CRM de WhatsApp (deskcomm)",
+    detecta: (id) => !!sqlite.prepare(`SELECT 1 FROM deskcomm_config WHERE escritorio_id = ? AND ativo = 1`).get(id),
+  },
+  {
+    chave: "hostinger", nome: "Hospedagem e servidor (VPS)", fornecedor: "Hostinger", tipo: "mensal", link: "https://hpanel.hostinger.com",
+    finalidade: "Servidor onde rodam o sistema e o CRM",
+    detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL,
+  },
+  {
+    chave: "asaas", nome: "Asaas", fornecedor: "Asaas", tipo: "consumo", link: "https://www.asaas.com",
+    finalidade: "Cobranças por boleto, Pix e cartão (tarifa por cobrança recebida)",
+    detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL && !!process.env.ASAAS_API_KEY,
+  },
+  {
+    chave: "autentique", nome: "Autentique", fornecedor: "Autentique", tipo: "mensal", link: "https://www.autentique.com.br",
+    finalidade: "Assinatura eletrônica de contratos e propostas",
+    detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL && !!process.env.AUTENTIQUE_API_TOKEN,
+  },
+];
+function assinaturasSemear(escritorioId: number): void {
+  if (sqlite.prepare(`SELECT 1 FROM financeiro_assinaturas_seed WHERE escritorio_id = ?`).get(escritorioId)) return;
+  for (const c of ASSINATURAS_CATALOGO) {
+    if (!c.detecta(escritorioId)) continue;
+    sqlite
+      .prepare(`INSERT INTO financeiro_assinaturas (escritorio_id, nome, fornecedor, finalidade, tipo_cobranca, link_cobranca, integracao) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(escritorioId, c.nome, c.fornecedor, c.finalidade, c.tipo, c.link, c.chave);
+  }
+  sqlite.prepare(`INSERT OR IGNORE INTO financeiro_assinaturas_seed (escritorio_id) VALUES (?)`).run(escritorioId);
+}
+// Vencimento do serviço na competência ('AAAA-MM-DD') ou null (sem dia fixo, ou anual fora do mês).
+function assinaturaVencimento(a: any, competencia: string): string | null {
+  if (!a.dia_vencimento) return null;
+  const [ano, mes] = competencia.split("-").map(Number);
+  if (a.tipo_cobranca === "anual" && a.mes_vencimento && a.mes_vencimento !== mes) return null;
+  const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
+  return `${competencia}-${String(Math.min(a.dia_vencimento, ultimoDia)).padStart(2, "0")}`;
+}
+// Tabela pública do Integra Contador (loja.serpro.gov.br/integracontador, lida em 28/11/2026): o preço
+// por requisição cai conforme a quantidade do tipo no ciclo — a quantidade inteira paga o preço da faixa
+// atingida. [limite superior da faixa, preço].
+const SERPRO_FAIXAS: Record<string, [number, number][]> = {
+  Consultar: [[300, 0.24], [1000, 0.21], [3000, 0.18], [7000, 0.16], [15000, 0.14], [23000, 0.11], [30000, 0.09], [Infinity, 0.06]],
+  Emitir: [[500, 0.32], [5000, 0.29], [10000, 0.26], [15000, 0.22], [25000, 0.19], [35000, 0.16], [50000, 0.12], [Infinity, 0.08]],
+  Declarar: [[100, 0.4], [500, 0.36], [1000, 0.32], [3000, 0.28], [5000, 0.24], [8000, 0.2], [10000, 0.16], [Infinity, 0.12]],
+};
+function serproEstimar(porCategoria: Record<string, number>): number {
+  let total = 0;
+  for (const [cat, faixas] of Object.entries(SERPRO_FAIXAS)) {
+    const q = porCategoria[cat] || 0;
+    if (q > 0) total += q * faixas.find(([ate]) => q <= ate)![1];
+  }
+  return Math.round(total * 100) / 100;
+}
+// Consumo registrado (api_consumo) de um fornecedor na competência.
+// SERPRO: o ciclo de faturamento vai do dia 21 do mês anterior ao dia 20, e só são cobradas as respostas
+// 200, 202 e 403 de Consultar/Emitir/Declarar (Apoiar e Monitorar não entram) — FAQ do Integra Contador.
+// Infosimples: mês-calendário, só as consultas que a própria resposta marcou como cobradas, pelo preço
+// que ela informou.
+function assinaturaConsumoNoMes(escritorioId: number, provedor: string, competencia: string): { chamadas: number; custo: number; estimado: boolean; porCategoria: Record<string, number>; de: string; ate: string; incompletoDesde: string | null; semRegistro: boolean } {
+  const [ano, mes] = competencia.split("-").map(Number);
+  const iso = (a: number, m0: number, d: number) => new Date(Date.UTC(a, m0, d)).toISOString().slice(0, 10);
+  const serpro = provedor === "serpro";
+  const de = serpro ? iso(ano, mes - 2, 21) : iso(ano, mes - 1, 1);
+  const ate = serpro ? iso(ano, mes - 1, 20) : iso(ano, mes, 0);
+  const rows = sqlite
+    .prepare(
+      `SELECT COALESCE(categoria,'') AS categoria, COUNT(*) AS n, COALESCE(SUM(custo),0) AS custo FROM api_consumo
+        WHERE escritorio_id = ? AND provedor = ? AND substr(datetime(criado_em,'-3 hours'),1,10) BETWEEN ? AND ?
+          AND ${serpro ? "categoria IN ('Consultar','Emitir','Declarar') AND status IN (200,202,403)" : "COALESCE(cobravel,1) = 1 AND (status IS NULL OR status = 200)"}
+        GROUP BY 1`
+    )
+    .all(escritorioId, provedor, de, ate) as any[];
+  const porCategoria: Record<string, number> = {};
+  let chamadas = 0, custo = 0;
+  for (const r of rows) { porCategoria[r.categoria] = Number(r.n); chamadas += Number(r.n); custo += Number(r.custo) || 0; }
+  return { chamadas, custo: serpro ? serproEstimar(porCategoria) : Math.round(custo * 100) / 100, estimado: serpro, porCategoria, de, ate, incompletoDesde: de < API_CONSUMO_INICIO && ate >= API_CONSUMO_INICIO ? API_CONSUMO_INICIO : null, semRegistro: ate < API_CONSUMO_INICIO };
+}
+const ASSINATURA_PROVEDOR_COM_CONSUMO = new Set(["serpro", "infosimples"]);
+function assinaturaDoEscritorio(req: express.Request, id: number): any | null {
+  const a = sqlite.prepare(`SELECT * FROM financeiro_assinaturas WHERE id = ?`).get(id) as any;
+  return a && a.escritorio_id === (req as any).user.escritorioId ? a : null;
+}
+function assinaturaLerCorpo(body: any): { erro?: string; campos?: any } {
+  const nome = String(body?.nome || "").trim();
+  if (!nome) return { erro: "Informe o nome do serviço." };
+  const tipo = ASSINATURA_TIPOS.includes(body?.tipoCobranca) ? body.tipoCobranca : "mensal";
+  const numOuNull = (v: any) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  const dia = numOuNull(body?.diaVencimento);
+  if (dia != null && (dia < 1 || dia > 31)) return { erro: "Dia de vencimento inválido." };
+  const mesV = numOuNull(body?.mesVencimento);
+  if (mesV != null && (mesV < 1 || mesV > 12)) return { erro: "Mês de vencimento inválido." };
+  const link = String(body?.linkCobranca || "").trim();
+  if (link && !/^https?:\/\//i.test(link)) return { erro: "O link de cobrança precisa começar com http:// ou https://." };
+  const valor = numOuNull(body?.valorPrevisto), saldoMin = numOuNull(body?.saldoMinimo);
+  if ((valor != null && valor < 0) || (saldoMin != null && saldoMin < 0)) return { erro: "Valor inválido." };
+  return { campos: { nome, fornecedor: String(body?.fornecedor || "").trim() || null, finalidade: String(body?.finalidade || "").trim() || null, tipo, valor, dia: dia == null ? null : Math.trunc(dia), mesV: tipo === "anual" && mesV != null ? Math.trunc(mesV) : null, link: link || null, saldoMin } };
+}
+app.get("/api/financeiro/assinaturas", ...assinaturasSoAdmin, (req, res) => {
+  const user = (req as any).user;
+  const hoje = hojeBrasiliaIso();
+  const competencia = /^\d{4}-\d{2}$/.test(String(req.query.competencia || "")) ? String(req.query.competencia) : hoje.slice(0, 7);
+  assinaturasSemear(user.escritorioId);
+  const rows = sqlite.prepare(`SELECT * FROM financeiro_assinaturas WHERE escritorio_id = ? ORDER BY ativo DESC, nome COLLATE NOCASE`).all(user.escritorioId) as any[];
+  const meses = new Map(
+    (sqlite
+      .prepare(
+        `SELECT m.*, u.nome AS conferido_por_nome FROM financeiro_assinaturas_meses m JOIN financeiro_assinaturas a ON a.id = m.assinatura_id
+           LEFT JOIN app_users u ON u.id = m.conferido_por WHERE a.escritorio_id = ? AND m.competencia = ?`
+      )
+      .all(user.escritorioId, competencia) as any[]).map((m) => [m.assinatura_id, m])
+  );
+  const mesNum = Number(competencia.slice(5, 7));
+  const items = rows.map((a) => {
+    const m = meses.get(a.id) as any;
+    const vencimento = assinaturaVencimento(a, competencia);
+    const consumo = a.integracao && ASSINATURA_PROVEDOR_COM_CONSUMO.has(a.integracao) ? assinaturaConsumoNoMes(user.escritorioId, a.integracao, competencia) : null;
+    const foraDoMes = a.tipo_cobranca === "anual" && !!a.mes_vencimento && a.mes_vencimento !== mesNum;
+    const situacao = m?.conferido_em ? "pago" : foraDoMes ? "fora_do_mes" : vencimento ? (hoje > vencimento ? "vencido" : "a_vencer") : competencia < hoje.slice(0, 7) ? "nao_conferido" : "a_conferir";
+    return {
+      id: a.id, nome: a.nome, fornecedor: a.fornecedor, finalidade: a.finalidade, tipoCobranca: a.tipo_cobranca,
+      valorPrevisto: a.valor_previsto, diaVencimento: a.dia_vencimento, mesVencimento: a.mes_vencimento, linkCobranca: a.link_cobranca,
+      integracao: a.integracao, saldoMinimo: a.saldo_minimo,
+      temToken: !!a.token_cifrado, ativo: !!a.ativo, vencimento, situacao, consumo,
+      aoVivo: !!a.ativo && assinaturaTemAoVivo(a),
+      mes: { valor: m?.valor ?? null, conferidoEm: m?.conferido_em || null, conferidoPor: m?.conferido_por_nome || null, observacao: m?.observacao || null, temBoleto: !!(m?.boleto_path && fs.existsSync(m.boleto_path)), boletoNome: m?.boleto_nome || null },
+    };
+  });
+  const ativos = items.filter((i) => i.ativo && i.situacao !== "fora_do_mes");
+  const valorDoMes = (i: any) => Number(i.mes.valor ?? i.valorPrevisto ?? (i.consumo && i.consumo.custo) ?? 0) || 0;
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const jaTem = new Set(rows.map((a) => a.integracao).filter(Boolean));
+  res.json({
+    competencia, hoje, items, consumoInicio: API_CONSUMO_INICIO,
+    resumo: {
+      previsto: r2(ativos.reduce((s, i) => s + valorDoMes(i), 0)),
+      pago: r2(ativos.filter((i) => i.situacao === "pago").reduce((s, i) => s + valorDoMes(i), 0)),
+      pagos: ativos.filter((i) => i.situacao === "pago").length,
+      aConferir: ativos.filter((i) => i.situacao === "a_vencer" || i.situacao === "a_conferir").length,
+      atrasados: ativos.filter((i) => i.situacao === "vencido" || i.situacao === "nao_conferido").length,
+      total: ativos.length,
+    },
+    sugestoes: ASSINATURAS_CATALOGO.filter((c) => !jaTem.has(c.chave) && c.detecta(user.escritorioId)).map((c) => ({ chave: c.chave, nome: c.nome, fornecedor: c.fornecedor, finalidade: c.finalidade })),
+  });
+});
+app.post("/api/financeiro/assinaturas", ...assinaturasSoAdmin, (req, res) => {
+  const user = (req as any).user;
+  // Sugestão detectada: entra com os dados do catálogo (o usuário ajusta valor/vencimento depois).
+  const cat = req.body?.integracao ? ASSINATURAS_CATALOGO.find((c) => c.chave === req.body.integracao) : null;
+  if (cat) {
+    if (!cat.detecta(user.escritorioId)) return res.status(400).json({ error: "Essa integração não está configurada neste escritório." });
+    if (sqlite.prepare(`SELECT 1 FROM financeiro_assinaturas WHERE escritorio_id = ? AND integracao = ?`).get(user.escritorioId, cat.chave)) return res.status(409).json({ error: "Esse serviço já está na lista." });
+    const info = sqlite
+      .prepare(`INSERT INTO financeiro_assinaturas (escritorio_id, nome, fornecedor, finalidade, tipo_cobranca, link_cobranca, integracao) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(user.escritorioId, cat.nome, cat.fornecedor, cat.finalidade, cat.tipo, cat.link, cat.chave);
+    return res.json({ ok: true, id: Number(info.lastInsertRowid) });
+  }
+  const { erro, campos: c } = assinaturaLerCorpo(req.body);
+  if (erro) return res.status(400).json({ error: erro });
+  const info = sqlite
+    .prepare(`INSERT INTO financeiro_assinaturas (escritorio_id, nome, fornecedor, finalidade, tipo_cobranca, valor_previsto, dia_vencimento, mes_vencimento, link_cobranca, saldo_minimo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(user.escritorioId, c.nome, c.fornecedor, c.finalidade, c.tipo, c.valor, c.dia, c.mesV, c.link, c.saldoMin);
+  res.json({ ok: true, id: Number(info.lastInsertRowid) });
+});
+app.put("/api/financeiro/assinaturas/:id", ...assinaturasSoAdmin, (req, res) => {
+  const a = assinaturaDoEscritorio(req, Number(req.params.id));
+  if (!a) return res.status(404).json({ error: "Serviço não encontrado." });
+  const { erro, campos: c } = assinaturaLerCorpo(req.body);
+  if (erro) return res.status(400).json({ error: erro });
+  sqlite
+    .prepare(`UPDATE financeiro_assinaturas SET nome=?, fornecedor=?, finalidade=?, tipo_cobranca=?, valor_previsto=?, dia_vencimento=?, mes_vencimento=?, link_cobranca=?, saldo_minimo=?, ativo=? WHERE id=?`)
+    .run(c.nome, c.fornecedor, c.finalidade, c.tipo, c.valor, c.dia, c.mesV, c.link, c.saldoMin, req.body?.ativo === false ? 0 : 1, a.id);
+  // Credencial de leitura da cobrança: vazia = mantém a que já existe; "remover" explícito apaga.
+  if (typeof req.body?.token === "string" && req.body.token.trim()) {
+    sqlite.prepare(`UPDATE financeiro_assinaturas SET token_cifrado = ? WHERE id = ?`).run(nfse.cifrarTexto(req.body.token.trim()), a.id);
+  } else if (req.body?.removerToken === true) {
+    sqlite.prepare(`UPDATE financeiro_assinaturas SET token_cifrado = NULL WHERE id = ?`).run(a.id);
+  }
+  assinaturaAoVivoLimpar(a.id); // token ou limite de aviso podem ter mudado
+  res.json({ ok: true });
+});
+app.delete("/api/financeiro/assinaturas/:id", ...assinaturasSoAdmin, (req, res) => {
+  const a = assinaturaDoEscritorio(req, Number(req.params.id));
+  if (!a) return res.status(404).json({ error: "Serviço não encontrado." });
+  for (const m of sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ?`).all(a.id) as any[]) {
+    if (m.boleto_path) { try { fs.unlinkSync(m.boleto_path); } catch { /* arquivo já não existe */ } }
+  }
+  sqlite.prepare(`DELETE FROM financeiro_assinaturas_meses WHERE assinatura_id = ?`).run(a.id);
+  sqlite.prepare(`DELETE FROM financeiro_assinaturas WHERE id = ?`).run(a.id);
+  res.json({ ok: true });
+});
+function assinaturaMesParams(req: express.Request): { a: any; competencia: string } | null {
+  const a = assinaturaDoEscritorio(req, Number(req.params.id));
+  const competencia = String(req.params.competencia || "");
+  return a && /^\d{4}-(0[1-9]|1[0-2])$/.test(competencia) ? { a, competencia } : null;
+}
+// Conferência do mês: { conferido: true|false, valor?, observacao? }.
+app.put("/api/financeiro/assinaturas/:id/meses/:competencia", ...assinaturasSoAdmin, (req, res) => {
+  const p = assinaturaMesParams(req);
+  if (!p) return res.status(404).json({ error: "Serviço não encontrado." });
+  const user = (req as any).user;
+  const valor = req.body?.valor === null || req.body?.valor === undefined || req.body?.valor === "" ? null : Number(req.body.valor);
+  if (valor != null && (!Number.isFinite(valor) || valor < 0)) return res.status(400).json({ error: "Valor inválido." });
+  const observacao = String(req.body?.observacao || "").trim() || null;
+  sqlite.prepare(`INSERT OR IGNORE INTO financeiro_assinaturas_meses (assinatura_id, competencia) VALUES (?, ?)`).run(p.a.id, p.competencia);
+  if (req.body?.conferido === false) {
+    sqlite.prepare(`UPDATE financeiro_assinaturas_meses SET conferido_em = NULL, conferido_por = NULL WHERE assinatura_id = ? AND competencia = ?`).run(p.a.id, p.competencia);
+  } else {
+    sqlite
+      .prepare(`UPDATE financeiro_assinaturas_meses SET valor = ?, observacao = ?, conferido_em = datetime('now'), conferido_por = ? WHERE assinatura_id = ? AND competencia = ?`)
+      .run(valor, observacao, user.id, p.a.id, p.competencia);
+  }
+  res.json({ ok: true });
+});
+app.post("/api/financeiro/assinaturas/:id/meses/:competencia/boleto", ...assinaturasSoAdmin, upload.single("boleto"), (req, res) => {
+  const p = assinaturaMesParams(req);
+  if (!p) return res.status(404).json({ error: "Serviço não encontrado." });
+  if (!req.file) return res.status(400).json({ error: "Envie o PDF do boleto ou da fatura." });
+  if (req.file.buffer.subarray(0, 4).toString() !== "%PDF") return res.status(400).json({ error: "Envie um arquivo PDF." });
+  const dir = path.join(UPLOADS_DIR, "assinaturas", String(p.a.escritorio_id));
+  fs.mkdirSync(dir, { recursive: true });
+  sqlite.prepare(`INSERT OR IGNORE INTO financeiro_assinaturas_meses (assinatura_id, competencia) VALUES (?, ?)`).run(p.a.id, p.competencia);
+  const atual = sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ? AND competencia = ?`).get(p.a.id, p.competencia) as any;
+  if (atual?.boleto_path) { try { fs.unlinkSync(atual.boleto_path); } catch { /* arquivo antigo já sumiu */ } }
+  const destino = path.join(dir, `${p.a.id}-${p.competencia}-${Date.now()}.pdf`);
+  fs.writeFileSync(destino, req.file.buffer);
+  sqlite
+    .prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = ?, boleto_nome = ? WHERE assinatura_id = ? AND competencia = ?`)
+    .run(destino, corrigirNomeArquivo(req.file.originalname || "boleto.pdf").slice(0, 160), p.a.id, p.competencia);
+  res.json({ ok: true });
+});
+app.get("/api/financeiro/assinaturas/:id/meses/:competencia/boleto", ...assinaturasSoAdmin, (req, res) => {
+  const p = assinaturaMesParams(req);
+  const m = p ? (sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ? AND competencia = ?`).get(p.a.id, p.competencia) as any) : null;
+  if (!p || !m?.boleto_path || !fs.existsSync(m.boleto_path)) return res.status(404).json({ error: "Sem boleto anexado." });
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", nfseContentDisposition("inline", `${p.a.nome} ${p.competencia}.pdf`));
+  res.send(fs.readFileSync(m.boleto_path));
+});
+app.delete("/api/financeiro/assinaturas/:id/meses/:competencia/boleto", ...assinaturasSoAdmin, (req, res) => {
+  const p = assinaturaMesParams(req);
+  if (!p) return res.status(404).json({ error: "Serviço não encontrado." });
+  const m = sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ? AND competencia = ?`).get(p.a.id, p.competencia) as any;
+  if (m?.boleto_path) { try { fs.unlinkSync(m.boleto_path); } catch { /* arquivo já não existe */ } }
+  sqlite.prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = NULL, boleto_nome = NULL WHERE assinatura_id = ? AND competencia = ?`).run(p.a.id, p.competencia);
+  res.json({ ok: true });
+});
+// ---- "Ao vivo": o que dá pra ler direto do fornecedor (saldo, renovação, custo aproximado) ----
+// É chamada externa, por isso fica fora da listagem: a tela pede serviço a serviço e o resultado vale
+// 10 min em cache. Nenhum fornecedor daqui entrega fatura/boleto por API — só estes números.
+type AssinaturaLinhaAoVivo = { rotulo: string; valor: string; alerta?: boolean };
+const assinaturaAoVivoCache = new Map<string, { em: number; linhas: AssinaturaLinhaAoVivo[] }>();
+function assinaturaAoVivoLimpar(assinaturaId: number): void {
+  for (const k of [...assinaturaAoVivoCache.keys()]) if (k.startsWith(assinaturaId + ":")) assinaturaAoVivoCache.delete(k);
+}
+function assinaturaTemAoVivo(a: any): boolean {
+  if (a.integracao === "asaas") return a.escritorio_id === ASSINATURAS_ESCRITORIO_PRINCIPAL && !!process.env.ASAAS_API_KEY;
+  if (a.integracao === "hostinger") return !!a.token_cifrado;
+  if (a.integracao === "infosimples") return !!infosimplesToken(a.escritorio_id);
+  if (a.integracao === "whatsapp_meta") return !!sqlite.prepare(`SELECT 1 FROM whatsapp_config WHERE escritorio_id = ? AND COALESCE(business_account_id,'') <> '' AND COALESCE(access_token_cifrado,'') <> ''`).get(a.escritorio_id);
+  return false;
+}
+const moedaTexto = (v: number, moeda = "BRL") => { try { return Number(v).toLocaleString("pt-BR", { style: "currency", currency: moeda }); } catch { return `${moeda} ${Number(v).toFixed(2)}`; } };
+const dataBrDeIso = (iso: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || "")); return m ? `${m[3]}/${m[2]}/${m[1]}` : ""; };
+// Hostinger (developers.hostinger.com): assinaturas da conta com status, renovação e preço (centavos).
+async function assinaturaAoVivoHostinger(token: string): Promise<AssinaturaLinhaAoVivo[]> {
+  const resp = await fetch("https://developers.hostinger.com/api/billing/v1/subscriptions", { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" }, signal: AbortSignal.timeout(20_000) });
+  if (resp.status === 401 || resp.status === 403) throw new Error("A Hostinger recusou o token — gere um novo em hPanel › Conta › API.");
+  if (!resp.ok) throw new Error(`A Hostinger respondeu HTTP ${resp.status}.`);
+  const json: any = await resp.json();
+  const lista: any[] = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : [];
+  const STATUS: Record<string, string> = { active: "ativa", paused: "pausada", not_renewing: "sem renovação automática", in_trial: "em teste", future: "ainda não iniciada" };
+  const UNIDADE: Record<string, [string, string]> = { day: ["dia", "dias"], week: ["semana", "semanas"], month: ["mês", "meses"], year: ["ano", "anos"] };
+  const em15dias = new Date(Date.now() + 15 * 86_400_000).toISOString();
+  const linhas: AssinaturaLinhaAoVivo[] = [];
+  for (const s of lista) {
+    if (s.status === "cancelled" || s.status === "transferred") continue;
+    const renova = s.is_auto_renewed && s.next_billing_at ? `renova em ${dataBrDeIso(s.next_billing_at)}` : s.expires_at ? `expira em ${dataBrDeIso(s.expires_at)}` : "";
+    const centavos = Number(s.renewal_price ?? s.total_price);
+    const un = UNIDADE[String(s.billing_period_unit)];
+    const periodo = un && Number(s.billing_period) > 0 ? (Number(s.billing_period) === 1 ? ` por ${un[0]}` : ` a cada ${s.billing_period} ${un[1]}`) : "";
+    const preco = Number.isFinite(centavos) ? moedaTexto(centavos / 100, s.currency_code || "BRL") + periodo : "";
+    const vaiExpirar = !s.is_auto_renewed && !!s.expires_at && String(s.expires_at) <= em15dias;
+    linhas.push({ rotulo: String(s.name || "Assinatura"), valor: [STATUS[s.status] || String(s.status || ""), renova, preco].filter(Boolean).join(" · "), alerta: (s.status !== "active" && s.status !== "in_trial") || vaiExpirar });
+  }
+  return linhas.length ? linhas : [{ rotulo: "Hostinger", valor: "nenhuma assinatura ativa nessa conta" }];
+}
+// Meta (WhatsApp): custo aproximado e volume do mês pelo pricing_analytics da conta do WhatsApp Business.
+async function assinaturaAoVivoWhatsapp(escritorioId: number, competencia: string): Promise<AssinaturaLinhaAoVivo[]> {
+  const cfg = sqlite.prepare(`SELECT business_account_id, access_token_cifrado FROM whatsapp_config WHERE escritorio_id = ?`).get(escritorioId) as any;
+  const token = nfse.decifrarTexto(cfg.access_token_cifrado);
+  const [ano, mes] = competencia.split("-").map(Number);
+  const inicio = Math.floor(Date.UTC(ano, mes - 1, 1, 3) / 1000); // 00h de Brasília
+  const fim = Math.min(Math.floor(Date.UTC(ano, mes, 1, 3) / 1000), Math.floor(Date.now() / 1000));
+  if (fim <= inicio) return [{ rotulo: "Custo no mês", valor: "mês ainda não começou" }];
+  const campos = `currency,pricing_analytics.start(${inicio}).end(${fim}).granularity(MONTHLY).metric_types(COST,VOLUME)`;
+  const resp = await fetch(`https://graph.facebook.com/v27.0/${encodeURIComponent(cfg.business_account_id)}?fields=${encodeURIComponent(campos)}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) });
+  const json: any = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(json?.error?.message ? `Meta: ${String(json.error.message).slice(0, 160)}` : `A Meta respondeu HTTP ${resp.status}.`);
+  let custo = 0, volume = 0;
+  for (const bloco of json?.pricing_analytics?.data || []) for (const p of bloco?.data_points || []) { custo += Number(p.cost) || 0; volume += Number(p.volume) || 0; }
+  return [{ rotulo: "Custo aproximado no mês", valor: `${moedaTexto(custo, json?.currency || "BRL")} · ${volume} mensagem(ns) cobrável(is)` }];
+}
+// Infosimples: GET /api/admin/account (sem custo) — saldo pré-pago, limite de aviso da própria conta e
+// consumo do mês corrente. Conta pós-paga não tem saldo: mostra a fatura em aberto.
+async function assinaturaAoVivoInfosimples(a: any): Promise<AssinaturaLinhaAoVivo[]> {
+  const resp = await fetch(`https://api.infosimples.com/api/admin/account?token=${encodeURIComponent(infosimplesToken(a.escritorio_id) || "")}`, { signal: AbortSignal.timeout(20_000) });
+  const json: any = await resp.json().catch(() => null);
+  const c = json?.data?.[0];
+  if (json?.code !== 200 || !c) throw new Error(json?.code_message ? `Infosimples: ${String(json.code_message).slice(0, 160)}` : `A Infosimples respondeu HTTP ${resp.status}.`);
+  const linhas: AssinaturaLinhaAoVivo[] = [];
+  if (c.prepaid) {
+    const limite = a.saldo_minimo != null ? Number(a.saldo_minimo) : Number(c.balance_threshold) || 0;
+    const baixo = Number(c.balance) < limite;
+    linhas.push({ rotulo: "Saldo", valor: moedaTexto(Number(c.balance) || 0) + (baixo ? " — recarregar" : ""), alerta: baixo });
+  } else if (c.current_bill != null) {
+    linhas.push({ rotulo: "Fatura em aberto", valor: moedaTexto(Number(c.current_bill) || 0) });
+  }
+  if (c.current_usage != null) linhas.push({ rotulo: "Consumo neste mês", valor: moedaTexto(Number(c.current_usage) || 0) });
+  return linhas;
+}
+async function assinaturaAoVivoBuscar(a: any, competencia: string): Promise<AssinaturaLinhaAoVivo[]> {
+  if (a.integracao === "infosimples") return assinaturaAoVivoInfosimples(a);
+  if (a.integracao === "asaas") return [{ rotulo: "Saldo na conta", valor: moedaTexto(await asaas.consultarSaldo()) }];
+  if (a.integracao === "hostinger") return assinaturaAoVivoHostinger(nfse.decifrarTexto(a.token_cifrado));
+  if (a.integracao === "whatsapp_meta") return assinaturaAoVivoWhatsapp(a.escritorio_id, competencia);
+  return [];
+}
+app.get("/api/financeiro/assinaturas/:id/ao-vivo", ...assinaturasSoAdmin, async (req, res) => {
+  const a = assinaturaDoEscritorio(req, Number(req.params.id));
+  if (!a || !assinaturaTemAoVivo(a)) return res.status(404).json({ error: "Este serviço não tem leitura automática." });
+  const competencia = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.competencia || "")) ? String(req.query.competencia) : hojeBrasiliaIso().slice(0, 7);
+  const chave = `${a.id}:${competencia}`;
+  const guardado = assinaturaAoVivoCache.get(chave);
+  if (guardado && req.query.forcar !== "1" && Date.now() - guardado.em < 10 * 60_000) return res.json({ linhas: guardado.linhas, lidoEm: new Date(guardado.em).toISOString() });
+  try {
+    const linhas = await assinaturaAoVivoBuscar(a, competencia);
+    assinaturaAoVivoCache.set(chave, { em: Date.now(), linhas });
+    res.json({ linhas, lidoEm: new Date().toISOString() });
+  } catch (e: any) {
+    res.status(502).json({ error: e?.message || "Não consegui consultar o fornecedor agora." });
+  }
 });
 // ---- Robô de cobrança de honorários: configuração (Financeiro > Configuração envio de boletos) ----
 // O robô em si só processa conversas do deskcomm ligado a DESKCOMM_ESCRITORIO_ID (toda a integração
