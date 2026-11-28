@@ -26416,7 +26416,9 @@ async function assinaturaAoVivoWhatsapp(escritorioId: number, competencia: strin
   const inicio = Math.floor(Date.UTC(ano, mes - 1, 1, 3) / 1000); // 00h de Brasília
   const fim = Math.min(Math.floor(Date.UTC(ano, mes, 1, 3) / 1000), Math.floor(Date.now() / 1000));
   if (fim <= inicio) return [{ rotulo: "Custo no mês", valor: "mês ainda não começou" }];
-  const campos = `currency,pricing_analytics.start(${inicio}).end(${fim}).granularity(MONTHLY).metric_types(COST,VOLUME)`;
+  // DAILY de propósito: com MONTHLY a Meta recusa janela menor que um mês inteiro ("janela de tempo
+  // muito pequena") — o mês corrente nunca passaria. Soma-se os pontos diários. Validado em produção.
+  const campos = `currency,pricing_analytics.start(${inicio}).end(${fim}).granularity(DAILY).metric_types(["COST","VOLUME"])`;
   const resp = await fetch(`https://graph.facebook.com/v27.0/${encodeURIComponent(cfg.business_account_id)}?fields=${encodeURIComponent(campos)}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) });
   const json: any = await resp.json().catch(() => null);
   if (!resp.ok) throw new Error(json?.error?.message ? `Meta: ${String(json.error.message).slice(0, 160)}` : `A Meta respondeu HTTP ${resp.status}.`);
