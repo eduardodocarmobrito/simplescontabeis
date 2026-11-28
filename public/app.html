@@ -3842,8 +3842,13 @@ function cardDetalheModal(c){
   const consultaCaixaPostal = c.tipo==='caixapostal_nao_lida' && can('dashboard','visualizar');
   const execDasNaoPago = c.tipo==='das_nao_pago' && can('dashboard','visualizar');
   const execPgfnDivida = c.tipo==='pgfn_divida_ativa' && can('dashboard','visualizar');
+  const consultaSefaEfd = c.tipo==='efd_omisso' && can('dashboard','visualizar');
   openModal(`
     <h3>${esc(c.titulo)}</h3>
+    ${consultaSefaEfd? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+      <button class="btn primary" id="efdSefaBtn" title="Entra na SEFA-PA com o certificado digital de cada empresa obrigada (sem custo)">🔄 Consultar SEFA agora</button>
+      <span id="efdSefaMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Carregando…</span>
+    </div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
       <input type="file" id="sefaImpFile" accept="application/pdf" class="hidden">
@@ -3864,6 +3869,7 @@ function cardDetalheModal(c){
     </div>`:''}
     <div class="field" style="max-width:360px; margin-bottom:10px;"><input type="text" id="cdFiltro" placeholder="Buscar por empresa…" autocomplete="off" disabled></div>
     <div id="cardDetalheBody"><div class="empty-state">Carregando…</div></div>
+    ${consultaSefaEfd? '<div id="efdSefaCobertura"></div>':''}
     <div class="modal-actions"><button class="btn" id="cdFechar">Fechar</button></div>
   `, 'min(1100px, 95vw)');
   document.getElementById('cdFechar').addEventListener('click', closeModal);
@@ -3967,6 +3973,42 @@ function cardDetalheModal(c){
     });
     acompanhar().then(()=>{ if(btn.disabled) timer = timer||0; });
   }
+  if(consultaSefaEfd){
+    const btn = document.getElementById('efdSefaBtn'), msg = document.getElementById('efdSefaMsg');
+    let timer = null;
+    const lista = (titulo, itens, linha)=> itens.length? `<details style="margin-top:8px; font-size:12.5px;"><summary style="cursor:pointer; color:var(--ink-soft);">${titulo} (${itens.length})</summary><ul style="margin:6px 0 0 18px; padding:0;">${itens.map(linha).join('')}</ul></details>` : '';
+    const mostrar = (st)=>{
+      const p = st.progresso||{}, cob = st.cobertura||{};
+      document.getElementById('efdSefaCobertura').innerHTML =
+        lista('Empresas com erro na última consulta à SEFA', cob.comErro||[], i=>`<li>${esc(i.empresaNome)} — <span style="color:var(--debit);">${esc(i.erro||'erro')}</span></li>`)
+        + lista('Empresas com Inscrição Estadual sem certificado válido guardado — essas só pelo PDF', cob.semCertificado||[], i=>`<li>${esc(i.empresaNome)}</li>`);
+      if(p.rodando){
+        btn.disabled = true; btn.textContent = 'Consultando…';
+        msg.style.color = 'var(--ink-soft)';
+        msg.textContent = `Consultando na SEFA: ${p.feitas}/${p.total} empresa(s)${p.erros?` · ${p.erros} com erro`:''} — uma a cada ${Math.round(st.intervaloSeg/60)} min, porque a SEFA bloqueia consultas seguidas. Pode fechar esta janela.`;
+        return true;
+      }
+      btn.disabled = !!st.pausa; btn.textContent = '🔄 Consultar SEFA agora';
+      msg.style.color = st.pausa||p.aviso? 'var(--debit)' : 'var(--ink-soft)';
+      const erros = (cob.comErro||[]).length, semCert = (cob.semCertificado||[]).length;
+      msg.textContent = st.pausa || `${p.aviso? p.aviso+' ' : ''}Consulta automática toda madrugada: as obrigadas à EFD todo dia e as demais com Inscrição Estadual uma vez por semana.${st.ultimaOkEm?` Última: ${fmtDateHora(st.ultimaOkEm)}.`:''} ${cob.consultadas||0} de ${cob.comCertificado||0} empresa(s) com certificado já consultada(s)${erros?` · ${erros} com erro`:''}${semCert?` · ${semCert} sem certificado válido`:''}.`;
+      return false;
+    };
+    const acompanhar = async ()=>{
+      try{
+        const st = await api('/efd-omisso/status');
+        const rodando = mostrar(st);
+        if(rodando){ timer = setTimeout(acompanhar, 5000); }
+        else if(timer!==null){ timer = null; carregar(); pageDashboard(); }
+      }catch(e){}
+    };
+    btn.addEventListener('click', async ()=>{
+      if(!confirmar('Consultar agora na SEFA as empresas obrigadas à EFD e as que estão na lista? Leva alguns minutos por empresa, porque a SEFA bloqueia consultas seguidas.')) return;
+      try{ await api('/efd-omisso/consultar', { method:'POST' }); timer = 0; acompanhar(); }
+      catch(e){ msg.style.color = 'var(--debit)'; msg.textContent = e.message; }
+    });
+    acompanhar().then(()=>{ if(btn.disabled) timer = timer||0; });
+  }
   if(consultaCaixaPostal){
     const cpBtn = document.getElementById('caixaPostalConsultarBtn');
     const cpMsg = document.getElementById('caixaPostalMsg');
@@ -4006,7 +4048,7 @@ function cardDetalheModal(c){
       }
       if(!items.length){
         // cards importáveis (EFD/CND) podem ser reimportados na hora: mantém o filtro (oculto) pra não quebrar o reload.
-        if(importavel){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma pendência de EFD importada ainda — importe o PDF da Consulta de Débitos da SEFA acima.'}</div>`; return; }
+        if(importavel){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma empresa com EFD omissa na última consulta à SEFA.'}</div>`; return; }
         filtroEl.remove(); box.innerHTML = '<div class="empty-state">Nada pendente — tudo em dia.</div>'; return;
       }
       filtroEl.style.display=''; filtroEl.disabled = false;
@@ -4144,9 +4186,19 @@ function cardDetalheModal(c){
         </tbody></table>`;
       } else if(tipo==='efd_omisso'){
         const podeLimpar = can('dashboard','visualizar');
-        box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Insc. Estadual</th><th>Competências omissas</th><th>Importado</th>${podeLimpar?'<th></th>':''}</tr></thead><tbody>
-          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td>${i.competencias.map(comp=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block;">${esc(comp)}</span>`).join('')}</td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td>${podeLimpar?`<td style="text-align:right;"><a href="#" class="efd-limpar" data-emp="${i.empresaId}" data-nome="${esc(i.empresaNome)}" title="Remover da lista — a empresa regularizou o EFD" style="text-decoration:none; color:var(--debit); font-weight:700;">✕</a></td>`:''}</tr>`).join('')}
-        </tbody></table>${podeLimpar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Clique no <b>✕</b> quando a empresa regularizar — ou apenas reimporte a Consulta SEFA atualizada (ela substitui a lista da empresa).</div>':''}`;
+        box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Insc. Estadual</th><th>Competências omissas</th><th>Atualizado</th>${podeLimpar?'<th></th>':''}</tr></thead><tbody>
+          ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td>${i.competencias.map(comp=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block;">${esc(comp)}</span>`).join('')}</td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td>${podeLimpar?`<td class="cd-nw" style="text-align:right;"><a href="#" class="efd-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none; margin-right:12px;">🔄</a><a href="#" class="efd-limpar" data-emp="${i.empresaId}" data-nome="${esc(i.empresaNome)}" title="Remover da lista — a empresa regularizou o EFD" style="text-decoration:none; color:var(--debit); font-weight:700;">✕</a></td>`:''}</tr>`).join('')}
+        </tbody></table>${podeLimpar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Entregou o EFD? Clique no <b>🔄</b> pra consultar a empresa na SEFA de novo — ou no <b>✕</b> pra tirar da lista na mão. A consulta automática da madrugada também atualiza sozinha.</div>':''}`;
+        if(podeLimpar) box.querySelectorAll('.efd-consultar').forEach(a=>a.addEventListener('click', async (ev)=>{
+          ev.preventDefault();
+          if(a.dataset.ocupado) return;
+          a.dataset.ocupado = '1'; a.textContent = '⏳';
+          try{
+            const r = await api('/efd-omisso/empresa/'+a.dataset.emp+'/consultar', { method:'POST' });
+            toast(r.competencias? `${r.empresaNome}: ${r.competencias} competência(s) de EFD omissa(s) na SEFA.` : `${r.empresaNome}: nenhuma EFD omissa na SEFA.`, 'ok');
+            carregar(); pageDashboard();
+          }catch(e){ toast(e.message,'err'); a.textContent = '🔄'; delete a.dataset.ocupado; }
+        }));
         if(podeLimpar) box.querySelectorAll('.efd-limpar').forEach(a=>a.addEventListener('click', async (ev)=>{
           ev.preventDefault();
           if(!confirmar('Remover '+a.dataset.nome+' da lista de EFD omisso? Use quando a empresa já regularizou.')) return;

@@ -1,0 +1,190 @@
+// Consulta de obrigações em aberto na SEFA-PA (Portal de Serviços › "Consulta de Débitos") — a mesma
+// fonte do PDF "Consulta de Débitos / Obrigações Acessórias". Restrições do portal, validadas ao vivo
+// em 2026-11-28: só responde a IP do Brasil e a navegador de verdade (por isso Playwright + SEFA_PROXY,
+// o túnel SOCKS do serviço systemd "sefa-tunel" da VPS); o login por certificado A1 não tem CAPTCHA;
+// cada certificado só enxerga os estabelecimentos do próprio CNPJ; e poucos logins seguidos fazem o
+// portal bloquear o IP com "410 Gone" — daí carregar só documento + API e nunca consultar em rajada.
+import crypto from "crypto";
+
+const HOST = "app.sefa.pa.gov.br";
+const ORIGEM = `https://${HOST}`;
+const SERVICO = `${ORIGEM}/consulta-todas-obrigacoes/#/consulta`;
+const API = "/consulta-todas-obrigacoes-api/api";
+
+// Portal fora do ar, inalcançável ou bloqueando o IP: não é problema da empresa consultada.
+export class SefaPaIndisponivel extends Error {
+  constructor(mensagem: string, public bloqueio = false) {
+    super(mensagem);
+  }
+}
+
+export type AcessoriaSefaPa = { cnpj: string; inscricao: string | null; codigo: string; nome: string; competencia: string | null; situacao: string | null };
+export type ConsultaSefaPa = {
+  login: string;
+  cnpjsVinculados: string[];
+  acessorias: AcessoriaSefaPa[];
+  debitosPorCnpj: Record<string, number>;
+};
+
+const soDigitos = (v: any) => String(v ?? "").replace(/\D/g, "");
+
+export async function abrirNavegadorSefaPa(): Promise<any> {
+  const { chromium } = require("playwright");
+  const proxy = (process.env.SEFA_PROXY || "").trim();
+  return chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(proxy ? { proxy: { server: proxy } } : {}) });
+}
+
+function competenciaDe(a: any): string | null {
+  const p = String(a?.periodo ?? "");
+  if (/^20\d{2}(0[1-9]|1[0-2])$/.test(p)) return p;
+  const m = /^(0[1-9]|1[0-2])\/(20\d{2})$/.exec(String(a?.periodoFormatado ?? "").trim());
+  return m ? `${m[2]}${m[1]}` : null;
+}
+
+function statusIndisponivel(status: number, onde: string): SefaPaIndisponivel {
+  const bloqueio = status === 410 || status === 429 || status === 403;
+  return new SefaPaIndisponivel(`Portal da SEFA-PA respondeu ${status} ${onde}${bloqueio ? " — bloqueio temporário por excesso de acessos" : ""}.`, bloqueio);
+}
+
+// Entra no portal com o certificado informado e devolve as obrigações em aberto de todos os
+// estabelecimentos que ele enxerga. Reaproveita um browser já aberto ou abre/fecha um só pra esta chamada.
+export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; certPem: string }, browserExterno?: any): Promise<ConsultaSefaPa> {
+  const browser = browserExterno || (await abrirNavegadorSefaPa());
+  const ctx = await browser.newContext({ locale: "pt-BR" });
+  try {
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(45000);
+    await page.route("**/*", (r: any) => {
+      const req = r.request();
+      const tipo = req.resourceType();
+      return new URL(req.url()).hostname === HOST && (tipo === "document" || tipo === "fetch" || tipo === "xhr") ? r.continue() : r.abort();
+    });
+
+    let resp: any;
+    try {
+      resp = await page.goto(`${ORIGEM}/pservicos/autenticacao?servico=${Buffer.from(SERVICO).toString("base64")}`, { waitUntil: "domcontentloaded", timeout: 60000 });
+    } catch (e: any) {
+      throw new SefaPaIndisponivel(`Portal da SEFA-PA não respondeu (${String(e.message).split("\n")[0].slice(0, 120)}).`);
+    }
+    if (!resp || resp.status() !== 200) throw statusIndisponivel(resp ? resp.status() : 0, "na tela de login");
+    if (!(await page.evaluate(() => !!document.querySelector("#formulario input[name=assinatura]")))) {
+      throw new SefaPaIndisponivel("A tela de login da SEFA-PA veio sem o formulário de certificado digital.");
+    }
+
+    const d: { s: number; t: string } = await page.evaluate(async () => {
+      try {
+        const x = await fetch("/pservicos/certificado/desafio?_=" + Date.now(), { credentials: "include", headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" } });
+        return { s: x.status, t: await x.text() };
+      } catch (e) {
+        return { s: 0, t: String(e) };
+      }
+    });
+    if (d.s !== 200) throw statusIndisponivel(d.s, "ao pedir o desafio do login");
+    const desafio = String(JSON.parse(d.t).desafio || "");
+    if (!desafio) throw new SefaPaIndisponivel("A SEFA-PA não devolveu o desafio do login por certificado.");
+    // O mesmo que o plugin de certificado (Lacuna Web PKI) faz no navegador: assina os bytes do desafio.
+    const assinatura = crypto.sign("RSA-SHA256", Buffer.from(desafio, "base64"), cert.privateKeyPem).toString("base64");
+    const certificado = cert.certPem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+
+    try {
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 60000 }),
+        page.evaluate(
+          (v: any) => {
+            const f = document.querySelector("#formulario") as any;
+            f.querySelector("input[name=desafio]").value = v.desafio;
+            f.querySelector("input[name=certificado]").value = v.certificado;
+            f.querySelector("input[name=assinatura]").value = v.assinatura;
+            f.submit();
+          },
+          { desafio, certificado, assinatura }
+        ),
+      ]);
+    } catch (e: any) {
+      throw new SefaPaIndisponivel(`A SEFA-PA não respondeu ao login (${String(e.message).split("\n")[0].slice(0, 120)}).`);
+    }
+    const token = ((await ctx.cookies(ORIGEM + "/")) as any[]).find((c) => c.name === "_const_autenticador_token_");
+    if (!token) {
+      const texto: string = await page.evaluate(() => {
+        const avisos = Array.from(document.querySelectorAll(".alert, #notices")).map((e) => ((e as any).innerText || "").trim()).filter(Boolean);
+        return (avisos.join(" | ") || (document.body ? document.body.innerText : "")).replace(/\s+/g, " ").slice(0, 200);
+      });
+      if (/410 Gone|no longer available/i.test(texto)) throw statusIndisponivel(410, "no login");
+      throw new Error(`A SEFA-PA não aceitou o certificado: ${texto || "sem mensagem do portal"}`);
+    }
+    let login = "";
+    try {
+      login = String(JSON.parse(Buffer.from(String(token.value).split(".")[1], "base64").toString("utf8")).sub || "");
+    } catch {
+      /* cai no erro abaixo */
+    }
+    if (!login) throw new Error("A SEFA-PA abriu a sessão, mas não identificou o titular do certificado.");
+
+    const api = async (method: "GET" | "POST", url: string, body?: any): Promise<any> => {
+      const r: { s: number; t: string } = await page.evaluate(
+        async (a: any) => {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 150000);
+          try {
+            const x = await fetch(a.url, {
+              method: a.method,
+              credentials: "include",
+              signal: ctl.signal,
+              headers: { Accept: "application/json, text/plain, */*", GetUrl: "consulta-todas-obrigacoes/#/consulta", usuarioLogado: a.login, ...(a.body ? { "Content-Type": "application/json" } : {}) },
+              body: a.body ? JSON.stringify(a.body) : undefined,
+            });
+            return { s: x.status, t: await x.text() };
+          } catch (e) {
+            return { s: 0, t: String(e) };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        { method, url, body, login }
+      );
+      if (r.s === 200) return JSON.parse(r.t);
+      if (r.s === 0 || r.s === 410 || r.s === 429 || r.s === 403 || r.s >= 500) throw r.s === 0 ? new SefaPaIndisponivel("A consulta na SEFA-PA não respondeu a tempo.") : statusIndisponivel(r.s, "na consulta");
+      throw new Error(`A SEFA-PA recusou a consulta (${r.s}).`);
+    };
+
+    try {
+      const vinculos: any[] = (await api("GET", `${API}/usuario/vinculos?usuarioLogado=${encodeURIComponent(login)}`))?.vinculos || [];
+      const estabelecimentos = vinculos.filter((v) => v && soDigitos(v.cnpj).length === 14).map((v) => ({ cnpj: soDigitos(v.cnpj), ie: soDigitos(v.inscricao) }));
+      const cnpjs = [...new Set(estabelecimentos.map((e) => e.cnpj))];
+      if (!cnpjs.length) return { login, cnpjsVinculados: [], acessorias: [], debitosPorCnpj: {} };
+
+      const resposta = await api("POST", `${API}/obrigacoes/cnpj_lista`, { cnpjs });
+      const [principais, acessorias] = Array.isArray(resposta) ? resposta : [[], []];
+      const cnpjPorIe = new Map(estabelecimentos.filter((e) => e.ie).map((e) => [e.ie, e.cnpj] as [string, string]));
+      const cnpjDe = (item: any): string => {
+        const direto = soDigitos(item?.cnpj ?? item?.cpfCnpj);
+        if (direto.length === 14) return direto;
+        return cnpjPorIe.get(soDigitos(item?.inscricao ?? item?.ie)) || (cnpjs.length === 1 ? cnpjs[0] : "");
+      };
+      const debitosPorCnpj: Record<string, number> = {};
+      for (const p of Array.isArray(principais) ? principais : []) {
+        const c = cnpjDe(p);
+        if (c) debitosPorCnpj[c] = (debitosPorCnpj[c] || 0) + 1;
+      }
+      return {
+        login,
+        cnpjsVinculados: cnpjs,
+        acessorias: (Array.isArray(acessorias) ? acessorias : []).map((a: any) => ({
+          cnpj: cnpjDe(a),
+          inscricao: soDigitos(a?.inscricao) || null,
+          codigo: String(a?.codigo ?? "").trim(),
+          nome: String(a?.nome ?? "").trim(),
+          competencia: competenciaDe(a),
+          situacao: a?.situacao ? String(a.situacao) : null,
+        })),
+        debitosPorCnpj,
+      };
+    } finally {
+      // Encerra a sessão no portal (o token valeria 24h); "manual" pra não seguir o redirecionamento.
+      await page.evaluate(() => fetch("/pservicos/autenticacao/sair", { credentials: "include", redirect: "manual" }).then(() => null, () => null)).catch(() => {});
+    }
+  } finally {
+    await ctx.close().catch(() => {});
+    if (!browserExterno) await browser.close().catch(() => {});
+  }
+}

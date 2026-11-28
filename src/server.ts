@@ -31,6 +31,7 @@ import * as danfse from "./danfse";
 import * as whatsapp from "./whatsapp";
 import * as nfe from "./nfe";
 import * as cndRedencao from "./cnd-redencao";
+import * as sefaPa from "./sefa-pa";
 import * as licencasRedencao from "./licencas-redencao";
 import * as nfePdf from "./nfe-pdf";
 import * as ofx from "./ofx";
@@ -16463,6 +16464,227 @@ function cardEfdOmisso(user: any): any[] {
   }
   return [...porEmpresa.values()];
 }
+
+// ---------- EFD omisso: consulta automática na SEFA-PA (ver src/sefa-pa.ts) ----------
+// Cada empresa entra no portal com o PRÓPRIO certificado (o do escritório não enxerga os clientes).
+// O portal bloqueia o IP por uns 10 min com poucos logins seguidos, então é uma empresa por vez, com
+// intervalo longo, de madrugada; no primeiro sinal de bloqueio a rodada para e só volta depois.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS efd_sefa_consultas (
+    empresa_id INTEGER PRIMARY KEY,
+    escritorio_id INTEGER NOT NULL,
+    consultado_em TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    ok_em TEXT,
+    erro TEXT,
+    efd_omissas INTEGER NOT NULL DEFAULT 0,
+    outras_acessorias INTEGER NOT NULL DEFAULT 0,
+    debitos INTEGER NOT NULL DEFAULT 0,
+    resumo TEXT
+  );
+  CREATE TABLE IF NOT EXISTS efd_sefa_rotina (
+    dia TEXT NOT NULL,
+    escritorio_id INTEGER NOT NULL,
+    tentativa_em TEXT,
+    concluida_em TEXT,
+    aviso TEXT,
+    PRIMARY KEY (dia, escritorio_id)
+  );
+`);
+const EFD_SEFA_HORA_INICIO = 1; // de Brasília
+const EFD_SEFA_INTERVALO_MS = Math.max(30, Number(process.env.SEFA_INTERVALO_SEG) || 120) * 1000;
+const EFD_SEFA_OUTRAS_POR_NOITE = 10;
+let efdSefaUltimoLoginEm = 0;
+let efdSefaPausadoAte = 0;
+let efdSefaProgresso: { rodando: boolean; escritorioId: number | null; origem: string | null; total: number; feitas: number; erros: number; iniciadaEm: string | null; concluidaEm: string | null; aviso: string | null } =
+  { rodando: false, escritorioId: null, origem: null, total: 0, feitas: 0, erros: 0, iniciadaEm: null, concluidaEm: null, aviso: null };
+const efdSefaHorasDesde = (quando: string | null): number => (quando ? (Date.now() - Date.parse(quando.replace(" ", "T") + "Z")) / 3600_000 : Infinity);
+function efdSefaAvisoPausa(): string {
+  const hora = new Date(efdSefaPausadoAte).toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" });
+  return `A SEFA está temporariamente sem responder às consultas automáticas — nova tentativa às ${hora}.`;
+}
+// Empresas PJ do Pará com Inscrição Estadual. "obrigada" = regime normal (quem entrega EFD ICMS/IPI);
+// as demais entram num rodízio semanal, só pra pegar quem a SEFA passou a cobrar sem a gente saber.
+function efdSefaEmpresas(escritorioId: number): any[] {
+  const agoraIso = new Date().toISOString();
+  return (sqlite
+    .prepare(
+      `SELECT e.id, e.nome, e.cnpj, e.regime_tributario as regime, c.arquivo_path, c.senha_cifrada, c.validade_ate as validadeAte,
+              s.consultado_em as consultadoEm, s.ok, s.ok_em as okEm, s.erro
+       FROM empresas e
+       LEFT JOIN nfe_busca_config c ON c.empresa_id = e.id
+       LEFT JOIN efd_sefa_consultas s ON s.empresa_id = e.id
+       WHERE e.escritorio_id = ? AND e.ativo = 1 AND UPPER(TRIM(COALESCE(e.uf, ''))) = 'PA' AND TRIM(COALESCE(e.inscricao_estadual, '')) != ''
+       ORDER BY e.nome`
+    )
+    .all(escritorioId) as any[])
+    .filter((r) => soDigitos(r.cnpj).length === 14)
+    .map((r) => ({ ...r, temCertificado: !!(r.arquivo_path && r.validadeAte && r.validadeAte > agoraIso), obrigada: r.regime === "lucro_presumido" || r.regime === "lucro_real" }));
+}
+// Grava a foto de cada estabelecimento que o login enxergou (um certificado da matriz cobre as filiais).
+function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa): Set<number> {
+  const porCnpj = new Map<string, number>();
+  for (const e of sqlite.prepare(`SELECT id, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[]) porCnpj.set(soDigitos(e.cnpj), e.id);
+  const del = sqlite.prepare(`DELETE FROM efd_omissos WHERE escritorio_id = ? AND empresa_id = ?`);
+  const ins = sqlite.prepare(`INSERT OR IGNORE INTO efd_omissos (escritorio_id, empresa_id, obrigacao, competencia, inscricao_estadual) VALUES (?, ?, ?, ?, ?)`);
+  const reg = sqlite.prepare(
+    `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, ok_em, erro, efd_omissas, outras_acessorias, debitos, resumo)
+     VALUES (?, ?, datetime('now'), 1, datetime('now'), NULL, ?, ?, ?, ?)
+     ON CONFLICT(empresa_id) DO UPDATE SET escritorio_id = excluded.escritorio_id, consultado_em = excluded.consultado_em, ok = 1, ok_em = excluded.ok_em, erro = NULL,
+       efd_omissas = excluded.efd_omissas, outras_acessorias = excluded.outras_acessorias, debitos = excluded.debitos, resumo = excluded.resumo`
+  );
+  const cobertas = new Set<number>();
+  sqlite.exec("BEGIN");
+  try {
+    for (const cnpj of r.cnpjsVinculados) {
+      const empresaId = porCnpj.get(cnpj);
+      if (!empresaId) continue;
+      const itens = r.acessorias.filter((a) => a.cnpj === cnpj);
+      const efd = itens.filter((a) => /EFD/i.test(a.nome) && a.competencia);
+      del.run(escritorioId, empresaId);
+      for (const a of efd) ins.run(escritorioId, empresaId, [a.codigo, a.nome.toUpperCase()].filter(Boolean).join("-"), a.competencia, a.inscricao);
+      const porOrigem = new Map<string, number>();
+      for (const a of itens) {
+        const k = [a.codigo, a.nome].filter(Boolean).join("-") || "?";
+        porOrigem.set(k, (porOrigem.get(k) || 0) + 1);
+      }
+      reg.run(empresaId, escritorioId, efd.length, itens.length - efd.length, r.debitosPorCnpj[cnpj] || 0, [...porOrigem].map(([k, n]) => `${k}: ${n}`).join("; ").slice(0, 300) || null);
+      cobertas.add(empresaId);
+    }
+    sqlite.exec("COMMIT");
+  } catch (e) {
+    sqlite.exec("ROLLBACK");
+    throw e;
+  }
+  return cobertas;
+}
+async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<Set<number>> {
+  efdSefaUltimoLoginEm = Date.now();
+  try {
+    const cobertas = efdSefaGravar(escritorioId, await sefaPa.consultarObrigacoesSefaPa(nfeCarregarCertificado(emp)));
+    if (!cobertas.has(emp.id)) throw new Error("O certificado guardado não enxerga o CNPJ desta empresa na SEFA-PA (sem vínculo no portal).");
+    return cobertas;
+  } catch (e: any) {
+    if (e instanceof sefaPa.SefaPaIndisponivel) {
+      efdSefaPausadoAte = Date.now() + (e.bloqueio ? 60 : 30) * 60_000;
+      throw e;
+    }
+    sqlite
+      .prepare(
+        `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, erro) VALUES (?, ?, datetime('now'), 0, ?)
+         ON CONFLICT(empresa_id) DO UPDATE SET consultado_em = excluded.consultado_em, ok = 0, erro = excluded.erro`
+      )
+      .run(emp.id, escritorioId, String(e.message || e).slice(0, 300));
+    throw e;
+  }
+}
+// "noturna": obrigadas (e quem já está na lista) que não foram consultadas nas últimas 20h + um lote das
+// demais que estão há uma semana sem consulta. "manual": só as obrigadas/listadas, agora.
+async function efdSefaRodar(escritorioId: number, origem: "noturna" | "manual"): Promise<void> {
+  if (efdSefaProgresso.rodando) return;
+  const dia = agoraBrasiliaTextos().data;
+  const comCertificado = efdSefaEmpresas(escritorioId).filter((e) => e.temCertificado);
+  const listadas = new Set((sqlite.prepare(`SELECT DISTINCT empresa_id as id FROM efd_omissos WHERE escritorio_id = ?`).all(escritorioId) as any[]).map((r) => r.id));
+  const prioritarias = comCertificado.filter((e) => e.obrigada || listadas.has(e.id));
+  const outras = comCertificado
+    .filter((e) => !e.obrigada && !listadas.has(e.id) && efdSefaHorasDesde(e.okEm) > 24 * 7 - 4)
+    .sort((a, b) => String(a.okEm || "").localeCompare(String(b.okEm || "")))
+    .slice(0, EFD_SEFA_OUTRAS_POR_NOITE);
+  const fila = origem === "manual" ? prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 0.25) : [...prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 20), ...outras];
+  efdSefaProgresso = { rodando: true, escritorioId, origem, total: fila.length, feitas: 0, erros: 0, iniciadaEm: new Date().toISOString(), concluidaEm: null, aviso: null };
+  if (origem === "noturna") {
+    sqlite
+      .prepare(`INSERT INTO efd_sefa_rotina (dia, escritorio_id, tentativa_em) VALUES (?, ?, datetime('now')) ON CONFLICT(dia, escritorio_id) DO UPDATE SET tentativa_em = excluded.tentativa_em, aviso = NULL`)
+      .run(dia, escritorioId);
+  }
+  const cobertas = new Set<number>();
+  let interrompida: string | null = null;
+  try {
+    for (const emp of fila) {
+      if (!cobertas.has(emp.id)) {
+        const espera = efdSefaUltimoLoginEm + EFD_SEFA_INTERVALO_MS - Date.now();
+        if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+        try {
+          for (const id of await efdSefaConsultarEmpresa(escritorioId, emp)) cobertas.add(id);
+        } catch (e: any) {
+          if (e instanceof sefaPa.SefaPaIndisponivel) {
+            interrompida = e.message;
+            break;
+          }
+          efdSefaProgresso.erros++;
+          console.error(`[EFD SEFA] ${emp.nome}:`, e.message);
+        }
+      }
+      efdSefaProgresso.feitas++;
+    }
+  } finally {
+    efdSefaProgresso.rodando = false;
+    efdSefaProgresso.concluidaEm = new Date().toISOString();
+    efdSefaProgresso.aviso = interrompida;
+    if (origem === "noturna") {
+      sqlite
+        .prepare(`UPDATE efd_sefa_rotina SET concluida_em = CASE WHEN ? IS NULL THEN datetime('now') ELSE NULL END, aviso = ? WHERE dia = ? AND escritorio_id = ?`)
+        .run(interrompida, interrompida, dia, escritorioId);
+    }
+    console.log(`[EFD SEFA] rodada ${origem} do escritório ${escritorioId}: ${efdSefaProgresso.feitas}/${efdSefaProgresso.total}, ${efdSefaProgresso.erros} com erro${interrompida ? ` — interrompida: ${interrompida}` : ""}`);
+  }
+}
+function efdSefaAgendador() {
+  if (efdSefaProgresso.rodando || Date.now() < efdSefaPausadoAte) return;
+  const { data: dia } = agoraBrasiliaTextos();
+  if (agoraBrasilia().hora < EFD_SEFA_HORA_INICIO) return;
+  for (const { id } of sqlite.prepare(`SELECT id FROM escritorios ORDER BY id`).all() as any[]) {
+    if (sqlite.prepare(`SELECT 1 FROM efd_sefa_rotina WHERE dia = ? AND escritorio_id = ? AND concluida_em IS NOT NULL`).get(dia, id)) continue;
+    if (!efdSefaEmpresas(id).some((e) => e.temCertificado)) continue;
+    void efdSefaRodar(id, "noturna").catch((e) => console.error("[EFD SEFA] rodada:", e.message));
+    return;
+  }
+}
+setInterval(efdSefaAgendador, 10 * 60_000);
+app.post("/api/efd-omisso/consultar", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  if (efdSefaProgresso.rodando) return res.status(409).json({ error: "A consulta na SEFA já está em andamento." });
+  if (Date.now() < efdSefaPausadoAte) return res.status(409).json({ error: efdSefaAvisoPausa() });
+  void efdSefaRodar(user.escritorioId, "manual").catch((e) => console.error("[EFD SEFA] rodada:", e.message));
+  res.json({ ok: true });
+});
+app.post("/api/efd-omisso/empresa/:id/consultar", blockCliente, requirePermissao("dashboard", "visualizar"), async (req, res) => {
+  const user = (req as any).user;
+  const empresaId = Number(req.params.id);
+  if (!podeAcessarEmpresa(user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  if (efdSefaProgresso.rodando) return res.status(409).json({ error: "Há uma consulta geral na SEFA em andamento — aguarde ela terminar." });
+  if (Date.now() < efdSefaPausadoAte) return res.status(409).json({ error: efdSefaAvisoPausa() });
+  const emp = efdSefaEmpresas(user.escritorioId).find((e) => e.id === empresaId);
+  if (!emp) return res.status(400).json({ error: "Esta empresa não tem CNPJ e Inscrição Estadual do Pará no cadastro." });
+  if (!emp.temCertificado) return res.status(400).json({ error: "Esta empresa não tem certificado digital válido guardado (Empresas › Configurações) — sem ele não dá pra entrar na SEFA." });
+  const espera = efdSefaUltimoLoginEm + 60_000 - Date.now();
+  if (espera > 0) return res.status(429).json({ error: `Aguarde ${Math.ceil(espera / 1000)}s antes de consultar outra empresa — a SEFA bloqueia consultas seguidas.` });
+  try {
+    await efdSefaConsultarEmpresa(user.escritorioId, emp);
+    const competencias = (sqlite.prepare(`SELECT COUNT(*) as n FROM efd_omissos WHERE empresa_id = ?`).get(empresaId) as any).n;
+    res.json({ ok: true, empresaNome: emp.nome, competencias });
+  } catch (e: any) {
+    res.status(e instanceof sefaPa.SefaPaIndisponivel ? 503 : 500).json({ error: e.message });
+  }
+});
+app.get("/api/efd-omisso/status", requirePermissao("dashboard", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const visiveis = new Set(empresasVisiveis(user));
+  const empresas = efdSefaEmpresas(user.escritorioId).filter((e) => visiveis.has(e.id));
+  const comCertificado = empresas.filter((e) => e.temCertificado);
+  res.json({
+    progresso: efdSefaProgresso.escritorioId === user.escritorioId ? efdSefaProgresso : { rodando: false },
+    pausa: Date.now() < efdSefaPausadoAte ? efdSefaAvisoPausa() : null,
+    intervaloSeg: EFD_SEFA_INTERVALO_MS / 1000,
+    ultimaOkEm: empresas.map((e) => e.okEm).filter(Boolean).sort().pop() || null,
+    cobertura: {
+      comCertificado: comCertificado.length,
+      consultadas: empresas.filter((e) => e.okEm).length,
+      comErro: comCertificado.filter((e) => e.consultadoEm && !e.ok).map((e) => ({ empresaNome: e.nome, erro: e.erro, consultadoEm: e.consultadoEm })),
+      semCertificado: empresas.filter((e) => !e.temCertificado && efdSefaHorasDesde(e.okEm) > 24 * 8).map((e) => ({ empresaNome: e.nome })),
+    },
+  });
+});
 
 // ===================== Certidão de Débitos Estaduais (CND) — SEFA =====================
 // Lê o PDF da Certidão (ex.: SEFA-PA). O documento tem natureza TRIBUTÁRIA e NÃO TRIBUTÁRIA; pega o
