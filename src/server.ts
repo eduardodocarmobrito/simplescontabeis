@@ -16964,25 +16964,31 @@ app.post("/api/cnd/:esfera/empresa/:id/consultar", blockCliente, requirePermissa
     return res.status(400).json({ error: "Consulta automática indisponível para esta esfera (só Estadual e Municipal)." });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
-// Agendador: 2x/dia, consulta SÓ as certidões vencidas/ausentes (por vencimento de cada uma) —
+// Agendador estadual (Infosimples, pago): 2x/dia, consulta SÓ as certidões vencidas/ausentes —
 // não reconsulta uma negativa ainda válida. Começa no primeiro tick (+12h), nunca no boot.
 setInterval(() => {
   const cfgs = sqlite.prepare(`SELECT escritorio_id, token_cifrado FROM infosimples_config WHERE ativo = 1`).all() as any[];
   for (const c of cfgs) {
+    if (!c.token_cifrado) continue;
     sqlite.prepare(`UPDATE infosimples_config SET ultima_execucao_em = datetime('now') WHERE escritorio_id = ?`).run(c.escritorio_id);
     (async () => {
-      // Estadual via Infosimples (só se tem token). Municipal via portal de Redenção (sem token/custo).
-      if (c.token_cifrado) {
-        for (const esfera of Object.keys(INFOSIMPLES_ENDPOINTS) as CndEsfera[]) {
-          try { const r = await infosimplesConsultarCertidoes(c.escritorio_id, esfera, { somenteDevidas: true }); if (r.consultadas) console.log(`[cnd ${esfera}] ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); }
-          catch (e: any) { console.error(`[cnd ${esfera}]`, e.message); }
-        }
+      for (const esfera of Object.keys(INFOSIMPLES_ENDPOINTS) as CndEsfera[]) {
+        try { const r = await infosimplesConsultarCertidoes(c.escritorio_id, esfera, { somenteDevidas: true }); if (r.consultadas) console.log(`[cnd ${esfera}] ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); }
+        catch (e: any) { console.error(`[cnd ${esfera}]`, e.message); }
       }
-      try { const r = await cndMunicipalConsultarTodas(c.escritorio_id, { somenteDevidas: true }); if (r.consultadas) console.log(`[cnd municipal] ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); }
-      catch (e: any) { console.error(`[cnd municipal]`, e.message); }
     })();
   }
 }, 12 * 60 * 60 * 1000);
+// Agendador municipal (portal de Redenção, gratuito): 1x/hora, todos os escritórios —
+// salta empresas cuja certidão ainda está válida (somenteDevidas=true).
+setInterval(() => {
+  const escritorios = sqlite.prepare(`SELECT id FROM escritorios`).all() as any[];
+  for (const { id } of escritorios) {
+    cndMunicipalConsultarTodas(id, { somenteDevidas: true })
+      .then((r) => { if (r.consultadas) console.log(`[cnd municipal] escritório ${id}: ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); })
+      .catch((e: any) => console.error(`[cnd municipal] escritório ${id}:`, e.message));
+  }
+}, 60 * 60_000);
 
 // ---------- Alvará / Licença Sanitária: Prefeitura de Redenção-PA (portal "Empresa Digital") ----------
 // Diferente da CND (consulta pública por CNPJ), aqui o login é com CNPJ+senha DA PRÓPRIA EMPRESA —
