@@ -2202,6 +2202,10 @@ sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) 
 // Reforma Tributária (IBS/CBS) como módulo vendido à empresa-cliente. Exige assinatura ativa para
 // o cliente acessar a tela — diferente dos módulos gateless onde escritorioTemFuncionalidade basta.
 sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) VALUES ('reforma', 'Reforma Tributária (IBS/CBS)', 0)`);
+// Notas de Entradas/Saídas (Busca de XML self-service do cliente) — mesmo esquema do 'reforma': módulo
+// do catálogo cobrado por empresa-cliente, distinto do módulo do ESCRITÓRIO "busca_xml_nfe" (que só
+// diz se a plataforma oferece a funcionalidade pro escritório, não se o cliente pagou por acesso).
+sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) VALUES ('nfe-busca', 'Notas de Entradas/Saídas (XML)', 0)`);
 // Migração leve: cobrança da licença de escritório via Asaas reaproveita um customerId entre módulos.
 {
   const cols = sqlite.prepare(`PRAGMA table_info(escritorios)`).all() as any[];
@@ -5559,21 +5563,31 @@ app.get("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
   const rows = sqlite.prepare(`SELECT pagina FROM cliente_paginas_visiveis WHERE user_id = ?`).all(Number(req.params.id)) as any[];
   res.json({ paginas: rows.map((r) => r.pagina) });
 });
+// Páginas do Cliente cujo módulo exige assinatura PRÓPRIA da empresa-cliente (mesmo conceito do
+// MODULOS_CLIENTE_REQUEREM_ASSINATURA do front-end) — ao marcar a aba, garante que o módulo apareça
+// pra contratar na Assinatura (sem_teste=1: vai direto pro pagamento, sem trial), se ainda não tiver
+// contrato. Extensível: um módulo novo só precisa de uma entrada aqui, não de um bloco if novo.
+const PAGINA_CLIENTE_MODULO_PAGO: Record<string, string> = { "minha-reforma": "reforma", "notas-entrada": "nfe-busca" };
+// Sem contrato ainda → deixa o módulo como OFERTA na Assinatura do cliente. Upsert (não "OR IGNORE"):
+// se já existia preço combinado pra empresa (linha com sem_teste = 0), o módulo continuaria escondido
+// da Assinatura e o cliente ficaria com a aba marcada sem ter como contratar.
+function clienteModuloPagoOfertar(empresaId: number, moduloChave: string) {
+  if (sqlite.prepare(`SELECT 1 FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(empresaId, moduloChave)) return;
+  sqlite
+    .prepare(`INSERT INTO empresa_modulos_preco_previo (empresa_id, modulo_chave, sem_teste, oculto) VALUES (?, ?, 1, 0) ON CONFLICT(empresa_id, modulo_chave) DO UPDATE SET sem_teste = 1`)
+    .run(empresaId, moduloChave);
+}
 // Body { paginas: [...] } vazio ou omitido = sem restrição (cliente vê todas as próprias páginas)
 // — só grava linhas quando o admin explicitamente restringe a algumas.
 app.put("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const paginas: string[] = Array.isArray(req.body?.paginas) ? req.body.paginas.filter((p: string) => PAGINAS_CLIENTE_VALIDAS.includes(p)) : [];
-  // Quando 'minha-reforma' é adicionada, criar entrada em empresa_modulos_preco_previo para que o módulo
-  // apareça na tela de Assinatura do cliente como "Aguardando pagamento" (sem trial, vai direto ao pagamento).
-  if (paginas.includes("minha-reforma")) {
+  for (const [pagina, moduloChave] of Object.entries(PAGINA_CLIENTE_MODULO_PAGO)) {
+    if (!paginas.includes(pagina)) continue;
     const empresas = sqlite.prepare(`SELECT empresa_id FROM cliente_empresas WHERE user_id = ?`).all(userId) as any[];
     for (const { empresa_id } of empresas) {
-      const jaTemContrato = sqlite.prepare(`SELECT 1 FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = 'reforma'`).get(empresa_id);
-      if (!jaTemContrato) {
-        sqlite.prepare(`INSERT OR IGNORE INTO empresa_modulos_preco_previo (empresa_id, modulo_chave, sem_teste, oculto) VALUES (?, 'reforma', 1, 0)`).run(empresa_id);
-      }
+      clienteModuloPagoOfertar(empresa_id, moduloChave);
     }
   }
   sqlite.prepare(`DELETE FROM cliente_paginas_visiveis WHERE user_id = ?`).run(userId);
@@ -13264,6 +13278,11 @@ app.get("/api/nfe/minha-empresa/documentos", requireCliente, (req, res) => {
   if (!user.empresaId) return res.json({ items: [], moduloAtivo: false });
   const moduloAtivo = escritorioTemModulo(user.escritorioId, "busca_xml_nfe");
   if (!moduloAtivo) return res.json({ items: [], moduloAtivo: false });
+  // Módulo do ESCRITÓRIO (acima) é "a plataforma oferece isso" — separado da assinatura da EMPRESA-
+  // CLIENTE em si (chave 'nfe-busca' no catálogo, igual ao padrão já usado pra 'reforma'/'nfse').
+  // Esta listagem também alimenta o "Vincular a um documento" da conciliação do Financeiro do cliente
+  // (finOfxDocumentosParaVincular), por isso quem tem o Financeiro continua lendo a lista.
+  if (!empresaTemAcessoModulo(user.empresaId, "nfe-busca") && !empresaTemAcessoModulo(user.empresaId, "financeiro")) return res.json({ items: [], moduloAtivo: false });
   const direcao = req.query.direcao === "emitida" ? "emitida" : "recebida";
   // Mesma lógica rica (flags/qtd_itens/IBS-CBS/manifestação/eventos) que a tela do escritório usa, só
   // restrita à própria empresa — igual pedido pelo usuário: o cliente vê os mesmos marcadores/opções
@@ -13287,6 +13306,7 @@ app.get("/api/nfe/minha-empresa/dashboard", requireCliente, (req, res) => {
   if (!user.empresaId) return res.json({ moduloAtivo: false });
   const moduloAtivo = escritorioTemModulo(user.escritorioId, "busca_xml_nfe");
   if (!moduloAtivo) return res.json({ moduloAtivo: false });
+  if (!empresaTemAcessoModulo(user.empresaId, "nfe-busca")) return res.json({ moduloAtivo: false });
   const dataDe = typeof req.query.dataDe === "string" && req.query.dataDe ? req.query.dataDe : null;
   const dataAte = typeof req.query.dataAte === "string" && req.query.dataAte ? req.query.dataAte : null;
   const direcao = req.query.direcao === "emitida" ? "emitida" : "recebida";
@@ -14452,7 +14472,7 @@ app.post("/api/reforma/enviar-cliente", blockCliente, requirePermissao("reforma"
   if (!enviados.email.length && !enviados.whatsapp.length) return res.status(502).json({ error: erros.join(" · ") || "Nenhum envio concluído." });
   res.json({ ok: true, enviados, erros, documentos: arquivos.map((a) => a.nome) });
 });
-app.get("/api/nfe/minha-empresa/documentos/:id/xml", requireCliente, (req, res) => {
+app.get("/api/nfe/minha-empresa/documentos/:id/xml", requireCliente, requireModuloAtivo("nfe-busca"), (req, res) => {
   const user = (req as any).user;
   const row = sqlite.prepare(`SELECT * FROM nfe_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!row || row.escritorio_id !== user.escritorioId || row.empresa_id !== user.empresaId) {
@@ -14464,7 +14484,7 @@ app.get("/api/nfe/minha-empresa/documentos/:id/xml", requireCliente, (req, res) 
 });
 // Detalhe da nota pro cliente (mesmo conteúdo da tela do escritório, restrito à própria empresa) —
 // pedido do usuário: clicar nas flags do cliente abre o detalhamento igual ao colaborador.
-app.get("/api/nfe/minha-empresa/documentos/:id/detalhe", requireCliente, (req, res) => {
+app.get("/api/nfe/minha-empresa/documentos/:id/detalhe", requireCliente, requireModuloAtivo("nfe-busca"), (req, res) => {
   const user = (req as any).user;
   const row = sqlite.prepare(`SELECT * FROM nfe_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!row || row.escritorio_id !== user.escritorioId || row.empresa_id !== user.empresaId) {
@@ -14477,7 +14497,7 @@ app.get("/api/nfe/minha-empresa/documentos/:id/detalhe", requireCliente, (req, r
   );
   res.json({ tipo: row.tipo, chaveAcesso: row.chave_acesso, notaCancelada, observacao: row.observacao || "", detalhe: nfe.detalharNfe(row.xml) });
 });
-app.get("/api/nfe/minha-empresa/documentos/:id/pdf", requireCliente, async (req, res) => {
+app.get("/api/nfe/minha-empresa/documentos/:id/pdf", requireCliente, requireModuloAtivo("nfe-busca"), async (req, res) => {
   const user = (req as any).user;
   const row = sqlite.prepare(`SELECT * FROM nfe_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!row || row.escritorio_id !== user.escritorioId || row.empresa_id !== user.empresaId) {
@@ -14491,7 +14511,7 @@ app.get("/api/nfe/minha-empresa/documentos/:id/pdf", requireCliente, async (req,
 });
 // Baixar vários documentos de uma vez (checkbox + seleção, igual a tela do escritório em Busca de
 // XML) — mesmo zip de lá (nfeDocNomeArquivo/archiver), só restrito à própria empresa do cliente.
-app.get("/api/nfe/minha-empresa/documentos/baixar-lote", requireCliente, async (req, res) => {
+app.get("/api/nfe/minha-empresa/documentos/baixar-lote", requireCliente, requireModuloAtivo("nfe-busca"), async (req, res) => {
   const user = (req as any).user;
   const ids = String(req.query.ids || "")
     .split(",")
@@ -14908,7 +14928,7 @@ app.get("/api/nfe/documentos/exportar-analitico-pdf", blockCliente, requirePermi
   await nfeGerarAnaliticoPdf(user, empresaId, req.query, res);
 });
 // Mesmo relatório na tela do cliente (só a própria empresa) — pedido: botões de export iguais ao escritório.
-app.get("/api/nfe/minha-empresa/documentos/exportar-analitico-pdf", requireCliente, async (req, res) => {
+app.get("/api/nfe/minha-empresa/documentos/exportar-analitico-pdf", requireCliente, requireModuloAtivo("nfe-busca"), async (req, res) => {
   const user = (req as any).user;
   if (!user.empresaId || !escritorioTemModulo(user.escritorioId, "busca_xml_nfe")) return res.status(404).json({ error: "Recurso não disponível." });
   await nfeGerarAnaliticoPdf(user, user.empresaId, req.query, res);
@@ -25217,8 +25237,15 @@ function clienteAcessoPorRevenda(empresaId: number, funcionalidade: string): boo
 }
 function requireRevendaCliente(funcionalidade: string) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (clienteAcessoPorRevenda((req as any).user.empresaId, funcionalidade) === false) {
+    const empresaId = (req as any).user.empresaId;
+    const porRevenda = clienteAcessoPorRevenda(empresaId, funcionalidade);
+    if (porRevenda === false) {
       return res.status(402).json({ error: "Este módulo ainda não foi liberado pro seu acesso — fale com o seu escritório de contabilidade.", bloqueado: true, modulo: funcionalidade });
+    }
+    // Área que NÃO é vendida por revenda mas exige assinatura da própria empresa (PAGINA_CLIENTE_MODULO_PAGO):
+    // sem isto a trava ficava só no menu/tela do front e a rota respondia pra quem chamasse direto.
+    if (porRevenda === null && Object.values(PAGINA_CLIENTE_MODULO_PAGO).includes(funcionalidade) && !empresaTemAcessoModulo(empresaId, funcionalidade)) {
+      return res.status(402).json({ error: "Módulo não contratado ou período de teste/assinatura vencido.", bloqueado: true, modulo: funcionalidade });
     }
     next();
   };
@@ -30467,6 +30494,45 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'reforma_clien
     }
   }
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('reforma_cliente_cortesia_20261128')`);
+}
+// A migração acima não criou nada: o INSERT não informa trial_inicio/trial_fim (NOT NULL sem default em
+// empresa_modulos) e o "OR IGNORE" engoliu o erro — quem tinha a aba marcada ficou sem o módulo no menu
+// E sem ele na Assinatura. Aqui acerta o estado das abas JÁ marcadas, pros dois módulos pagos do cliente
+// ('reforma' e, a partir de agora, 'nfe-busca' — pedido 2026-11-28: "era pra estar em assinaturas"):
+// sem contrato, o módulo vira OFERTA na Assinatura (direto pro pagamento), igual ao salvar do usuário.
+// Exceção de transição: LIBRA AGROINDUSTRIAL (id 237), única empresa não isenta que já usava a tela de
+// notas de verdade, entra como cortesia pra não perder o acesso de uma hora pra outra — o escritório
+// tira em Módulos da plataforma quando quiser. Falha em alguma linha não derruba o boot nem marca a
+// migração como feita (tenta de novo no próximo início).
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'modulos_cliente_assinatura_20261128'`).get()) {
+  const CORTESIA_TRANSICAO: Record<string, number[]> = { "nfe-busca": [237] };
+  let falhou = false;
+  for (const [pagina, moduloChave] of Object.entries(PAGINA_CLIENTE_MODULO_PAGO)) {
+    const empresasComAba = sqlite
+      .prepare(
+        `SELECT DISTINCT ce.empresa_id FROM cliente_paginas_visiveis cpv
+           JOIN app_users u ON u.id = cpv.user_id AND u.perfil = 'Cliente'
+           JOIN cliente_empresas ce ON ce.user_id = u.id
+          WHERE cpv.pagina = ?`
+      )
+      .all(pagina) as any[];
+    for (const { empresa_id } of empresasComAba) {
+      try {
+        if (sqlite.prepare(`SELECT 1 FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(empresa_id, moduloChave)) continue;
+        if ((CORTESIA_TRANSICAO[moduloChave] || []).includes(empresa_id)) {
+          sqlite
+            .prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, assinatura_ativa_ate) VALUES (?, ?, datetime('now'), datetime('now'), '2099-12-31 23:59:59')`)
+            .run(empresa_id, moduloChave);
+        } else {
+          clienteModuloPagoOfertar(empresa_id, moduloChave);
+        }
+      } catch (e: any) {
+        falhou = true;
+        console.error(`[migracao modulos_cliente_assinatura] empresa ${empresa_id} / ${moduloChave}:`, e.message);
+      }
+    }
+  }
+  if (!falhou) sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('modulos_cliente_assinatura_20261128')`);
 }
 // Modelo "Venda de Licença de Modulo NFS-e" foi criado em branco (só o título padrão) e o contrato gerado
 // dele saiu com o PDF vazio. Preenche o modelo com o texto pronto "Licença de Uso do Módulo NFS-e (SaaS)"

@@ -2263,7 +2263,24 @@ const PAGINAS_CLIENTE_TODAS = [
 const PAGINA_CLIENTE_MODULO = { 'minha-nfse':'nfse', 'minha-clientes':'nfse', 'minha-financeiro':'financeiro', 'minha-webdfe':'webdfe', 'notas-entrada':'nfe-busca', 'minha-reforma':'reforma', 'minha-conciliacao':'open_finance' };
 // Módulos que, para clientes, exigem assinatura ativa em empresa_modulos para aparecer no nav/conteúdo.
 // Diferente dos demais (nfse, financeiro) onde escritorioTemFuncionalidade é suficiente para o nav.
-const MODULOS_CLIENTE_REQUEREM_ASSINATURA = new Set(['reforma']);
+const MODULOS_CLIENTE_REQUEREM_ASSINATURA = new Set(['reforma','nfe-busca']);
+// Tela de "módulo não contratado" dessas páginas (quem chega nelas sem passar pelo menu). Devolve true
+// quando bloqueou. Escritório (modulosAtivos = null) nunca cai aqui; área vendida por revenda é decidida
+// pela revenda (o menu já trata), não pela assinatura da empresa.
+function clienteModuloPaywall(modulo, titulo, descricao){
+  if(!Array.isArray(STATE.modulosAtivos) || STATE.modulosAtivos.includes(modulo)) return false;
+  if((STATE.revendaVendidas||[]).includes(modulo)) return false;
+  main().innerHTML = `
+    <h1>${esc(titulo)}</h1>
+    <div class="card" style="text-align:center; padding:40px 24px; max-width:520px; margin:40px auto;">
+      <div style="font-size:36px; margin-bottom:14px;">📋</div>
+      <div style="font-weight:600; font-size:15px; margin-bottom:8px;">Módulo não contratado</div>
+      <p style="color:var(--ink-soft); margin:0 0 20px;">${esc(descricao)}</p>
+      <button class="btn primary" id="btnIrAssinaturaModulo">Ver Assinatura</button>
+    </div>`;
+  main().querySelector('#btnIrAssinaturaModulo').addEventListener('click', ()=>goPage('minha-assinatura'));
+  return true;
+}
 function escritorioTemFuncionalidade(modulo){
   return !Array.isArray(STATE.funcionalidades) || STATE.funcionalidades.includes(modulo);
 }
@@ -8016,6 +8033,7 @@ function neTipoOperacao(d){
   return d.natOp || (d.finNFe===1?'Normal':'—');
 }
 async function pageNotasEntrada(){
+  if(clienteModuloPaywall('nfe-busca', 'Notas de Entradas/Saídas', 'Para acessar as notas fiscais da sua empresa, contrate o módulo na aba Assinatura.')) return;
   let direcao = 'recebida';
   main().innerHTML = `
     <h1>Notas de Entradas/Saídas</h1>
@@ -11091,20 +11109,7 @@ async function pageReformaTributaria(){
   carregar();
 }
 async function pageMinhaReforma(){
-  // Módulo exige assinatura ativa — sem ela, redireciona para minha-assinatura.
-  // Para usuários do escritório (modulosAtivos = null) a tela abre normalmente (admin não paga).
-  if(Array.isArray(STATE.modulosAtivos) && !STATE.modulosAtivos.includes('reforma')){
-    main().innerHTML = `
-      <h1>Reforma Tributária</h1>
-      <div class="card" style="text-align:center; padding:40px 24px; max-width:520px; margin:40px auto;">
-        <div style="font-size:36px; margin-bottom:14px;">📋</div>
-        <div style="font-weight:600; font-size:15px; margin-bottom:8px;">Módulo não contratado</div>
-        <p style="color:var(--ink-soft); margin:0 0 20px;">Para acessar a Reforma Tributária (IBS/CBS), contrate o módulo na aba Assinatura.</p>
-        <button class="btn primary" id="btnIrAssinaturaReforma">Ver Assinatura</button>
-      </div>`;
-    main().querySelector('#btnIrAssinaturaReforma').addEventListener('click', ()=>goPage('minha-assinatura'));
-    return;
-  }
+  if(clienteModuloPaywall('reforma', 'Reforma Tributária', 'Para acessar a Reforma Tributária (IBS/CBS), contrate o módulo na aba Assinatura.')) return;
   main().innerHTML = `
     <h1>Reforma Tributária</h1>
     <p class="subtitle">Auditoria do IBS/CBS nas suas notas de entrada e diagnóstico do melhor regime tributário pós-reforma.</p>
