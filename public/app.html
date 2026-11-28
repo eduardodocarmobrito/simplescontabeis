@@ -3816,7 +3816,7 @@ function cardDetalheModal(c){
     <div class="field" style="max-width:360px; margin-bottom:10px;"><input type="text" id="cdFiltro" placeholder="Buscar por empresa…" autocomplete="off" disabled></div>
     <div id="cardDetalheBody"><div class="empty-state">Carregando…</div></div>
     <div class="modal-actions"><button class="btn" id="cdFechar">Fechar</button></div>
-  `, '820px');
+  `, 'min(1100px, 95vw)');
   document.getElementById('cdFechar').addEventListener('click', closeModal);
   if(impCfg){
     const fileEl = document.getElementById('sefaImpFile');
@@ -3999,7 +3999,7 @@ function cardDetalheModal(c){
         const fmtD = iso=>iso?iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4):'—';
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>DAS vencido e não pago</th><th>Conferido na Receita</th><th></th></tr></thead><tbody>
           ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td>
-            <td>${i.competencias.map(c=>`<span class="tag ${c.diasAtraso>30?'bad':'warn'}" style="margin:2px 6px 2px 0; display:inline-block;" title="${c.numeroDas?'Último DAS gerado: '+esc(c.numeroDas):''}">${esc(c.competencia)} · venceu em ${fmtD(c.vencimento)} · ${c.diasAtraso} dia(s) em atraso</span>`).join('')}</td>
+            <td>${i.competencias.map(c=>`<span class="tag ${c.diasAtraso>30?'bad':'warn'}" style="margin:2px 6px 2px 0; display:inline-block; white-space:nowrap; font-size:11px;" title="${c.numeroDas?'Último DAS gerado: '+esc(c.numeroDas):''}">${esc(c.competencia)} · venceu em ${fmtD(c.vencimento)} · ${c.diasAtraso} dia(s) em atraso</span>`).join('')}</td>
             <td style="white-space:nowrap;">${i.verificadoEm?fmtDateHora(i.verificadoEm):'—'}${i.ultimoErro?`<div style="font-size:11px; color:var(--debit);" title="${esc(i.ultimoErro)}">falhou na última tentativa</div>`:''}</td>
             <td style="text-align:right;"><button class="btn small das-np-verif" data-emp="${i.empresaId}">Verificar agora</button></td></tr>`).join('')}
         </tbody></table>
@@ -4013,7 +4013,7 @@ function cardDetalheModal(c){
         const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Débitos na PGFN</th><th style="text-align:right;">Total consolidado</th></tr></thead><tbody>
           ${items.map(i=>`<tr class="linha-clicavel" data-empresa="${i.empresaId}" style="cursor:pointer;" title="Ver detalhe na empresa"><td>${esc(i.empresaNome)}</td>
-            <td>${(i.debitos||[]).length?i.debitos.map(d=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block;">${esc(d.receita)} · venc. ${esc(d.vencimento||'—')} · ${esc(d.situacao)}</span>`).join(''):'<span class="tag warn">Parcelamento/omissão — ver detalhe</span>'}</td>
+            <td>${(i.debitos||[]).length?i.debitos.map(d=>`<span class="tag bad" style="margin:2px 6px 2px 0; display:inline-block; white-space:nowrap; font-size:11px;">${esc(d.receita)} · venc. ${esc(d.vencimento||'—')} · ${esc(d.situacao)}</span>`).join(''):'<span class="tag warn" style="white-space:nowrap;">Parcelamento/omissão — ver detalhe</span>'}</td>
             <td style="text-align:right;"><b>${fmtBRL(i.totalConsolidado)}</b></td></tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Lido do Relatório de Situação Fiscal (SITFIS), que é integrado Receita Federal + PGFN. Clique numa linha pra ver o detalhe completo na empresa.</div>`;
@@ -4027,7 +4027,7 @@ function cardDetalheModal(c){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Competência / Código</th><th style="text-align:right;">Saldo devedor</th></tr></thead><tbody>
           ${items.map(i=>`<tr class="linha-clicavel" data-empresa="${i.empresaId}" style="cursor:pointer;" title="Ver detalhe na empresa">
             <td><b>${esc(i.empresaNome)}</b></td>
-            <td>${i.debitos.map(d=>`<div><span class="tag bad" style="margin:2px 0; display:inline-block;">${esc(d.receita)}</span> <span style="font-size:12px; color:var(--ink-soft);">PA ${esc(d.periodo||'—')} · venc. ${esc(d.vencimento||'—')}</span></div>`).join('')}</td>
+            <td>${i.debitos.map(d=>`<div style="white-space:nowrap;"><span class="tag bad" style="margin:2px 4px 2px 0; display:inline-block; font-size:11px;">${esc(d.receita)}</span><span style="font-size:11.5px; color:var(--ink-soft);">PA ${esc(d.periodo||'—')} · venc. ${esc(d.vencimento||'—')}</span></div>`).join('')}</td>
             <td style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(i.totalMaed)}</td></tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">MAED = Multa por Atraso na Entrega de Declaração (PGDAS-D). Lido do Relatório de Situação Fiscal. Clique numa empresa para ver o detalhe completo.</div>`;
