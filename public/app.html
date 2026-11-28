@@ -1501,11 +1501,16 @@ function fmtCep(v){
 function fmtMoney(v){ return (Number(v)||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}); }
 // Máscara de campo de valor em R$ — digita só números, formata milhar/centavos ao vivo (ex.: digitar
 // "1798604" mostra "17.986,04"). moedaInputParaNumero() faz o caminho inverso na leitura do form.
-function ligarMascaraMoeda(el){
+// `prefixo` opcional ('R$ ') fica dentro do campo também durante a digitação; fmtMoedaCampo() monta o
+// valor inicial no mesmo formato que a máscara produz.
+function ligarMascaraMoeda(el, prefixo=''){
   el.addEventListener('input', ()=>{
     const digitos = el.value.replace(/[^0-9]/g,'');
-    el.value = digitos ? (Number(digitos)/100).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2}) : '';
+    el.value = digitos ? prefixo + (Number(digitos)/100).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2}) : '';
   });
+}
+function fmtMoedaCampo(v){
+  return v==null || v==='' ? '' : 'R$ ' + (Number(v)||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
 }
 function moedaInputParaNumero(el){
   const digitos = el.value.replace(/[^0-9]/g,'');
@@ -23724,8 +23729,8 @@ function tabelaModulosHtml(prefixo, items){
         ${items.map(m=>`
           <tr data-chave="${m.chave}">
             <td><input class="${prefixo}Nome inp" value="${esc(m.nome)}" style="width:100%;" disabled></td>
-            <td style="width:150px;"><input class="${prefixo}Valor inp" type="number" step="0.01" min="0" value="${m.valorMensal}" style="width:100%;" disabled></td>
-            <td style="width:150px;"><input class="${prefixo}Impl inp" type="number" step="0.01" min="0" value="${m.valorImplantacao||0}" style="width:100%;" disabled title="Cobrança única na entrada do cliente — vai pro contrato do módulo"></td>
+            <td style="width:150px;"><input class="${prefixo}Valor inp" inputmode="decimal" value="${fmtMoedaCampo(m.valorMensal||0)}" style="width:100%;" disabled></td>
+            <td style="width:150px;"><input class="${prefixo}Impl inp" inputmode="decimal" value="${fmtMoedaCampo(m.valorImplantacao||0)}" style="width:100%;" disabled title="Cobrança única na entrada do cliente — vai pro contrato do módulo"></td>
             <td style="width:70px; text-align:center;"><input class="${prefixo}Ativo" type="checkbox" ${m.ativo?'checked':''} disabled></td>
             <td style="width:150px; white-space:nowrap;">
               <button class="btn small ${prefixo}Editar">Editar</button>
@@ -23749,6 +23754,12 @@ function ligarSalvarModulos(container, prefixo, endpoint){
     const btnSalvar = tr.querySelector('.'+prefixo+'Salvar');
     const btnCancelar = tr.querySelector('.'+prefixo+'Cancelar');
     let original = { nome: inputNome.value, valor: inputValor.value, impl: inputImpl?.value, ativo: inputAtivo.checked };
+    // Campo apagado por inteiro volta a mostrar R$ 0,00 ao sair dele (nunca fica em branco).
+    [inputValor, inputImpl].forEach(el=>{
+      if(!el) return;
+      ligarMascaraMoeda(el, 'R$ ');
+      el.addEventListener('blur', ()=>{ if(!el.value.trim()) el.value = fmtMoedaCampo(0); });
+    });
     function entrarModoEdicao(){
       inputNome.disabled = false;
       inputValor.disabled = false;
@@ -23781,10 +23792,10 @@ function ligarSalvarModulos(container, prefixo, endpoint){
       const chave = tr.dataset.chave;
       const body = {
         nome: inputNome.value.trim(),
-        valorMensal: Number(inputValor.value) || 0,
+        valorMensal: moedaInputParaNumero(inputValor),
         ativo: inputAtivo.checked,
       };
-      if(inputImpl) body.valorImplantacao = Number(inputImpl.value) || 0;
+      if(inputImpl) body.valorImplantacao = moedaInputParaNumero(inputImpl);
       try{
         await api(endpoint+'/'+chave, { method:'PUT', body });
         toast('Módulo atualizado.','ok');
@@ -23848,8 +23859,8 @@ async function carregarRevendasSuper(){
   const pct = document.getElementById('revPct'), min = document.getElementById('revMin');
   const salvar = document.getElementById('btnRevRegras'), cancelar = document.getElementById('btnRevRegrasCancelar');
   const fmt = v=> Number(v).toLocaleString('pt-BR',{ minimumFractionDigits:2, maximumFractionDigits:2 });
-  pct.value = fmt(regras.percentual); min.value = fmt(regras.minimo);
-  ligarMascaraMoeda(pct); ligarMascaraMoeda(min);
+  pct.value = fmt(regras.percentual); min.value = fmtMoedaCampo(regras.minimo);
+  ligarMascaraMoeda(pct); ligarMascaraMoeda(min, 'R$ ');
   const orig = [pct.value, min.value];
   const sujo = ()=>{ const mudou = pct.value!==orig[0] || min.value!==orig[1]; salvar.disabled = !mudou; cancelar.disabled = !mudou; };
   [pct, min].forEach(el=>el.addEventListener('input', sujo));
@@ -24136,9 +24147,9 @@ function mctMontarTabela(box, lista, { mostrarCliente=true, aoSalvar }={}){
             <td><span class="tag ${sit.cls}">${esc(sit.label)}</span>${i.oculto?'<div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Oculto pro cliente</div>':(i.semTeste?'<div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Sem teste grátis</div>':'')}</td>
             <td style="white-space:nowrap;">${ate?fmtDate(ate):'—'}</td>
             <td style="text-align:right; white-space:nowrap;">${fmtMoney(i.valorPadrao)}${sufixoUn}</td>
-            <td style="width:150px;"><input class="inp mctValor" inputmode="decimal" placeholder="${fmtValorInput(i.valorPadrao)} (padrão)" value="${fmtValorInput(i.valorPersonalizado)}" style="width:100%;${i.valorPersonalizado!=null?' border-color:var(--accent);':''}"></td>
+            <td style="width:150px;"><input class="inp mctValor" inputmode="decimal" placeholder="${fmtValorInput(i.valorPadrao)} (padrão)" value="${fmtMoedaCampo(i.valorPersonalizado)}" style="width:100%;${i.valorPersonalizado!=null?' border-color:var(--accent);':''}"></td>
             <td style="text-align:right; white-space:nowrap;">${fmtMoney(i.valorMensal)}${i.quantidade!=null?`<div style="font-size:11px; color:var(--ink-soft);">${i.quantidade} colaborador(es)</div>`:''}</td>
-            <td style="width:140px;"><input class="inp mctImpl" inputmode="decimal" placeholder="${fmtValorInput(i.implantacaoPadrao)} (padrão)" value="${fmtValorInput(i.implantacaoPersonalizada)}" style="width:100%;${i.implantacaoPersonalizada!=null?' border-color:var(--accent);':''}" title="Valor único de implantação deste cliente — vazio = padrão do módulo"></td>
+            <td style="width:140px;"><input class="inp mctImpl" inputmode="decimal" placeholder="${fmtValorInput(i.implantacaoPadrao)} (padrão)" value="${fmtMoedaCampo(i.implantacaoPersonalizada)}" style="width:100%;${i.implantacaoPersonalizada!=null?' border-color:var(--accent);':''}" title="Valor único de implantação deste cliente — vazio = padrão do módulo"></td>
             <td style="white-space:nowrap; width:170px;">
               <button class="btn small primary mctSalvar" disabled>Salvar</button>
               ${(i.valorPersonalizado!=null||i.implantacaoPersonalizada!=null)?'<button class="btn small mctPadrao" title="Voltar aos valores padrão (mensal e implantação)">Usar padrão</button>':''}
@@ -24156,7 +24167,7 @@ function mctMontarTabela(box, lista, { mostrarCliente=true, aoSalvar }={}){
     const original = inp.value, originalImpl = impl.value;
     const semTeste = tr.querySelector('.mctSemTeste'), oculto = tr.querySelector('.mctOculto');
     const originalSemTeste = !!semTeste?.checked, originalOculto = !!oculto?.checked;
-    ligarMascaraMoeda(inp); ligarMascaraMoeda(impl);
+    ligarMascaraMoeda(inp, 'R$ '); ligarMascaraMoeda(impl, 'R$ ');
     const sujo = ()=>{ btn.disabled = inp.value===original && impl.value===originalImpl && !!semTeste?.checked===originalSemTeste && !!oculto?.checked===originalOculto; };
     [inp, impl].forEach(el=>{ el.addEventListener('input', sujo); el.addEventListener('keydown', e=>{ if(e.key==='Enter' && !btn.disabled) btn.click(); }); });
     [semTeste, oculto].forEach(el=>el?.addEventListener('change', sujo));
