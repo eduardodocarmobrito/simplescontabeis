@@ -16494,7 +16494,8 @@ sqlite.exec(`
 const EFD_SEFA_HORA_INICIO = 1; // de Brasília
 const EFD_SEFA_INTERVALO_MS = Math.max(30, Number(process.env.SEFA_INTERVALO_SEG) || 120) * 1000;
 const EFD_SEFA_OUTRAS_POR_NOITE = 10;
-let efdSefaUltimoLoginEm = 0;
+// Parte do último login gravado: o espaçamento entre consultas vale também depois de um reinício (deploy).
+let efdSefaUltimoLoginEm = Date.parse(String((sqlite.prepare(`SELECT MAX(consultado_em) as m FROM efd_sefa_consultas`).get() as any)?.m || "").replace(" ", "T") + "Z") || 0;
 let efdSefaPausadoAte = 0;
 let efdSefaProgresso: { rodando: boolean; escritorioId: number | null; origem: string | null; total: number; feitas: number; erros: number; iniciadaEm: string | null; concluidaEm: string | null; aviso: string | null } =
   { rodando: false, escritorioId: null, origem: null, total: 0, feitas: 0, erros: 0, iniciadaEm: null, concluidaEm: null, aviso: null };
@@ -16640,6 +16641,7 @@ function efdSefaAgendador() {
     return;
   }
 }
+setTimeout(efdSefaAgendador, 60_000);
 setInterval(efdSefaAgendador, 10 * 60_000);
 app.post("/api/efd-omisso/consultar", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
   const user = (req as any).user;
