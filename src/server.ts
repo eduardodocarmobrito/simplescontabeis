@@ -26155,7 +26155,30 @@ sqlite.exec(`
     criado_em TEXT DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_api_consumo_mes ON api_consumo(escritorio_id, provedor, criado_em);
+  -- Captura de boleto pelo e-mail do escritório: cada mensagem lida fica registrada (não relê) com o resultado.
+  CREATE TABLE IF NOT EXISTS assinaturas_email_capturas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    recebido_em TEXT,
+    integracao TEXT,
+    competencia TEXT,
+    resultado TEXT,               -- 'anexado' | 'ignorado: …' | 'erro: …'
+    criado_em TEXT DEFAULT (datetime('now')),
+    UNIQUE(escritorio_id, message_id)
+  );
+  CREATE TABLE IF NOT EXISTS assinaturas_email_status (escritorio_id INTEGER PRIMARY KEY, ultima_leitura_em TEXT, ultimo_erro TEXT);
 `);
+{
+  const cols = (sqlite.prepare(`PRAGMA table_info(financeiro_assinaturas_meses)`).all() as any[]).map((c) => c.name);
+  for (const [nome, tipo] of [
+    ["vencimento", "TEXT"],         // do boleto (quando lido); senão vale o dia de vencimento do cadastro
+    ["linha_digitavel", "TEXT"],    // do boleto capturado, pra copiar e pagar no banco
+    ["boleto_origem", "TEXT"],      // 'email' (capturado sozinho) | 'manual'
+    ["boleto_recebido_em", "TEXT"],
+    ["boleto_message_id", "TEXT"],
+  ]) if (!cols.includes(nome)) sqlite.exec(`ALTER TABLE financeiro_assinaturas_meses ADD COLUMN ${nome} ${tipo}`);
+}
 function apiConsumoRegistrar(c: { escritorioId: number | null; provedor: string; categoria?: string | null; servico?: string | null; documento?: string | null; status?: number | null; cobravel?: boolean | null; custo?: number | null }): void {
   try {
     sqlite
@@ -26318,7 +26341,7 @@ app.get("/api/financeiro/assinaturas", ...assinaturasSoAdmin, (req, res) => {
   const mesNum = Number(competencia.slice(5, 7));
   const items = rows.map((a) => {
     const m = meses.get(a.id) as any;
-    const vencimento = assinaturaVencimento(a, competencia);
+    const vencimento = m?.vencimento || assinaturaVencimento(a, competencia);
     const consumo = a.integracao && ASSINATURA_PROVEDOR_COM_CONSUMO.has(a.integracao) ? assinaturaConsumoNoMes(user.escritorioId, a.integracao, competencia) : null;
     const foraDoMes = a.tipo_cobranca === "anual" && !!a.mes_vencimento && a.mes_vencimento !== mesNum;
     const situacao = m?.conferido_em ? "pago" : foraDoMes ? "fora_do_mes" : vencimento ? (hoje > vencimento ? "vencido" : "a_vencer") : competencia < hoje.slice(0, 7) ? "nao_conferido" : "a_conferir";
@@ -26328,7 +26351,7 @@ app.get("/api/financeiro/assinaturas", ...assinaturasSoAdmin, (req, res) => {
       integracao: a.integracao, saldoMinimo: a.saldo_minimo,
       temToken: !!a.token_cifrado, ativo: !!a.ativo, vencimento, situacao, consumo,
       aoVivo: !!a.ativo && assinaturaTemAoVivo(a),
-      mes: { valor: m?.valor ?? null, conferidoEm: m?.conferido_em || null, conferidoPor: m?.conferido_por_nome || null, observacao: m?.observacao || null, temBoleto: !!(m?.boleto_path && fs.existsSync(m.boleto_path)), boletoNome: m?.boleto_nome || null },
+      mes: { valor: m?.valor ?? null, conferidoEm: m?.conferido_em || null, conferidoPor: m?.conferido_por_nome || null, observacao: m?.observacao || null, temBoleto: !!(m?.boleto_path && fs.existsSync(m.boleto_path)), boletoNome: m?.boleto_nome || null, boletoOrigem: m?.boleto_origem || null, boletoRecebidoEm: m?.boleto_recebido_em || null, linhaDigitavel: m?.linha_digitavel || null },
     };
   });
   const ativos = items.filter((i) => i.ativo && i.situacao !== "fora_do_mes");
@@ -26337,6 +26360,7 @@ app.get("/api/financeiro/assinaturas", ...assinaturasSoAdmin, (req, res) => {
   const jaTem = new Set(rows.map((a) => a.integracao).filter(Boolean));
   res.json({
     competencia, hoje, items, consumoInicio: API_CONSUMO_INICIO,
+    capturaEmail: assinaturasCapturaEmailStatus(user.escritorioId),
     resumo: {
       previsto: r2(ativos.reduce((s, i) => s + valorDoMes(i), 0)),
       pago: r2(ativos.filter((i) => i.situacao === "pago").reduce((s, i) => s + valorDoMes(i), 0)),
@@ -26430,7 +26454,7 @@ app.post("/api/financeiro/assinaturas/:id/meses/:competencia/boleto", ...assinat
   const destino = path.join(dir, `${p.a.id}-${p.competencia}-${Date.now()}.pdf`);
   fs.writeFileSync(destino, req.file.buffer);
   sqlite
-    .prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = ?, boleto_nome = ? WHERE assinatura_id = ? AND competencia = ?`)
+    .prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = ?, boleto_nome = ?, boleto_origem = 'manual', linha_digitavel = NULL, boleto_recebido_em = NULL, boleto_message_id = NULL WHERE assinatura_id = ? AND competencia = ?`)
     .run(destino, corrigirNomeArquivo(req.file.originalname || "boleto.pdf").slice(0, 160), p.a.id, p.competencia);
   res.json({ ok: true });
 });
@@ -26447,8 +26471,195 @@ app.delete("/api/financeiro/assinaturas/:id/meses/:competencia/boleto", ...assin
   if (!p) return res.status(404).json({ error: "Serviço não encontrado." });
   const m = sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ? AND competencia = ?`).get(p.a.id, p.competencia) as any;
   if (m?.boleto_path) { try { fs.unlinkSync(m.boleto_path); } catch { /* arquivo já não existe */ } }
-  sqlite.prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = NULL, boleto_nome = NULL WHERE assinatura_id = ? AND competencia = ?`).run(p.a.id, p.competencia);
+  sqlite
+    .prepare(`UPDATE financeiro_assinaturas_meses SET boleto_path = NULL, boleto_nome = NULL, boleto_origem = NULL, linha_digitavel = NULL, boleto_recebido_em = NULL, boleto_message_id = NULL WHERE assinatura_id = ? AND competencia = ?`)
+    .run(p.a.id, p.competencia);
   res.json({ ok: true });
+});
+// ---- Boleto do SERPRO capturado sozinho do e-mail do escritório ----
+// O SERPRO manda todo mês (entre os dias 21 e 30) um e-mail de naoresponda.financeiro@serpro.gov.br com
+// o boleto, a NFS-e e o relatório de consumo anexados. A captura lê a caixa do e-mail configurado em
+// Configurações (o mesmo dos extratos), só em modo leitura, e anexa o boleto na competência certa da
+// aba Assinaturas com valor, vencimento e código de barras. Boleto é alvo clássico de golpe: só entra
+// e-mail que o próprio Gmail autenticou como serpro.gov.br (DKIM + DMARC) E boleto com o SERPRO como
+// beneficiário e o CNPJ do escritório como pagador.
+const SERPRO_FATURA_REMETENTE = "naoresponda.financeiro@serpro.gov.br";
+const SERPRO_CNPJ_BENEFICIARIO = "33683111000107";
+// O 1º Authentication-Results é o que o Gmail grava ao receber — quem envia não consegue pôr um acima dele.
+function emailAutenticadoPeloGmail(headerLines: any[], dominio: string): boolean {
+  const h = (headerLines || []).find((x: any) => x.key === "authentication-results");
+  if (!h) return false;
+  const v = String(h.line).replace(/\s+/g, " ");
+  const d = dominio.replace(/\./g, "\\.");
+  return /^authentication-results:\s*mx\.google\.com;/i.test(v)
+    && new RegExp(`dmarc=pass[^;]*header\\.from=${d}(?![\\w.-])`, "i").test(v)
+    && new RegExp(`dkim=pass[^;]*header\\.i=@${d}(?![\\w.-])`, "i").test(v);
+}
+// Linha digitável de boleto bancário: o último bloco tem o fator de vencimento (4 dígitos) e o valor em
+// centavos (10 dígitos). O fator recomeçou em 1000 em 22/02/2025 (o antigo, contado desde 07/10/1997,
+// chegou a 9999 na véspera).
+function boletoLerLinhaDigitavel(texto: string): { linha: string; valor: number | null; vencimento: string | null } | null {
+  const m = texto.match(/(\d{5})\.(\d{5})\s+(\d{5})\.(\d{6})\s+(\d{5})\.(\d{6})\s+(\d)\s+(\d{14})/);
+  if (!m) return null;
+  const fator = Number(m[8].slice(0, 4));
+  const centavos = Number(m[8].slice(4));
+  const vencimento = fator >= 1000 ? new Date(Date.UTC(2025, 1, 22 + (fator - 1000))).toISOString().slice(0, 10) : null;
+  return { linha: m[0].replace(/\s+/g, " "), valor: centavos > 0 ? centavos / 100 : null, vencimento };
+}
+function serproBoletoLer(texto: string, cnpjEscritorio: string): { erro: string } | { valor: number; vencimento: string; linhaDigitavel: string; nf: string | null } {
+  const t = String(texto || "");
+  if (!t.includes(SERPRO_CNPJ_BENEFICIARIO)) return { erro: "o beneficiário do boleto não é o SERPRO" };
+  if (!cnpjEscritorio || !t.includes(cnpjEscritorio)) return { erro: "o pagador do boleto não é o CNPJ do escritório" };
+  const ld = boletoLerLinhaDigitavel(t);
+  if (!ld || ld.valor == null || !ld.vencimento) return { erro: "não achei o código de barras no boleto" };
+  // Confere a leitura do fator contra a data impressa no próprio boleto.
+  const venBr = ld.vencimento.split("-").reverse().join("/");
+  if (!t.includes(venBr)) return { erro: `o vencimento lido (${venBr}) não aparece no boleto` };
+  return { valor: ld.valor, vencimento: ld.vencimento, linhaDigitavel: ld.linha, nf: t.match(/REFERENTE A NF:\s*(\d+)/i)?.[1] || null };
+}
+// Competência da fatura: o ciclo do SERPRO fecha no dia 20, e a fatura sai entre 21 e 30. Fatura que
+// atrasa e chega até o dia 20 do mês seguinte ainda é do ciclo anterior.
+function serproCompetenciaDaFatura(recebidoEm: Date): string {
+  const d = new Date(recebidoEm.getTime() - 3 * 3600_000);
+  const base = d.getUTCDate() >= 21 ? d : new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1));
+  return `${base.getUTCFullYear()}-${String(base.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+// Processa um e-mail de fatura do SERPRO. Devolve o resultado a registrar, ou null quando ainda não dá
+// pra decidir (sem o serviço na lista) — aí a mensagem é relida na próxima rodada.
+async function assinaturasProcessarFaturaSerpro(escritorioId: number, msg: { messageId: string; recebidoEm: Date; de: string; autenticado: boolean; anexos: { nome: string; conteudo: Buffer }[] }): Promise<{ resultado: string; competencia: string | null } | null> {
+  if (msg.de.toLowerCase() !== SERPRO_FATURA_REMETENTE) return { resultado: "ignorado: remetente diferente", competencia: null };
+  if (!msg.autenticado) return { resultado: "ignorado: e-mail sem autenticação do serpro.gov.br (possível golpe)", competencia: null };
+  const assinatura = sqlite
+    .prepare(`SELECT id, escritorio_id FROM financeiro_assinaturas WHERE escritorio_id = ? AND integracao = 'serpro' ORDER BY ativo DESC, id LIMIT 1`)
+    .get(escritorioId) as any;
+  if (!assinatura) return null;
+  const competencia = serproCompetenciaDaFatura(msg.recebidoEm);
+  const anexo = msg.anexos.find((a) => /^BOLETO_.*\.pdf$/i.test(a.nome) && a.conteudo.subarray(0, 4).toString() === "%PDF");
+  if (!anexo) return { resultado: "ignorado: sem boleto em PDF", competencia };
+  const cnpj = soDigitos((sqlite.prepare(`SELECT cnpj FROM integracontador_config WHERE escritorio_id = ?`).get(escritorioId) as any)?.cnpj || (sqlite.prepare(`SELECT cnpj FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.cnpj || "");
+  const dados = serproBoletoLer(await obterTextoDoPdf(anexo.conteudo), cnpj);
+  if ("erro" in dados) return { resultado: "erro: " + dados.erro, competencia };
+  sqlite.prepare(`INSERT OR IGNORE INTO financeiro_assinaturas_meses (assinatura_id, competencia) VALUES (?, ?)`).run(assinatura.id, competencia);
+  const atual = sqlite.prepare(`SELECT * FROM financeiro_assinaturas_meses WHERE assinatura_id = ? AND competencia = ?`).get(assinatura.id, competencia) as any;
+  const recebidoIso = msg.recebidoEm.toISOString().slice(0, 19).replace("T", " ");
+  if (atual.boleto_path && atual.boleto_origem !== "email") return { resultado: "ignorado: já havia boleto anexado à mão", competencia };
+  if (atual.boleto_path && atual.boleto_recebido_em && atual.boleto_recebido_em > recebidoIso) return { resultado: "ignorado: já há um boleto mais novo", competencia };
+  const dir = path.join(UPLOADS_DIR, "assinaturas", String(escritorioId));
+  fs.mkdirSync(dir, { recursive: true });
+  const destino = path.join(dir, `${assinatura.id}-${competencia}-email-${Date.now()}.pdf`);
+  fs.writeFileSync(destino, anexo.conteudo);
+  if (atual.boleto_path) { try { fs.unlinkSync(atual.boleto_path); } catch { /* arquivo antigo já sumiu */ } }
+  sqlite
+    .prepare(
+      `UPDATE financeiro_assinaturas_meses SET boleto_path = ?, boleto_nome = ?, boleto_origem = 'email', boleto_recebido_em = ?, boleto_message_id = ?,
+         vencimento = ?, linha_digitavel = ?, valor = CASE WHEN conferido_em IS NULL THEN ? ELSE valor END,
+         observacao = CASE WHEN observacao IS NULL OR observacao = '' THEN ? ELSE observacao END
+       WHERE assinatura_id = ? AND competencia = ?`
+    )
+    .run(destino, anexo.nome.slice(0, 160), recebidoIso, msg.messageId, dados.vencimento, dados.linhaDigitavel, dados.valor, dados.nf ? `NFS-e ${dados.nf}` : null, assinatura.id, competencia);
+  return { resultado: "anexado", competencia };
+}
+const assinaturasEmailEmAndamento = new Set<number>();
+async function assinaturasCapturarBoletosEmail(escritorioId: number): Promise<{ lidos: number; anexados: number }> {
+  const cfg = getEmailExtratosConfig(escritorioId);
+  if (!cfg.email || !cfg.senha_app_cifrada) throw new Error("Configure o e-mail do escritório (o mesmo dos extratos) pra capturar os boletos.");
+  if (assinaturasEmailEmAndamento.has(escritorioId)) return { lidos: 0, anexados: 0 };
+  const registrar = sqlite.prepare(`INSERT OR IGNORE INTO assinaturas_email_capturas (escritorio_id, message_id, recebido_em, integracao, competencia, resultado) VALUES (?, ?, ?, 'serpro', ?, ?)`);
+  const status = sqlite.prepare(
+    `INSERT INTO assinaturas_email_status (escritorio_id, ultima_leitura_em, ultimo_erro) VALUES (?, datetime('now'), ?)
+     ON CONFLICT(escritorio_id) DO UPDATE SET ultima_leitura_em = excluded.ultima_leitura_em, ultimo_erro = excluded.ultimo_erro`
+  );
+  let senha: string;
+  try { senha = nfse.decifrarTexto(cfg.senha_app_cifrada); } catch {
+    status.run(escritorioId, "não consegui ler a senha do e-mail configurado — cadastre de novo");
+    throw new Error("Não consegui ler a senha do e-mail configurado — cadastre de novo.");
+  }
+  assinaturasEmailEmAndamento.add(escritorioId);
+  const client = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: cfg.email, pass: senha }, logger: false });
+  client.on("error", () => { /* socket caiu: a próxima rodada reconecta */ });
+  let lidos = 0, anexados = 0;
+  try {
+    await client.connect();
+    const pastas = await client.list();
+    const todos = pastas.find((p: any) => p.specialUse === "\\All")?.path || "INBOX";
+    // Na 1ª vez olha 4 meses pra trás; depois, alguns dias antes da última fatura lida.
+    const ultimo = (sqlite.prepare(`SELECT MAX(recebido_em) AS m FROM assinaturas_email_capturas WHERE escritorio_id = ?`).get(escritorioId) as any)?.m;
+    const desde = ultimo ? new Date(new Date(String(ultimo).replace(" ", "T") + "Z").getTime() - 5 * 86_400_000) : new Date(Date.now() - 120 * 86_400_000);
+    const lock = await client.getMailboxLock(todos, { readOnly: true }); // só leitura: não marca nada como lido
+    try {
+      const uids = ((await client.search({ from: SERPRO_FATURA_REMETENTE, since: desde }, { uid: true })) || []) as number[];
+      if (uids.length) {
+        const jaLido = sqlite.prepare(`SELECT 1 FROM assinaturas_email_capturas WHERE escritorio_id = ? AND message_id = ?`);
+        const pendentes: number[] = [];
+        for await (const m of client.fetch(uids.join(","), { envelope: true }, { uid: true })) {
+          if (!jaLido.get(escritorioId, m.envelope?.messageId || `uid-${m.uid}`)) pendentes.push(m.uid);
+        }
+        for (const uid of pendentes) {
+          const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
+          if (!msg || !msg.source) continue;
+          const parsed = await simpleParser(msg.source);
+          const messageId = msg.envelope?.messageId || parsed.messageId || `uid-${uid}`;
+          const recebidoEm = new Date((parsed.date || msg.envelope?.date || new Date()) as Date);
+          lidos++;
+          const r = await assinaturasProcessarFaturaSerpro(escritorioId, {
+            messageId,
+            recebidoEm,
+            de: String(parsed.from?.value?.[0]?.address || ""),
+            autenticado: emailAutenticadoPeloGmail(parsed.headerLines as any[], "serpro.gov.br"),
+            anexos: (parsed.attachments || []).map((a: any) => ({ nome: String(a.filename || ""), conteudo: a.content as Buffer })),
+          });
+          if (!r) continue;
+          registrar.run(escritorioId, messageId, recebidoEm.toISOString().slice(0, 19).replace("T", " "), r.competencia, r.resultado);
+          if (r.resultado === "anexado") anexados++;
+          else console.log(`[assinaturas] e-mail do SERPRO (${r.competencia || "?"}) no escritório ${escritorioId}: ${r.resultado}`);
+        }
+      }
+    } finally {
+      lock.release();
+    }
+    status.run(escritorioId, null);
+  } catch (e: any) {
+    status.run(escritorioId, String(e?.message || e).slice(0, 300));
+    throw e;
+  } finally {
+    assinaturasEmailEmAndamento.delete(escritorioId);
+    try { await client.logout(); } catch { /* ignora */ }
+  }
+  if (anexados) console.log(`[assinaturas] ${anexados} boleto(s) do SERPRO anexado(s) pelo e-mail no escritório ${escritorioId}`);
+  return { lidos, anexados };
+}
+// Só pra escritório que tem o Integra Contador configurado e o e-mail ligado; a lista da aba nasce aqui
+// se ainda não existir (é a mesma que a aba cria na 1ª abertura).
+function assinaturasCapturaElegivel(escritorioId: number): boolean {
+  const cfg = getEmailExtratosConfig(escritorioId);
+  if (!cfg.email || !cfg.senha_app_cifrada) return false;
+  if (!sqlite.prepare(`SELECT 1 FROM integracontador_config WHERE escritorio_id = ? AND COALESCE(consumer_key,'') <> ''`).get(escritorioId)) return false;
+  assinaturasSemear(escritorioId);
+  return !!sqlite.prepare(`SELECT 1 FROM financeiro_assinaturas WHERE escritorio_id = ? AND integracao = 'serpro'`).get(escritorioId);
+}
+function assinaturasCapturaEmailStatus(escritorioId: number): { email: string; ultimaLeituraEm: string | null; ultimoErro: string | null } | null {
+  const cfg = getEmailExtratosConfig(escritorioId);
+  if (!cfg.email || !cfg.senha_app_cifrada || !sqlite.prepare(`SELECT 1 FROM financeiro_assinaturas WHERE escritorio_id = ? AND integracao = 'serpro'`).get(escritorioId)) return null;
+  const st = sqlite.prepare(`SELECT ultima_leitura_em, ultimo_erro FROM assinaturas_email_status WHERE escritorio_id = ?`).get(escritorioId) as any;
+  return { email: cfg.email, ultimaLeituraEm: st?.ultima_leitura_em || null, ultimoErro: st?.ultimo_erro || null };
+}
+function assinaturasCapturarTodos() {
+  const escritorios = sqlite.prepare(`SELECT escritorio_id FROM email_extratos_config WHERE email IS NOT NULL AND senha_app_cifrada IS NOT NULL`).all() as any[];
+  for (const { escritorio_id } of escritorios) {
+    if (!assinaturasCapturaElegivel(escritorio_id)) continue;
+    assinaturasCapturarBoletosEmail(escritorio_id).catch((e) => console.error(`[assinaturas] falha lendo o e-mail do escritório ${escritorio_id}:`, e.message));
+  }
+}
+setTimeout(assinaturasCapturarTodos, 3 * 60_000);
+setInterval(assinaturasCapturarTodos, 60 * 60_000);
+app.post("/api/financeiro/assinaturas/capturar-email", ...assinaturasSoAdmin, async (req, res) => {
+  const user = (req as any).user;
+  if (!assinaturasCapturaElegivel(user.escritorioId)) return res.status(400).json({ error: "A captura precisa do e-mail do escritório configurado e do Integra Contador na lista de serviços." });
+  try {
+    res.json(await assinaturasCapturarBoletosEmail(user.escritorioId));
+  } catch (e: any) {
+    res.status(400).json({ error: "Não consegui ler o e-mail agora: " + (e?.message || e) });
+  }
 });
 // ---- "Ao vivo": o que dá pra ler direto do fornecedor (saldo, renovação, custo aproximado) ----
 // É chamada externa, por isso fica fora da listagem: a tela pede serviço a serviço e o resultado vale
