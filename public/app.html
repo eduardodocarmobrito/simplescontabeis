@@ -2237,6 +2237,9 @@ const PAGINAS_CLIENTE_TODAS = [
 ];
 // Página do perfil Cliente → módulo do escritório que precisa estar liberado pra ela aparecer.
 const PAGINA_CLIENTE_MODULO = { 'minha-nfse':'nfse', 'minha-clientes':'nfse', 'minha-financeiro':'financeiro', 'minha-webdfe':'webdfe', 'notas-entrada':'nfe-busca', 'minha-reforma':'reforma', 'minha-conciliacao':'open_finance' };
+// Módulos que, para clientes, exigem assinatura ativa em empresa_modulos para aparecer no nav/conteúdo.
+// Diferente dos demais (nfse, financeiro) onde escritorioTemFuncionalidade é suficiente para o nav.
+const MODULOS_CLIENTE_REQUEREM_ASSINATURA = new Set(['reforma']);
 function escritorioTemFuncionalidade(modulo){
   return !Array.isArray(STATE.funcionalidades) || STATE.funcionalidades.includes(modulo);
 }
@@ -2266,7 +2269,14 @@ function podeVerModulo(item){
     if(STATE.user.perfil==='Cliente'){
       const marcadas = Array.isArray(STATE.paginasCliente) ? STATE.paginasCliente : [];
       // Opt-in: só aparece se liberada explicitamente (padrão escondida), independente do resto.
-      if(PAGINAS_CLIENTE_OPTIN.has(item.id)) return marcadas.includes(item.id);
+      // Módulos em MODULOS_CLIENTE_REQUEREM_ASSINATURA exigem também assinatura ativa em empresa_modulos.
+      if(PAGINAS_CLIENTE_OPTIN.has(item.id)){
+        if(!marcadas.includes(item.id)) return false;
+        const modNecessario = PAGINA_CLIENTE_MODULO[item.id];
+        if(modNecessario && MODULOS_CLIENTE_REQUEREM_ASSINATURA.has(modNecessario))
+          return !!(Array.isArray(STATE.modulosAtivos) && STATE.modulosAtivos.includes(modNecessario));
+        return true;
+      }
       if(PAGINAS_CLIENTE_RESTRINGIVEIS.includes(item.id)){
         // Usuário configurado (qualquer aba marcada, básica ou de módulo) vê SÓ o que está marcado
         // (pedido 2026-11-18). Sem nada marcado (cliente recém-criado/auto-cadastro) vê as básicas, pra
@@ -11056,6 +11066,20 @@ async function pageReformaTributaria(){
   carregar();
 }
 async function pageMinhaReforma(){
+  // Módulo exige assinatura ativa — sem ela, redireciona para minha-assinatura.
+  // Para usuários do escritório (modulosAtivos = null) a tela abre normalmente (admin não paga).
+  if(Array.isArray(STATE.modulosAtivos) && !STATE.modulosAtivos.includes('reforma')){
+    main().innerHTML = `
+      <h1>Reforma Tributária</h1>
+      <div class="card" style="text-align:center; padding:40px 24px; max-width:520px; margin:40px auto;">
+        <div style="font-size:36px; margin-bottom:14px;">📋</div>
+        <div style="font-weight:600; font-size:15px; margin-bottom:8px;">Módulo não contratado</div>
+        <p style="color:var(--ink-soft); margin:0 0 20px;">Para acessar a Reforma Tributária (IBS/CBS), contrate o módulo na aba Assinatura.</p>
+        <button class="btn primary" id="btnIrAssinaturaReforma">Ver Assinatura</button>
+      </div>`;
+    main().querySelector('#btnIrAssinaturaReforma').addEventListener('click', ()=>goPage('minha-assinatura'));
+    return;
+  }
   main().innerHTML = `
     <h1>Reforma Tributária</h1>
     <p class="subtitle">Auditoria do IBS/CBS nas suas notas de entrada e diagnóstico do melhor regime tributário pós-reforma.</p>

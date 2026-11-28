@@ -2199,6 +2199,9 @@ sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) 
 // "grandfathered" (ver PUT /api/super/modulos-clientes) e só os novos passam a precisar contratar.
 sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) VALUES ('envio_notas_email', 'Envio das notas por e-mail', 0)`);
 sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) VALUES ('envio_notas_whatsapp', 'Envio das notas por WhatsApp', 0)`);
+// Reforma Tributária (IBS/CBS) como módulo vendido à empresa-cliente. Exige assinatura ativa para
+// o cliente acessar a tela — diferente dos módulos gateless onde escritorioTemFuncionalidade basta.
+sqlite.exec(`INSERT OR IGNORE INTO modulos_catalogo (chave, nome, valor_mensal) VALUES ('reforma', 'Reforma Tributária (IBS/CBS)', 0)`);
 // Migração leve: cobrança da licença de escritório via Asaas reaproveita um customerId entre módulos.
 {
   const cols = sqlite.prepare(`PRAGMA table_info(escritorios)`).all() as any[];
@@ -5562,6 +5565,17 @@ app.put("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const paginas: string[] = Array.isArray(req.body?.paginas) ? req.body.paginas.filter((p: string) => PAGINAS_CLIENTE_VALIDAS.includes(p)) : [];
+  // Quando 'minha-reforma' é adicionada, criar entrada em empresa_modulos_preco_previo para que o módulo
+  // apareça na tela de Assinatura do cliente como "Aguardando pagamento" (sem trial, vai direto ao pagamento).
+  if (paginas.includes("minha-reforma")) {
+    const empresas = sqlite.prepare(`SELECT empresa_id FROM cliente_empresas WHERE user_id = ?`).all(userId) as any[];
+    for (const { empresa_id } of empresas) {
+      const jaTemContrato = sqlite.prepare(`SELECT 1 FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = 'reforma'`).get(empresa_id);
+      if (!jaTemContrato) {
+        sqlite.prepare(`INSERT OR IGNORE INTO empresa_modulos_preco_previo (empresa_id, modulo_chave, sem_teste, oculto) VALUES (?, 'reforma', 1, 0)`).run(empresa_id);
+      }
+    }
+  }
   sqlite.prepare(`DELETE FROM cliente_paginas_visiveis WHERE user_id = ?`).run(userId);
   const stmt = sqlite.prepare(`INSERT INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, ?)`);
   for (const pagina of paginas) stmt.run(userId, pagina);
@@ -30376,6 +30390,22 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_maed_sie
       .run("MAED — Multa por Atraso", "Empresas com multa MAED (PGDAS-D) lida da Situação Fiscal", ref?.cor || "brass", ref ? Number(ref.ordem) + 1 : 0, r.escritorio_id);
   }
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_maed_sief_20261126')`);
+}
+// Clientes que já tinham 'minha-reforma' liberada antes do módulo passar a exigir assinatura ganham
+// cortesia automática (assinatura_ativa_ate em 2099) para não perder acesso abruptamente.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'reforma_cliente_cortesia_20261128'`).get()) {
+  const usersComReforma = sqlite.prepare(`
+    SELECT DISTINCT ce.empresa_id FROM cliente_paginas_visiveis cpv
+    JOIN app_users u ON u.id = cpv.user_id AND u.perfil = 'Cliente'
+    JOIN cliente_empresas ce ON ce.user_id = u.id
+    WHERE cpv.pagina = 'minha-reforma'
+  `).all() as any[];
+  for (const { empresa_id } of usersComReforma) {
+    if (!sqlite.prepare(`SELECT 1 FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = 'reforma'`).get(empresa_id)) {
+      sqlite.prepare(`INSERT OR IGNORE INTO empresa_modulos (empresa_id, modulo_chave, assinatura_ativa_ate) VALUES (?, 'reforma', '2099-12-31 23:59:59')`).run(empresa_id);
+    }
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('reforma_cliente_cortesia_20261128')`);
 }
 // Modelo "Venda de Licença de Modulo NFS-e" foi criado em branco (só o título padrão) e o contrato gerado
 // dele saiu com o PDF vazio. Preenche o modelo com o texto pronto "Licença de Uso do Módulo NFS-e (SaaS)"
