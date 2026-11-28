@@ -16465,6 +16465,41 @@ function cardEfdOmisso(user: any): any[] {
   return [...porEmpresa.values()];
 }
 
+// Card "Débitos Estaduais (SEFA)": débitos em aberto lidos na MESMA consulta automática do EFD (sem custo
+// nem requisição extra). Entra a empresa com ao menos um débito VENCIDO; os a vencer/suspensos aparecem
+// junto dela, mas sozinhos não a colocam na lista. "Vencido" vale pela data de hoje, não pela da consulta.
+function cardSefaDebitos(user: any): any[] {
+  const visiveis = new Set(empresasVisiveis(user));
+  const hoje = agoraBrasiliaTextos().data;
+  const rows = sqlite
+    .prepare(
+      `SELECT d.*, e.nome as empresa_nome FROM sefa_debitos d JOIN empresas e ON e.id = d.empresa_id AND e.ativo = 1
+       WHERE d.escritorio_id = ? ORDER BY e.nome, d.vencimento, d.id`
+    )
+    .all(user.escritorioId) as any[];
+  const porEmpresa = new Map<number, any>();
+  for (const r of rows) {
+    if (!visiveis.has(r.empresa_id)) continue;
+    let e = porEmpresa.get(r.empresa_id);
+    if (!e) {
+      e = { empresaId: r.empresa_id, empresaNome: r.empresa_nome, atualizadoEm: r.consultado_em, totalVencido: 0, debitos: [] as any[] };
+      porEmpresa.set(r.empresa_id, e);
+    }
+    const situacao = sefaPa.rotuloSituacaoDebito(r.codigo_situacao, r.vencimento, hoje, r.situacao_portal);
+    if (situacao === "VENCIDO") e.totalVencido += r.valor_atualizado;
+    if (r.consultado_em > e.atualizadoEm) e.atualizadoEm = r.consultado_em;
+    e.debitos.push({
+      conta: r.conta, codigoImposto: r.codigo_imposto, cda: r.cda, documento: r.documento, placa: r.placa,
+      competencia: r.competencia ? `${r.competencia.slice(4, 6)}/${r.competencia.slice(0, 4)}` : null,
+      vencimento: r.vencimento, situacao, valorOriginal: r.valor_original, valorAtualizado: r.valor_atualizado,
+      execucao: !!r.execucao, judicial: !!r.judicial, protestado: !!r.protestado,
+    });
+  }
+  return [...porEmpresa.values()]
+    .filter((e) => e.debitos.some((d: any) => d.situacao === "VENCIDO"))
+    .sort((a, b) => b.totalVencido - a.totalVencido || String(a.empresaNome).localeCompare(String(b.empresaNome)));
+}
+
 // ---------- EFD omisso: consulta automática na SEFA-PA (ver src/sefa-pa.ts) ----------
 // Cada empresa entra no portal com o PRÓPRIO certificado (o do escritório não enxerga os clientes).
 // O portal bloqueia o IP por uns 10 min com poucos logins seguidos, então é uma empresa por vez, com
@@ -16490,7 +16525,37 @@ sqlite.exec(`
     aviso TEXT,
     PRIMARY KEY (dia, escritorio_id)
   );
+  -- Débitos (obrigações principais) em aberto na SEFA-PA, vindos da MESMA consulta do EFD: cada consulta
+  -- bem-sucedida substitui todas as linhas da empresa (vazio = sem débito em aberto).
+  CREATE TABLE IF NOT EXISTS sefa_debitos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    empresa_id INTEGER NOT NULL,
+    cnpj TEXT,
+    codigo_imposto INTEGER,
+    conta TEXT,
+    cda TEXT,
+    documento TEXT,
+    placa TEXT,
+    competencia TEXT,           -- 'AAAAMM'
+    vencimento TEXT,            -- 'AAAA-MM-DD'
+    codigo_situacao INTEGER,
+    situacao_portal TEXT,
+    valor_original REAL NOT NULL DEFAULT 0,
+    valor_atualizado REAL NOT NULL DEFAULT 0,
+    execucao INTEGER NOT NULL DEFAULT 0,
+    judicial INTEGER NOT NULL DEFAULT 0,
+    protestado INTEGER NOT NULL DEFAULT 0,
+    consultado_em TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_sefa_debitos_empresa ON sefa_debitos(escritorio_id, empresa_id);
 `);
+// Versão do formato gravado na última tentativa: 2 = já guarda os débitos. Empresa obrigada com versão
+// menor é reconsultada na hora (carga inicial do card de débitos), sem esperar a próxima madrugada.
+const EFD_SEFA_VERSAO = 2;
+if (!(sqlite.prepare(`PRAGMA table_info(efd_sefa_consultas)`).all() as any[]).some((c) => c.name === "versao")) {
+  sqlite.exec(`ALTER TABLE efd_sefa_consultas ADD COLUMN versao INTEGER NOT NULL DEFAULT 1`);
+}
 const EFD_SEFA_HORA_INICIO = 1; // de Brasília
 const EFD_SEFA_INTERVALO_MS = Math.max(30, Number(process.env.SEFA_INTERVALO_SEG) || 120) * 1000;
 const EFD_SEFA_OUTRAS_POR_NOITE = 10;
@@ -16511,7 +16576,7 @@ function efdSefaEmpresas(escritorioId: number): any[] {
   return (sqlite
     .prepare(
       `SELECT e.id, e.nome, e.cnpj, e.regime_tributario as regime, c.arquivo_path, c.senha_cifrada, c.validade_ate as validadeAte,
-              s.consultado_em as consultadoEm, s.ok, s.ok_em as okEm, s.erro
+              s.consultado_em as consultadoEm, s.ok, s.ok_em as okEm, s.erro, COALESCE(s.versao, 0) as versao
        FROM empresas e
        LEFT JOIN nfe_busca_config c ON c.empresa_id = e.id
        LEFT JOIN efd_sefa_consultas s ON s.empresa_id = e.id
@@ -16523,17 +16588,24 @@ function efdSefaEmpresas(escritorioId: number): any[] {
     .map((r) => ({ ...r, temCertificado: !!(r.arquivo_path && r.validadeAte && r.validadeAte > agoraIso), obrigada: r.regime === "lucro_presumido" || r.regime === "lucro_real" }));
 }
 // Grava a foto de cada estabelecimento que o login enxergou (um certificado da matriz cobre as filiais).
-function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa): Set<number> {
+function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadrao: string): Set<number> {
   const porCnpj = new Map<string, number>();
   for (const e of sqlite.prepare(`SELECT id, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[]) porCnpj.set(soDigitos(e.cnpj), e.id);
   const del = sqlite.prepare(`DELETE FROM efd_omissos WHERE escritorio_id = ? AND empresa_id = ?`);
   const ins = sqlite.prepare(`INSERT OR IGNORE INTO efd_omissos (escritorio_id, empresa_id, obrigacao, competencia, inscricao_estadual) VALUES (?, ?, ?, ?, ?)`);
-  const reg = sqlite.prepare(
-    `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, ok_em, erro, efd_omissas, outras_acessorias, debitos, resumo)
-     VALUES (?, ?, datetime('now'), 1, datetime('now'), NULL, ?, ?, ?, ?)
-     ON CONFLICT(empresa_id) DO UPDATE SET escritorio_id = excluded.escritorio_id, consultado_em = excluded.consultado_em, ok = 1, ok_em = excluded.ok_em, erro = NULL,
-       efd_omissas = excluded.efd_omissas, outras_acessorias = excluded.outras_acessorias, debitos = excluded.debitos, resumo = excluded.resumo`
+  const delDeb = sqlite.prepare(`DELETE FROM sefa_debitos WHERE escritorio_id = ? AND empresa_id = ?`);
+  const insDeb = sqlite.prepare(
+    `INSERT INTO sefa_debitos (escritorio_id, empresa_id, cnpj, codigo_imposto, conta, cda, documento, placa, competencia, vencimento, codigo_situacao, situacao_portal, valor_original, valor_atualizado, execucao, judicial, protestado)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  const reg = sqlite.prepare(
+    `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, ok_em, erro, efd_omissas, outras_acessorias, debitos, resumo, versao)
+     VALUES (?, ?, datetime('now'), 1, datetime('now'), NULL, ?, ?, ?, ?, ${EFD_SEFA_VERSAO})
+     ON CONFLICT(empresa_id) DO UPDATE SET escritorio_id = excluded.escritorio_id, consultado_em = excluded.consultado_em, ok = 1, ok_em = excluded.ok_em, erro = NULL,
+       efd_omissas = excluded.efd_omissas, outras_acessorias = excluded.outras_acessorias, debitos = excluded.debitos, resumo = excluded.resumo, versao = excluded.versao`
+  );
+  // Débito sem CNPJ identificável pertence à empresa cujo certificado fez a consulta.
+  const debitos = r.debitos.map((d) => (d.cnpj ? d : { ...d, cnpj: cnpjPadrao }));
   const cobertas = new Set<number>();
   sqlite.exec("BEGIN");
   try {
@@ -16542,14 +16614,17 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa): Set<numb
       if (!empresaId) continue;
       const itens = r.acessorias.filter((a) => a.cnpj === cnpj);
       const efd = itens.filter((a) => /EFD/i.test(a.nome) && a.competencia);
+      const deb = debitos.filter((d) => d.cnpj === cnpj);
       del.run(escritorioId, empresaId);
+      delDeb.run(escritorioId, empresaId);
+      for (const d of deb) insDeb.run(escritorioId, empresaId, cnpj, d.codigoImposto, d.conta, d.cda, d.documento, d.placa, d.competencia, d.vencimento, d.codigoSituacao, d.situacaoPortal, d.valorOriginal, d.valorAtualizado, d.execucao ? 1 : 0, d.judicial ? 1 : 0, d.protestado ? 1 : 0);
       for (const a of efd) ins.run(escritorioId, empresaId, [a.codigo, a.nome.toUpperCase()].filter(Boolean).join("-"), a.competencia, a.inscricao);
       const porOrigem = new Map<string, number>();
       for (const a of itens) {
         const k = [a.codigo, a.nome].filter(Boolean).join("-") || "?";
         porOrigem.set(k, (porOrigem.get(k) || 0) + 1);
       }
-      reg.run(empresaId, escritorioId, efd.length, itens.length - efd.length, r.debitosPorCnpj[cnpj] || 0, [...porOrigem].map(([k, n]) => `${k}: ${n}`).join("; ").slice(0, 300) || null);
+      reg.run(empresaId, escritorioId, efd.length, itens.length - efd.length, deb.length, [...porOrigem].map(([k, n]) => `${k}: ${n}`).join("; ").slice(0, 300) || null);
       cobertas.add(empresaId);
     }
     sqlite.exec("COMMIT");
@@ -16562,7 +16637,7 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa): Set<numb
 async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<Set<number>> {
   efdSefaUltimoLoginEm = Date.now();
   try {
-    const cobertas = efdSefaGravar(escritorioId, await sefaPa.consultarObrigacoesSefaPa(nfeCarregarCertificado(emp)));
+    const cobertas = efdSefaGravar(escritorioId, await sefaPa.consultarObrigacoesSefaPa(nfeCarregarCertificado(emp)), soDigitos(emp.cnpj));
     if (!cobertas.has(emp.id)) throw new Error("O certificado guardado não enxerga o CNPJ desta empresa na SEFA-PA (sem vínculo no portal).");
     return cobertas;
   } catch (e: any) {
@@ -16572,26 +16647,27 @@ async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<
     }
     sqlite
       .prepare(
-        `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, erro) VALUES (?, ?, datetime('now'), 0, ?)
-         ON CONFLICT(empresa_id) DO UPDATE SET consultado_em = excluded.consultado_em, ok = 0, erro = excluded.erro`
+        `INSERT INTO efd_sefa_consultas (empresa_id, escritorio_id, consultado_em, ok, erro, versao) VALUES (?, ?, datetime('now'), 0, ?, ${EFD_SEFA_VERSAO})
+         ON CONFLICT(empresa_id) DO UPDATE SET consultado_em = excluded.consultado_em, ok = 0, erro = excluded.erro, versao = excluded.versao`
       )
       .run(emp.id, escritorioId, String(e.message || e).slice(0, 300));
     throw e;
   }
 }
-// "noturna": obrigadas (e quem já está na lista) que não foram consultadas nas últimas 20h + um lote das
-// demais que estão há uma semana sem consulta. "manual": só as obrigadas/listadas, agora.
+// "noturna": obrigadas (e quem já tem EFD omisso ou débito na lista) que não foram consultadas nas últimas
+// 20h + um lote das demais que estão há uma semana sem consulta. "manual": só as obrigadas/listadas, agora.
 async function efdSefaRodar(escritorioId: number, origem: "noturna" | "manual"): Promise<void> {
   if (efdSefaProgresso.rodando) return;
   const dia = agoraBrasiliaTextos().data;
   const comCertificado = efdSefaEmpresas(escritorioId).filter((e) => e.temCertificado);
-  const listadas = new Set((sqlite.prepare(`SELECT DISTINCT empresa_id as id FROM efd_omissos WHERE escritorio_id = ?`).all(escritorioId) as any[]).map((r) => r.id));
+  const listadas = new Set((sqlite.prepare(`SELECT empresa_id as id FROM efd_omissos WHERE escritorio_id = ? UNION SELECT empresa_id FROM sefa_debitos WHERE escritorio_id = ?`).all(escritorioId, escritorioId) as any[]).map((r) => r.id));
+  const defasada = (e: any) => e.versao < EFD_SEFA_VERSAO;
   const prioritarias = comCertificado.filter((e) => e.obrigada || listadas.has(e.id));
   const outras = comCertificado
-    .filter((e) => !e.obrigada && !listadas.has(e.id) && efdSefaHorasDesde(e.okEm) > 24 * 7 - 4)
+    .filter((e) => !e.obrigada && !listadas.has(e.id) && (efdSefaHorasDesde(e.okEm) > 24 * 7 - 4 || defasada(e)))
     .sort((a, b) => String(a.okEm || "").localeCompare(String(b.okEm || "")))
     .slice(0, EFD_SEFA_OUTRAS_POR_NOITE);
-  const fila = origem === "manual" ? prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 0.25) : [...prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 20), ...outras];
+  const fila = origem === "manual" ? prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 0.25) : [...prioritarias.filter((e) => efdSefaHorasDesde(e.okEm) > 20 || defasada(e)), ...outras];
   efdSefaProgresso = { rodando: true, escritorioId, origem, total: fila.length, feitas: 0, erros: 0, iniciadaEm: new Date().toISOString(), concluidaEm: null, aviso: null };
   if (origem === "noturna") {
     sqlite
@@ -16633,10 +16709,14 @@ async function efdSefaRodar(escritorioId: number, origem: "noturna" | "manual"):
 function efdSefaAgendador() {
   if (efdSefaProgresso.rodando || Date.now() < efdSefaPausadoAte) return;
   const { data: dia } = agoraBrasiliaTextos();
-  if (agoraBrasilia().hora < EFD_SEFA_HORA_INICIO) return;
+  const madrugada = agoraBrasilia().hora >= EFD_SEFA_HORA_INICIO;
   for (const { id } of sqlite.prepare(`SELECT id FROM escritorios ORDER BY id`).all() as any[]) {
-    if (sqlite.prepare(`SELECT 1 FROM efd_sefa_rotina WHERE dia = ? AND escritorio_id = ? AND concluida_em IS NOT NULL`).get(dia, id)) continue;
-    if (!efdSefaEmpresas(id).some((e) => e.temCertificado)) continue;
+    const comCertificado = efdSefaEmpresas(id).filter((e) => e.temCertificado);
+    if (!comCertificado.length) continue;
+    // Obrigada gravada por versão antiga do robô (sem os débitos) é refeita já, em qualquer horário.
+    const precisaCarga = comCertificado.some((e) => e.obrigada && e.versao < EFD_SEFA_VERSAO);
+    const concluidaHoje = !!sqlite.prepare(`SELECT 1 FROM efd_sefa_rotina WHERE dia = ? AND escritorio_id = ? AND concluida_em IS NOT NULL`).get(dia, id);
+    if (!precisaCarga && (!madrugada || concluidaHoje)) continue;
     void efdSefaRodar(id, "noturna").catch((e) => console.error("[EFD SEFA] rodada:", e.message));
     return;
   }
@@ -16664,7 +16744,9 @@ app.post("/api/efd-omisso/empresa/:id/consultar", blockCliente, requirePermissao
   try {
     await efdSefaConsultarEmpresa(user.escritorioId, emp);
     const competencias = (sqlite.prepare(`SELECT COUNT(*) as n FROM efd_omissos WHERE empresa_id = ?`).get(empresaId) as any).n;
-    res.json({ ok: true, empresaNome: emp.nome, competencias });
+    const hoje = agoraBrasiliaTextos().data;
+    const debitos = (sqlite.prepare(`SELECT codigo_situacao, vencimento, situacao_portal FROM sefa_debitos WHERE escritorio_id = ? AND empresa_id = ?`).all(user.escritorioId, empresaId) as any[]).map((d) => sefaPa.rotuloSituacaoDebito(d.codigo_situacao, d.vencimento, hoje, d.situacao_portal));
+    res.json({ ok: true, empresaNome: emp.nome, competencias, debitos: debitos.length, debitosVencidos: debitos.filter((x) => x === "VENCIDO").length });
   } catch (e: any) {
     res.status(e instanceof sefaPa.SefaPaIndisponivel ? 503 : 500).json({ error: e.message });
   }
@@ -26549,7 +26631,7 @@ app.get("/api/financeiro/resumo", blockCliente, requirePermissao("financeiro", "
 // função abaixo devolve a lista (o card mostra só items.length); todas já filtram pelas empresas
 // que o usuário logado pode ver (empresasVisiveis), pro caso de um Colaborador restrito abrir o
 // Painel.
-const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief"];
+const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos"];
 
 // Cards "DCTF-Web Não Entregue" e "Fechamento da Folha": usam a MESMA validação do quadro DP/RH ›
 // Obrigações do Mês (transmitida = DCTFWeb Ativa no e-CAC; Folha = Ativa com origem eSocial; marcação
@@ -27421,6 +27503,7 @@ async function calcularCardComputado(tipo: string, user: any, parametro?: string
   if (tipo === "maed_sief") return cardMaedSief(user);
   if (tipo === "situacao_fiscal") return cardSituacaoFiscal(user);
   if (tipo === "efd_omisso") return cardEfdOmisso(user);
+  if (tipo === "sefa_debitos") return cardSefaDebitos(user);
   if (tipo === "dctfweb_nao_entregue") return cardObrigacaoNaoTransmitida(user, "dprh_dctfweb");
   if (tipo === "folha_nao_fechada") return cardObrigacaoNaoTransmitida(user, "dprh_folha");
   if (tipo === "cnd_estadual") return cardCnd(user, "estadual");
@@ -31151,6 +31234,16 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_maed_sie
       .run("MAED — Multa por Atraso", "Empresas com multa MAED (PGDAS-D) lida da Situação Fiscal", ref?.cor || "brass", ref ? Number(ref.ordem) + 1 : 0, r.escritorio_id);
   }
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_maed_sief_20261126')`);
+}
+// Cria o card "Débitos Estaduais (SEFA)" logo depois do "SPED-Fiscal (EFD) Omisso" — vêm da mesma consulta.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_sefa_debitos_20261128'`).get()) {
+  for (const r of sqlite.prepare(`SELECT escritorio_id, ordem, cor FROM dashboard_cards WHERE tipo = 'efd_omisso'`).all() as any[]) {
+    if (sqlite.prepare(`SELECT 1 FROM dashboard_cards WHERE escritorio_id = ? AND tipo = 'sefa_debitos'`).get(r.escritorio_id)) continue;
+    sqlite
+      .prepare(`INSERT INTO dashboard_cards (titulo, valor, subtitulo, cor, ordem, escritorio_id, tipo) VALUES (?, '0', ?, ?, ?, ?, 'sefa_debitos')`)
+      .run("Débitos Estaduais (SEFA)", "Empresas com débito vencido na SEFA-PA — dívida ativa, ICMS e IPVA", r.cor || "brass", Number(r.ordem) + 1, r.escritorio_id);
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_sefa_debitos_20261128')`);
 }
 // Clientes que já tinham 'minha-reforma' liberada antes do módulo passar a exigir assinatura ganham
 // cortesia automática (assinatura_ativa_ate em 2099) para não perder acesso abruptamente.

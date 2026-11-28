@@ -19,11 +19,29 @@ export class SefaPaIndisponivel extends Error {
 }
 
 export type AcessoriaSefaPa = { cnpj: string; inscricao: string | null; codigo: string; nome: string; competencia: string | null; situacao: string | null };
+// Obrigação principal em aberto (dívida ativa, IPVA, ICMS...). Valores em reais; vencimento em AAAA-MM-DD (Brasília).
+export type DebitoSefaPa = {
+  cnpj: string;
+  codigoImposto: number | null;
+  conta: string;
+  cda: string | null;
+  documento: string | null;
+  placa: string | null;
+  competencia: string | null;
+  vencimento: string | null;
+  codigoSituacao: number | null;
+  situacaoPortal: string | null;
+  valorOriginal: number;
+  valorAtualizado: number;
+  execucao: boolean;
+  judicial: boolean;
+  protestado: boolean;
+};
 export type ConsultaSefaPa = {
   login: string;
   cnpjsVinculados: string[];
   acessorias: AcessoriaSefaPa[];
-  debitosPorCnpj: Record<string, number>;
+  debitos: DebitoSefaPa[];
 };
 
 const soDigitos = (v: any) => String(v ?? "").replace(/\D/g, "");
@@ -32,6 +50,17 @@ export async function abrirNavegadorSefaPa(): Promise<any> {
   const { chromium } = require("playwright");
   const proxy = (process.env.SEFA_PROXY || "").trim();
   return chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(proxy ? { proxy: { server: proxy } } : {}) });
+}
+
+// Mesma regra do portal: situação 1-3 vira VENCIDO/A VENCER pela data de vencimento; o resto tem nome fixo.
+export function rotuloSituacaoDebito(codigo: number | null, vencimentoIso: string | null, hojeIso: string, textoPortal: string | null): string {
+  if (codigo === 1 || codigo === 2 || codigo === 3) return vencimentoIso ? (vencimentoIso > hojeIso ? "A VENCER" : "VENCIDO") : String(textoPortal || "VENCIDO").toUpperCase();
+  if (codigo === 4) return "SUSPENSO";
+  if (codigo === 5) return "AGUARDANDO PRAZO";
+  if (codigo === 6) return "AGUARDANDO ACEITAÇÃO";
+  if (codigo === 7) return "AGUARDANDO CONCILIAÇÃO";
+  if (codigo === 8) return "A VENCER";
+  return String(textoPortal || "—").toUpperCase();
 }
 
 function competenciaDe(a: any): string | null {
@@ -151,7 +180,7 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
       const vinculos: any[] = (await api("GET", `${API}/usuario/vinculos?usuarioLogado=${encodeURIComponent(login)}`))?.vinculos || [];
       const estabelecimentos = vinculos.filter((v) => v && soDigitos(v.cnpj).length === 14).map((v) => ({ cnpj: soDigitos(v.cnpj), ie: soDigitos(v.inscricao) }));
       const cnpjs = [...new Set(estabelecimentos.map((e) => e.cnpj))];
-      if (!cnpjs.length) return { login, cnpjsVinculados: [], acessorias: [], debitosPorCnpj: {} };
+      if (!cnpjs.length) return { login, cnpjsVinculados: [], acessorias: [], debitos: [] };
 
       const resposta = await api("POST", `${API}/obrigacoes/cnpj_lista`, { cnpjs });
       const [principais, acessorias] = Array.isArray(resposta) ? resposta : [[], []];
@@ -161,11 +190,29 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
         if (direto.length === 14) return direto;
         return cnpjPorIe.get(soDigitos(item?.inscricao ?? item?.ie)) || (cnpjs.length === 1 ? cnpjs[0] : "");
       };
-      const debitosPorCnpj: Record<string, number> = {};
-      for (const p of Array.isArray(principais) ? principais : []) {
-        const c = cnpjDe(p);
-        if (c) debitosPorCnpj[c] = (debitosPorCnpj[c] || 0) + 1;
-      }
+      const numero = (v: any): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
+      const debitos: DebitoSefaPa[] = (Array.isArray(principais) ? principais : []).map((p: any) => {
+        const venc = Number(p?.dataVencimentoPersistido);
+        const codImp = Number(p?.codigoImposto);
+        const codSit = Number(p?.codigoSituacaoConta);
+        return {
+          cnpj: cnpjDe(p),
+          codigoImposto: p?.codigoImposto != null && Number.isFinite(codImp) ? codImp : null,
+          conta: String(p?.conta ?? "").trim(),
+          cda: String(p?.cda ?? "").trim() || null,
+          documento: p?.numeroDocumento ? `${p.numeroDocumento}-${p.digitoNumeroDocumento ?? ""}` : null,
+          placa: String(p?.placa ?? "").trim() || null,
+          competencia: competenciaDe({ periodo: p?.codigoPeriodo }),
+          vencimento: Number.isFinite(venc) && venc > 0 ? new Date(venc).toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" }) : null,
+          codigoSituacao: p?.codigoSituacaoConta != null && Number.isFinite(codSit) ? codSit : null,
+          situacaoPortal: String(p?.situacaoConta ?? "").trim() || null,
+          valorOriginal: numero(p?.totalmoeda),
+          valorAtualizado: numero(p?.valorAtualizadoTotal),
+          execucao: p?.execucao === true,
+          judicial: p?.liminar != null && p.liminar != 0,
+          protestado: p?.bloqueioContaCorrente === true || (p?.protestado != null && p.protestado != "NÃO"),
+        };
+      });
       return {
         login,
         cnpjsVinculados: cnpjs,
@@ -177,7 +224,7 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
           competencia: competenciaDe(a),
           situacao: a?.situacao ? String(a.situacao) : null,
         })),
-        debitosPorCnpj,
+        debitos,
       };
     } finally {
       // Encerra a sessão no portal (o token valeria 24h); "manual" pra não seguir o redirecionamento.

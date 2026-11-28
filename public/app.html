@@ -3694,6 +3694,7 @@ const CARD_TIPOS_INFO = {
   maed_sief: { label:'MAED — Multa por Atraso', subtitulo:'Empresas com multa MAED (PGDAS-D) lida da Situação Fiscal' },
   situacao_fiscal: { label:'Situação Fiscal', subtitulo:'Empresas com pendência' },
   efd_omisso: { label:'SPED-Fiscal (EFD ICMS/IPI) Omisso', subtitulo:'Empresas obrigadas com EFD não entregue (Consulta SEFA)' },
+  sefa_debitos: { label:'Débitos Estaduais (SEFA)', subtitulo:'Empresas com débito vencido na SEFA-PA — dívida ativa, ICMS e IPVA' },
   cnd_estadual: { label:'Certidão Estadual (CND)', subtitulo:'Empresas com pendência estadual (sem certidão negativa) — SEFA' },
   cnd_municipal: { label:'Certidão Municipal (CND)', subtitulo:'Empresas com pendência municipal (sem certidão negativa) — Prefeitura' },
   dctfweb_nao_entregue: { label:'DCTF-Web Não Entregue', subtitulo:'Empresas sem DCTF-Web entregue (ativa no e-CAC) — desde 07/2026' },
@@ -3844,10 +3845,10 @@ function cardDetalheModal(c){
   const consultaCaixaPostal = c.tipo==='caixapostal_nao_lida' && can('dashboard','visualizar');
   const execDasNaoPago = c.tipo==='das_nao_pago' && can('dashboard','visualizar');
   const execPgfnDivida = c.tipo==='pgfn_divida_ativa' && can('dashboard','visualizar');
-  const consultaSefaEfd = c.tipo==='efd_omisso' && can('dashboard','visualizar');
+  const consultaSefa = (c.tipo==='efd_omisso' || c.tipo==='sefa_debitos') && can('dashboard','visualizar');
   openModal(`
     <h3>${esc(c.titulo)}</h3>
-    ${consultaSefaEfd? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+    ${consultaSefa? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       <button class="btn primary" id="efdSefaBtn" title="Entra na SEFA-PA com o certificado digital de cada empresa obrigada (sem custo)">🔄 Consultar SEFA agora</button>
       <span id="efdSefaMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Carregando…</span>
     </div>`:''}
@@ -3871,7 +3872,7 @@ function cardDetalheModal(c){
     </div>`:''}
     <div class="field" style="max-width:360px; margin-bottom:10px;"><input type="text" id="cdFiltro" placeholder="Buscar por empresa…" autocomplete="off" disabled></div>
     <div id="cardDetalheBody"><div class="empty-state">Carregando…</div></div>
-    ${consultaSefaEfd? '<div id="efdSefaCobertura"></div>':''}
+    ${consultaSefa? '<div id="efdSefaCobertura"></div>':''}
     <div class="modal-actions"><button class="btn" id="cdFechar">Fechar</button></div>
   `, 'min(1100px, 95vw)');
   document.getElementById('cdFechar').addEventListener('click', closeModal);
@@ -3975,7 +3976,7 @@ function cardDetalheModal(c){
     });
     acompanhar().then(()=>{ if(btn.disabled) timer = timer||0; });
   }
-  if(consultaSefaEfd){
+  if(consultaSefa){
     const btn = document.getElementById('efdSefaBtn'), msg = document.getElementById('efdSefaMsg');
     let timer = null;
     const lista = (titulo, itens, linha)=> itens.length? `<details style="margin-top:8px; font-size:12.5px;"><summary style="cursor:pointer; color:var(--ink-soft);">${titulo} (${itens.length})</summary><ul style="margin:6px 0 0 18px; padding:0;">${itens.map(linha).join('')}</ul></details>` : '';
@@ -3993,7 +3994,7 @@ function cardDetalheModal(c){
       btn.disabled = !!st.pausa; btn.textContent = '🔄 Consultar SEFA agora';
       msg.style.color = st.pausa||p.aviso? 'var(--debit)' : 'var(--ink-soft)';
       const erros = (cob.comErro||[]).length, semCert = (cob.semCertificado||[]).length;
-      msg.textContent = st.pausa || `${p.aviso? p.aviso+' ' : ''}Consulta automática toda madrugada: as obrigadas à EFD todo dia e as demais com Inscrição Estadual uma vez por semana.${st.ultimaOkEm?` Última: ${fmtDateHora(st.ultimaOkEm)}.`:''} ${cob.consultadas||0} de ${cob.comCertificado||0} empresa(s) com certificado já consultada(s)${erros?` · ${erros} com erro`:''}${semCert?` · ${semCert} sem certificado válido`:''}.`;
+      msg.textContent = st.pausa || `${p.aviso? p.aviso+' ' : ''}Consulta automática toda madrugada: as obrigadas à EFD e as empresas com EFD omisso ou débito na lista todo dia; as demais com Inscrição Estadual uma vez por semana.${st.ultimaOkEm?` Última: ${fmtDateHora(st.ultimaOkEm)}.`:''} ${cob.consultadas||0} de ${cob.comCertificado||0} empresa(s) com certificado já consultada(s)${erros?` · ${erros} com erro`:''}${semCert?` · ${semCert} sem certificado válido`:''}.`;
       return false;
     };
     const acompanhar = async ()=>{
@@ -4050,13 +4051,13 @@ function cardDetalheModal(c){
       }
       if(!items.length){
         // cards importáveis (EFD/CND) podem ser reimportados na hora: mantém o filtro (oculto) pra não quebrar o reload.
-        if(importavel){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma empresa com EFD omissa na última consulta à SEFA.'}</div>`; return; }
+        if(importavel || consultaSefa){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo==='sefa_debitos'?'Nenhuma empresa com débito vencido na última consulta à SEFA.':c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma empresa com EFD omissa na última consulta à SEFA.'}</div>`; return; }
         filtroEl.remove(); box.innerHTML = '<div class="empty-state">Nada pendente — tudo em dia.</div>'; return;
       }
       filtroEl.style.display=''; filtroEl.disabled = false;
       filtroEl.oninput = ()=>desenhar(tipo, filtroEl.value);
       desenhar(tipo, '');
-    }catch(e){ if(!importavel) filtroEl.remove(); box.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
+    }catch(e){ if(!importavel && !consultaSefa) filtroEl.remove(); box.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
     function desenhar(tipo, filtro){
       const termo = normalizaTxt(filtro).trim();
       const items = termo ? todos.filter(i=>normalizaTxt(i.empresaNome).includes(termo)) : todos;
@@ -4186,6 +4187,30 @@ function cardDetalheModal(c){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Alerta</th></tr></thead><tbody>
           ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.alerta)}</td></tr>`).join('')}
         </tbody></table>`;
+      } else if(tipo==='sefa_debitos'){
+        const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
+        const fmtD = iso => iso ? iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4) : '—';
+        const nomeConta = d => ({126:'Dívida ativa ICMS', 129:'Dívida ativa não tributária', 135:'IPVA'})[d.codigoImposto]
+          || (String(d.conta||'Débito').charAt(0)+String(d.conta||'Débito').slice(1).toLowerCase()).replace(/\b(icms|ipva|ipi|iss|cda)\b/gi, m=>m.toUpperCase()).replace(/\bdivida\b/gi, 'dívida').replace(/^./, m=>m.toUpperCase());
+        const podeConsultar = can('dashboard','visualizar');
+        box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Débitos em aberto na SEFA</th><th style="text-align:right;">Vencido (atualizado)</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
+          ${items.map(i=>`<tr><td><b>${esc(i.empresaNome)}</b></td>
+            <td>${i.debitos.map(d=>`<div style="white-space:nowrap; margin:2px 0;"><span class="tag ${d.situacao==='VENCIDO'?'bad':d.situacao==='A VENCER'?'muted':'warn'}" style="margin-right:6px; font-size:11px;" title="${esc(d.situacao)}${d.cda?' · CDA '+esc(d.cda):''}">${esc(nomeConta(d))}${d.placa?' · '+esc(d.placa):''}</span><span style="font-size:11.5px; color:var(--ink-soft);">${d.competencia?'ref. '+esc(d.competencia)+' · ':''}venc. ${fmtD(d.vencimento)} · <b>${fmtBRL(d.valorAtualizado)}</b>${d.situacao!=='VENCIDO'?' · '+esc(d.situacao.toLowerCase()):''}</span>${d.execucao?' <span class="tag bad" style="font-size:10px;">Execução fiscal</span>':''}${d.protestado?' <span class="tag bad" style="font-size:10px;">Protesto</span>':''}${d.judicial?' <span class="tag warn" style="font-size:10px;">Processo judicial</span>':''}</div>`).join('')}</td>
+            <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(i.totalVencido)}</td>
+            <td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'}</td>
+            ${podeConsultar?`<td class="cd-nw" style="text-align:right;"><a href="#" class="sefa-deb-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a></td>`:''}</tr>`).join('')}
+        </tbody></table>
+        <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Lido da Consulta de Débitos da SEFA-PA, na mesma consulta automática do card de EFD (sem custo). Entra a empresa com débito <b>vencido</b>; os a vencer e os suspensos aparecem junto dela, mas sozinhos não a colocam na lista. O valor é o "Valor Atualizado" do portal. Pagou ou parcelou? Clique no <b>🔄</b> pra reconsultar a empresa.</div>`;
+        if(podeConsultar) box.querySelectorAll('.sefa-deb-consultar').forEach(a=>a.addEventListener('click', async (ev)=>{
+          ev.preventDefault();
+          if(a.dataset.ocupado) return;
+          a.dataset.ocupado = '1'; a.textContent = '⏳';
+          try{
+            const r = await api('/efd-omisso/empresa/'+a.dataset.emp+'/consultar', { method:'POST' });
+            toast(r.debitosVencidos? `${r.empresaNome}: ${r.debitosVencidos} débito(s) vencido(s) na SEFA.` : `${r.empresaNome}: nenhum débito vencido na SEFA.`, 'ok');
+            carregar(); pageDashboard();
+          }catch(e){ toast(e.message,'err'); a.textContent = '🔄'; delete a.dataset.ocupado; }
+        }));
       } else if(tipo==='efd_omisso'){
         const podeLimpar = can('dashboard','visualizar');
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Insc. Estadual</th><th>Competências omissas</th><th>Atualizado</th>${podeLimpar?'<th></th>':''}</tr></thead><tbody>
