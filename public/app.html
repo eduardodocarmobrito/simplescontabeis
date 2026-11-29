@@ -1049,6 +1049,46 @@ body.theme-glass .rt-kpi-destaque{ background:linear-gradient(180deg, rgba(235,1
 body.theme-glass .rt-regra:hover, body.theme-glass .rt-rank-row:hover, body.theme-glass .rt-click:hover td{ background:rgba(255,255,255,.10); }
 body.theme-glass .rt-chip{ background:color-mix(in srgb, var(--c) 26%, transparent); }
 body.theme-glass .rt-ach-rec, body.theme-glass .rt-ach-esp summary{ color:#5fe0a8; }
+
+/* ===== Inteligência Legislativa ===== */
+.leg-cab{ display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; margin:0 0 16px; }
+.leg-cab .field{ margin:0; min-width:230px; }
+.leg-rel-titulo{ font-size:13px; letter-spacing:.07em; font-weight:800; margin:4px 0 2px; }
+.leg-rel-data{ color:var(--ink-soft); font-size:13.5px; margin:0 0 16px; }
+.leg-alerta{ display:flex; gap:14px; align-items:center; padding:14px 18px; border-radius:16px; margin:0 0 18px; border:2px solid #FF3B30; background:rgba(255,59,48,.14); color:var(--ink); font-size:14px; animation:legPiscaFundo 1.2s ease-in-out infinite; }
+.leg-alerta .leg-sino{ font-size:24px; display:inline-block; animation:legBalanca 1.2s ease-in-out infinite; transform-origin:50% 10%; }
+.leg-secao{ margin:0 0 24px; }
+.leg-secao h2{ font-size:14px; letter-spacing:.04em; margin:0 0 10px; display:flex; align-items:center; gap:10px; }
+.leg-qtd{ font-size:11px; padding:2px 10px; border-radius:20px; font-weight:800; color:#fff; }
+.leg-secao.urgente h2{ color:#FF3B30; } .leg-secao.urgente .leg-qtd{ background:#FF3B30; }
+.leg-secao.importante h2{ color:#E08600; } .leg-secao.importante .leg-qtd{ background:#FF9500; }
+.leg-secao.contexto h2{ color:#0A84FF; } .leg-secao.contexto .leg-qtd{ background:#0A84FF; }
+.leg-vazio{ font-size:13px; color:var(--ink-soft); padding:6px 2px; }
+.leg-item{ border:1px solid var(--rule); border-left-width:6px; border-radius:16px; padding:14px 18px 12px; margin:0 0 10px; background:var(--paper); }
+.leg-item.urgente{ border-left-color:#FF3B30; } .leg-item.importante{ border-left-color:#FF9500; } .leg-item.contexto{ border-left-color:#0A84FF; }
+.leg-item.urgente.pendente{ border-color:#FF3B30; animation:legPisca 1.25s ease-in-out infinite; }
+.leg-topo{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:12px; color:var(--ink-soft); margin:0 0 6px; }
+.leg-titulo{ display:block; font-size:15px; font-weight:700; color:var(--ink); text-decoration:none; line-height:1.35; margin:0 0 6px; }
+.leg-titulo:hover{ text-decoration:underline; }
+.leg-resumo{ font-size:13.5px; line-height:1.5; margin:0 0 6px; }
+.leg-impacto{ font-size:13.5px; line-height:1.5; margin:0 0 10px; padding:8px 12px; border-radius:10px; background:var(--paper-deep); }
+.leg-rodape{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+.leg-nichos{ display:flex; flex-wrap:wrap; gap:6px; }
+.leg-nicho{ border:1px solid var(--rule); background:transparent; color:var(--ink); border-radius:20px; padding:3px 11px; font-size:11.5px; cursor:pointer; font-weight:600; }
+.leg-nicho:hover{ border-color:var(--accent); color:var(--accent-deep); }
+.leg-acoes{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.leg-ciente{ font-size:12px; color:var(--credit); font-weight:600; }
+.leg-fontes{ font-size:12.5px; color:var(--ink-soft); }
+.leg-fontes li{ margin:3px 0; }
+.leg-badge{ margin-left:auto; min-width:20px; padding:1px 7px; border-radius:20px; background:#FF3B30; color:#fff; font-size:11px; font-weight:800; text-align:center; animation:legPulso 1.2s ease-in-out infinite; }
+@keyframes legPisca{ 0%,100%{ box-shadow:0 0 0 0 rgba(255,59,48,0); background-color:rgba(255,59,48,.06); } 50%{ box-shadow:0 0 0 6px rgba(255,59,48,.34); background-color:rgba(255,59,48,.22); } }
+@keyframes legPiscaFundo{ 0%,100%{ background-color:rgba(255,59,48,.10); } 50%{ background-color:rgba(255,59,48,.32); } }
+@keyframes legBalanca{ 0%,100%{ transform:rotate(0); } 20%{ transform:rotate(16deg); } 40%{ transform:rotate(-14deg); } 60%{ transform:rotate(9deg); } 80%{ transform:rotate(-5deg); } }
+@keyframes legPulso{ 0%,100%{ transform:scale(1); box-shadow:0 0 0 0 rgba(255,59,48,.65); } 50%{ transform:scale(1.14); box-shadow:0 0 0 7px rgba(255,59,48,0); } }
+@media (prefers-reduced-motion: reduce){
+  .leg-alerta, .leg-alerta .leg-sino, .leg-badge, .leg-item.urgente.pendente{ animation:none; }
+  .leg-item.urgente.pendente{ box-shadow:0 0 0 3px rgba(255,59,48,.45); }
+}
 </style>
 </head>
 <body>
@@ -2188,6 +2228,7 @@ document.getElementById('cadCnpj').addEventListener('keydown', e=>{ if(e.key==='
 
 // ===================== navegação =====================
 const NAV = [
+  { id:'legislativo', label:'Inteligência Legislativa', modulo:'legislativo', roles:['Administrador','Colaborador'] },
   { id:'dashboard', label:'Início', modulo:'dashboard', roles:['Administrador','Colaborador','Cliente'] },
   { id:'empresas', label:'Empresas', modulo:'empresas', roles:['Administrador','Colaborador'] },
   { id:'licencas-bulk', label:'Licenças', modulo:'licencas', roles:['Administrador','Colaborador'] },
@@ -2350,7 +2391,8 @@ function renderNav(){
     // a menos que o usuário tenha recolhido manualmente (NAV_FECHADOS), aí fica fechado até ele clicar de novo.
     const expandido = it.subs && !NAV_FECHADOS.has(it.id) && (STATE.page===it.id || it.subs.some(s=>s.page && STATE.page===s.page));
     const caret = it.subs ? `<span style="font-size:9px; opacity:.6; margin-right:-2px;">${expandido?'▾':'▸'}</span>` : '';
-    html += `<div class="nav-item ${STATE.page===it.id?'active':''}" data-page="${it.id}">${caret}${esc(it.label)}</div>`;
+    const selo = (it.id==='legislativo' && STATE.legUrgentes>0) ? `<span class="leg-badge" title="${STATE.legUrgentes} informação(ões) urgente(s) aguardando ciência">${STATE.legUrgentes}</span>` : '';
+    html += `<div class="nav-item ${STATE.page===it.id?'active':''}" data-page="${it.id}">${caret}${esc(it.label)}${selo}</div>`;
     if(it.subs && expandido){
       it.subs.forEach((s,i)=>{
         const active = s.page ? STATE.page===s.page : (STATE.page===it.id && NFE_TIPO_SEL===s.tipo);
@@ -2468,6 +2510,8 @@ async function boot(paginaInicial){
   render();
   iniciarChat();
   iniciarAlertasAtendimento();
+  legAtualizarUrgentes();
+  if(!window.__legTimer) window.__legTimer = setInterval(legAtualizarUrgentes, 10*60*1000);
 }
 // Só aparece pro Cliente com mais de uma empresa atribuída — trocar recarrega a página inteira,
 // pra todas as telas de autoatendimento (NFS-e, Financeiro, Assinatura) já virem escopadas na
@@ -2510,9 +2554,11 @@ async function render(){
   // plano depois de navegar pra outro lugar.
   if(STATE.page!=='crm') pararCrmTimers();
   if(STATE.page!=='irpf-rural') ruralPararPoll();
+  if(STATE.page!=='legislativo') legPararPoll();
   Object.keys(ATEND).forEach(e=>{ if(STATE.page!==e) pararAtendimentoTimers(e); });
   try{
-    if(STATE.page==='dashboard') await pageDashboard();
+    if(STATE.page==='legislativo') await pageLegislativo();
+    else if(STATE.page==='dashboard') await pageDashboard();
     else if(STATE.page==='empresas') await pageEmpresas();
     else if(STATE.page==='licencas-bulk') await pageLicencasBulk();
     else if(STATE.page==='solicitacoes') await pageSolicitacoes();
@@ -3565,6 +3611,144 @@ async function pagePainelTv(){
 
 // ===================== Dashboard =====================
 let DASH_TAB = 'pendentes';
+// ===================== Inteligência Legislativa =====================
+// Tela de abertura do sistema: relatório diário de atos e notícias oficiais (federais e do Pará) cruzados com
+// a carteira. Item URGENTE pisca até alguém clicar em "Ciente — já avisei"; os pendentes dos últimos 14 dias
+// continuam aparecendo no relatório do dia.
+const LEG = { timer:null };
+function legPararPoll(){ if(LEG.timer){ clearTimeout(LEG.timer); LEG.timer = null; } }
+async function legAtualizarUrgentes(){
+  if(!NAV.some(n=>n.id==='legislativo' && podeVerModulo(n))) return;
+  try{
+    const r = await api('/legislativo/urgentes');
+    if(STATE.legUrgentes !== r.pendentes){ STATE.legUrgentes = r.pendentes; renderNav(); }
+  }catch(e){ /* o selo só fica desatualizado até a próxima checagem */ }
+}
+function legDiaSemana(iso){ const t = new Date(iso+'T12:00:00').toLocaleDateString('pt-BR',{weekday:'long'}); return t.charAt(0).toUpperCase()+t.slice(1); }
+function legPrazoTag(i){
+  if(!i.prazo) return '';
+  const d = i.diasPrazo;
+  const txt = d===0 ? 'hoje' : d===1 ? 'amanhã' : `em ${d} dias`;
+  return `<span class="tag ${d<=7?'bad':d<=30?'warn':'muted'}" title="Prazo ou início de vigência identificado no texto">⏰ ${fmtDateIso(i.prazo)} · ${txt}</span>`;
+}
+function legItemHtml(i){
+  const pend = i.secao==='URGENTE' && !i.cienteEm;
+  const ciencia = i.secao!=='URGENTE' ? '' : (i.cienteEm
+    ? `<span class="leg-ciente">✔ Ciente${i.cientePor?' — '+esc(i.cientePor):''} · ${fmtDateHora(i.cienteEm)}</span><button type="button" class="btn small leg-reabrir" data-chave="${esc(i.chave)}">Reabrir</button>`
+    : `<button type="button" class="btn small primary leg-ciente-btn" data-chave="${esc(i.chave)}">✔ Ciente — já avisei</button>`);
+  return `<div class="leg-item ${i.secao.toLowerCase()} ${pend?'pendente':''}">
+    <div class="leg-topo"><span class="tag muted">${esc(i.tipo||'Ato')}</span><span>${esc(i.fonte.nome)}${i.publicadoEm?' · '+fmtDateIso(i.publicadoEm):''}</span>${i.arrastado?`<span class="tag warn">do relatório de ${fmtDateIso(i.relatorioData)}</span>`:''}${legPrazoTag(i)}</div>
+    <a class="leg-titulo" href="${esc(i.fonte.url)}" target="_blank" rel="noopener">${esc(i.titulo)} ↗</a>
+    <div class="leg-resumo">${esc(i.resumo||'')}</div>
+    ${i.impacto?`<div class="leg-impacto"><b>Na prática:</b> ${esc(i.impacto)}</div>`:''}
+    <div class="leg-rodape">
+      <div class="leg-nichos">${i.nichos.map(n=>`<button type="button" class="leg-nicho" data-nicho="${esc(n.chave)}" title="Ver quais empresas">${esc(n.rotulo)} · ${n.empresas}</button>`).join('')}</div>
+      <div class="leg-acoes"><a class="btn small" href="${esc(i.fonte.url)}" target="_blank" rel="noopener">Fonte oficial ↗</a>${ciencia}</div>
+    </div>
+  </div>`;
+}
+async function pageLegislativo(dataEscolhida){
+  legPararPoll();
+  const meuSeq = RENDER_SEQ;
+  const d = await api('/legislativo/painel'+(dataEscolhida?('?data='+dataEscolhida):''));
+  if(meuSeq !== RENDER_SEQ) return;
+  if(STATE.legUrgentes !== d.pendentesUrgentes){ STATE.legUrgentes = d.pendentesUrgentes; renderNav(); }
+  const rel = d.relatorio;
+  const recarregar = ()=>pageLegislativo(dataEscolhida);
+  const secoes = [['URGENTE','URGENTE: avisar o cliente hoje','urgente'],['IMPORTANTE','IMPORTANTE: avisar o cliente durante esta semana','importante'],['CONTEXTO','CONTEXTO: manter no radar e acompanhar os desdobramentos','contexto']];
+  const pend = d.itens.filter(i=>i.secao==='URGENTE' && !i.cienteEm);
+  let corpo;
+  if(d.gerando){
+    corpo = `<div class="card"><div style="font-weight:600; margin-bottom:6px;">Gerando o relatório…</div><div id="legEtapa" style="font-size:13px; color:var(--ink-soft);">Consultando as fontes oficiais — leva cerca de 30 segundos.</div></div>`;
+  } else if(!rel){
+    corpo = `<div class="card"><div style="font-weight:600; margin-bottom:6px;">Ainda não há relatório gerado.</div>
+      <div style="font-size:13px; color:var(--ink-soft);">${d.ultimaFalha?`A última tentativa falhou: ${esc(d.ultimaFalha)}. `:''}O relatório sai sozinho todo dia a partir das 07h${d.podeEditar?'; você também pode gerar agora no botão acima.':'.'}</div></div>`;
+  } else {
+    const total = d.itens.length;
+    corpo = `<div class="leg-rel-titulo">RELATÓRIO DIÁRIO DE ATUALIZAÇÕES CONTÁBEIS, FISCAIS E TRIBUTÁRIAS</div>
+      <div class="leg-rel-data">Data do relatório: ${fmtDateIso(rel.data)} – ${legDiaSemana(rel.data)}.</div>
+      ${pend.length?`<div class="leg-alerta" role="alert"><span class="leg-sino">🔔</span><span><b>${pend.length} informação(ões) urgente(s) aguardando ciência.</b> Avise os clientes afetados hoje e clique em “Ciente — já avisei” em cada item.</span></div>`:''}
+      ${total? '' : `<div class="card"><div style="font-size:14px;">Não foram identificadas novidades relevantes nas fontes consultadas.</div></div>`}
+      ${total? secoes.map(([k,rotulo,cls])=>{
+        const lista = d.itens.filter(i=>i.secao===k);
+        return `<section class="leg-secao ${cls}"><h2>${esc(rotulo)} <span class="leg-qtd">${lista.length}</span></h2>${lista.length? lista.map(legItemHtml).join('') : '<div class="leg-vazio">Nenhum item nesta seção hoje.</div>'}</section>`;
+      }).join('') : ''}
+      <details class="card" style="margin-top:6px;"><summary style="cursor:pointer; font-weight:600; font-size:13.5px;">Fontes consultadas · ${rel.fontes.filter(f=>f.ok).length} de ${rel.fontes.length} responderam</summary>
+        <ul class="leg-fontes">${rel.fontes.map(f=>`<li>${f.ok?'✔':'✖'} <b>${esc(f.nome)}</b> — ${f.ok?`${f.itens} item(ns) na janela`:`<span style="color:var(--debit);">indisponível: ${esc(f.erro||'sem resposta')}</span>`}</li>`).join('')}</ul>
+        <div class="leg-fontes" style="margin-top:8px;">Análise ${rel.modo==='ia'?'por inteligência artificial':'por regras automáticas'}, sobre ${d.carteira.total} empresas ativas${d.carteira.comCnae<d.carteira.total?` (atividade CNAE cadastrada em ${d.carteira.comCnae}: atualize em Empresas para melhorar a precisão por setor)`:''}. Gerado em ${fmtDateHora(rel.geradoEm)}; ${rel.totalBrutos} publicações lidas desde ${fmtDateIso(rel.janelaDesde)}.${rel.avisoIa?` <span style="color:var(--debit);">A análise por IA falhou (${esc(rel.avisoIa)}) e foram usadas as regras.</span>`:''}</div>
+      </details>`;
+  }
+  main().innerHTML = `
+    <h1>Inteligência Legislativa</h1>
+    <p class="subtitle">Atos e notícias oficiais, federais e do Pará, cruzados com a sua carteira de clientes — relatório gerado todo dia às 07h.</p>
+    <div class="leg-cab">
+      ${d.historico.length?`<div class="field"><label>Relatório do dia</label><select id="legData">${d.historico.map(h=>`<option value="${h.data}" ${rel&&h.data===rel.data?'selected':''}>${fmtDateIso(h.data)} — ${h.urgentes} urgente(s), ${h.importantes} importante(s)</option>`).join('')}</select></div>`:''}
+      ${rel?`<button type="button" class="btn" id="legBaixar" title="Baixa o relatório em Markdown">⬇ Baixar .md</button>`:''}
+      ${d.podeEditar?`<button type="button" class="btn primary" id="legGerar" ${d.gerando?'disabled':''}>🔄 Gerar agora</button><button type="button" class="btn" id="legConfig">⚙ Configurar</button>`:''}
+    </div>
+    ${corpo}`;
+  const sel = document.getElementById('legData');
+  if(sel) sel.addEventListener('change', ()=>pageLegislativo(sel.value===d.historico[0].data ? null : sel.value));
+  const baixar = document.getElementById('legBaixar');
+  if(baixar) baixar.addEventListener('click', ()=>window.open('/api/legislativo/relatorios/'+rel.data+'/markdown','_blank'));
+  const acompanhar = async ()=>{
+    try{
+      const st = await api('/legislativo/status');
+      const etapa = document.getElementById('legEtapa'); if(etapa && st.etapa) etapa.textContent = st.etapa;
+      if(st.rodando){ LEG.timer = setTimeout(acompanhar, 3000); return; }
+      if(st.erro) toast('Não foi possível gerar o relatório: '+st.erro,'err');
+      recarregar();
+    }catch(e){ LEG.timer = setTimeout(acompanhar, 5000); }
+  };
+  const gerar = document.getElementById('legGerar');
+  if(gerar) gerar.addEventListener('click', async ()=>{
+    gerar.disabled = true;
+    try{ await api('/legislativo/gerar', { method:'POST' }); }catch(e){ toast(e.message,'err'); gerar.disabled = false; return; }
+    main().querySelector('.leg-cab').insertAdjacentHTML('afterend', `<div class="card"><div style="font-weight:600; margin-bottom:6px;">Gerando o relatório…</div><div id="legEtapa" style="font-size:13px; color:var(--ink-soft);">Consultando as fontes oficiais — leva cerca de 30 segundos.</div></div>`);
+    LEG.timer = setTimeout(acompanhar, 2500);
+  });
+  if(d.gerando) LEG.timer = setTimeout(acompanhar, 2500);
+  const cfg = document.getElementById('legConfig');
+  if(cfg) cfg.addEventListener('click', legConfigModal);
+  main().querySelectorAll('.leg-ciente-btn').forEach(b=>b.addEventListener('click', async ()=>{
+    b.disabled = true;
+    try{ await api('/legislativo/itens/'+encodeURIComponent(b.dataset.chave)+'/ciente', { method:'POST' }); toast('Ciência registrada.','ok'); recarregar(); }
+    catch(e){ toast(e.message,'err'); b.disabled = false; }
+  }));
+  main().querySelectorAll('.leg-reabrir').forEach(b=>b.addEventListener('click', async ()=>{
+    try{ await api('/legislativo/itens/'+encodeURIComponent(b.dataset.chave)+'/reabrir', { method:'POST' }); recarregar(); }catch(e){ toast(e.message,'err'); }
+  }));
+  main().querySelectorAll('.leg-nicho').forEach(b=>b.addEventListener('click', async ()=>{
+    try{
+      const r = await api('/legislativo/nichos/'+encodeURIComponent(b.dataset.nicho)+'/empresas');
+      openModal(`<h3>${esc(r.rotulo)} — ${r.itens.length} empresa(s)</h3>
+        <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 10px;">${esc(r.descricao)}</p>
+        <div style="max-height:380px; overflow:auto;"><table class="data-table"><tbody>${r.itens.length? r.itens.map(e=>`<tr><td>${esc(e.nome)}</td></tr>`).join('') : '<tr><td>Nenhuma empresa identificada neste grupo (confira os cadastros de atividade e funcionários).</td></tr>'}</tbody></table></div>
+        <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Fechar</button></div>`);
+    }catch(e){ toast(e.message,'err'); }
+  }));
+}
+async function legConfigModal(){
+  let c;
+  try{ c = await api('/legislativo/config'); }catch(e){ toast(e.message,'err'); return; }
+  openModal(`<h3>Configurar a Inteligência Legislativa</h3>
+    <label style="display:flex; align-items:center; gap:8px; font-size:13.5px; margin:0 0 12px;"><input type="checkbox" id="legCfgAtivo" ${c.ativo?'checked':''}> Gerar o relatório automaticamente todos os dias</label>
+    <div class="field" style="max-width:220px;"><label>Hora de geração (Brasília)</label><input type="number" id="legCfgHora" min="0" max="23" value="${c.hora}"></div>
+    <div class="field"><label>Chave da API da Anthropic (análise por IA)</label><input type="password" id="legCfgChave" autocomplete="off" placeholder="${c.chaveSalva?'•••••••• salva — deixe em branco para manter':c.chaveNoServidor?'usando a chave configurada no servidor':'sk-ant-…'}"></div>
+    <p style="font-size:12px; color:var(--ink-soft); margin:-4px 0 12px;">${c.chaveSalva||c.chaveNoServidor?'Com chave, a IA reescreve o resumo e o impacto de cada item para a sua carteira.':'Sem chave, a triagem usa regras automáticas (já funciona). Com a chave, a IA reescreve o resumo e o impacto de cada item para a sua carteira.'}${c.chaveSalva?' <a href="#" id="legCfgRemover">Remover a chave salva</a>':''}</p>
+    <div class="field"><label>Modelo da IA</label><input id="legCfgModelo" value="${esc(c.modelo)}"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Cancelar</button><button type="button" class="btn primary" id="legCfgSalvar">Salvar</button></div>`);
+  const salvar = async (extra)=>{
+    try{
+      await api('/legislativo/config', { method:'PUT', body:Object.assign({ ativo:document.getElementById('legCfgAtivo').checked, hora:Number(document.getElementById('legCfgHora').value), modelo:document.getElementById('legCfgModelo').value, chaveIa:document.getElementById('legCfgChave').value }, extra||{}) });
+      toast('Configuração salva.','ok'); closeModal();
+    }catch(e){ toast(e.message,'err'); }
+  };
+  document.getElementById('legCfgSalvar').addEventListener('click', ()=>salvar());
+  const rem = document.getElementById('legCfgRemover');
+  if(rem) rem.addEventListener('click', ev=>{ ev.preventDefault(); if(confirmar('Remover a chave salva? A análise volta a usar regras (ou a chave do servidor, se houver).')) salvar({ removerChave:true }); });
+}
+
 async function pageDashboard(){
   pararCrmTimers(); // zera timer do painel ao (re)entrar/trocar de aba — a aba Painel WhatsApp recria.
   const meuSeq = RENDER_SEQ;
@@ -23654,7 +23838,7 @@ async function pageUsuarios(){
   document.getElementById('usFiltro').addEventListener('input', e=>{ USUARIOS_FILTRO = e.target.value; desenhaUsuarios(USUARIOS_FILTRO); });
   document.getElementById('btnNovoUsuario').addEventListener('click', ()=>usuarioModal());
 }
-const MODS = [['dashboard','Início'],['empresas','Empresas'],['solicitacoes','Solicitações de Documentos'],['envio','Envio de Documentos'],['nfse','NFS-e'],['nfe-busca','Busca de XML'],['reforma','Reforma Tributária'],['integracontador','Integra Contador'],['licencas','Licenças'],['financeiro','Financeiro'],['certificados','Certificados'],['contratos','Contratos'],['relatorios','Relatórios'],['crm','CRM'],['dprh','DP/RH'],['contabil','Contabilidade'],['fiscal','Fiscal'],['usuarios','Usuários'],['configuracoes','Configurações'],['email','E-mail'],['obrigacoes','Obrigações do Mês — marcar manual (ação "editar")'],['open_finance','Conciliação Bancária (Open Finance)'],['irpf_rural','IRPF · Atividade Rural']];
+const MODS = [['legislativo','Inteligência Legislativa'],['dashboard','Início'],['empresas','Empresas'],['solicitacoes','Solicitações de Documentos'],['envio','Envio de Documentos'],['nfse','NFS-e'],['nfe-busca','Busca de XML'],['reforma','Reforma Tributária'],['integracontador','Integra Contador'],['licencas','Licenças'],['financeiro','Financeiro'],['certificados','Certificados'],['contratos','Contratos'],['relatorios','Relatórios'],['crm','CRM'],['dprh','DP/RH'],['contabil','Contabilidade'],['fiscal','Fiscal'],['usuarios','Usuários'],['configuracoes','Configurações'],['email','E-mail'],['obrigacoes','Obrigações do Mês — marcar manual (ação "editar")'],['open_finance','Conciliação Bancária (Open Finance)'],['irpf_rural','IRPF · Atividade Rural']];
 // Lista de empresas com busca por texto — usada nos dois pickers de empresa do modal de usuário
 // (Cliente com múltiplas empresas, Colaborador com acesso restrito), já que a base de empresas
 // pode ter centenas de linhas (import do Domínio Web).

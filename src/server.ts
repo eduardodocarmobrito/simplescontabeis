@@ -32,6 +32,7 @@ import * as whatsapp from "./whatsapp";
 import * as nfe from "./nfe";
 import * as cndRedencao from "./cnd-redencao";
 import * as sefaPa from "./sefa-pa";
+import * as legislativo from "./legislativo";
 import * as licencasRedencao from "./licencas-redencao";
 import * as nfePdf from "./nfe-pdf";
 import * as ofx from "./ofx";
@@ -3406,7 +3407,7 @@ sqlite.exec(`INSERT OR IGNORE INTO webdfe_config (escritorio_id) SELECT id FROM 
   }
 }
 
-const MODULOS = ["dashboard", "empresas", "solicitacoes", "envio", "nfse", "nfe-busca", "integracontador", "licencas", "financeiro", "contratos", "relatorios", "crm", "dprh", "contabil", "fiscal", "usuarios", "configuracoes", "email", "certificados", "webdfe", "obrigacoes", "reforma", "open_finance", "irpf_rural"] as const;
+const MODULOS = ["dashboard", "empresas", "solicitacoes", "envio", "nfse", "nfe-busca", "integracontador", "licencas", "financeiro", "contratos", "relatorios", "crm", "dprh", "contabil", "fiscal", "usuarios", "configuracoes", "email", "certificados", "webdfe", "obrigacoes", "reforma", "open_finance", "irpf_rural", "legislativo"] as const;
 type Modulo = (typeof MODULOS)[number];
 // ---- Funcionalidades liberadas por escritório (controle do SuperAdmin) ----
 // Cada escritório só usa os módulos que contratou (ex.: só NFS-e + Busca de XML). Linha presente =
@@ -35329,6 +35330,313 @@ function gravarVida(extra: Record<string, any> = {}) {
 console.log("[vida] processo anterior:", vidaAnterior ? JSON.stringify({ ...vidaAnterior, erros: (vidaAnterior.erros || []).length }) : "nenhum registro");
 gravarVida();
 setInterval(gravarVida, 15_000).unref();
+// ===================== Inteligência Legislativa (ver src/legislativo.ts) =====================
+// Todo dia, a partir da hora configurada (padrão 07h de Brasília), coleta atos e notícias oficiais, cruza com a
+// carteira de clientes e grava o relatório do dia em três seções: URGENTE (avisar o cliente hoje), IMPORTANTE (esta
+// semana) e CONTEXTO (radar). Item URGENTE continua aparecendo, e piscando, em todo relatório até alguém marcar
+// "Ciente". Sem chave da Anthropic a triagem é por regras; com a chave, a IA reescreve resumo e impacto.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS legislativo_config (
+    escritorio_id INTEGER PRIMARY KEY,
+    ativo INTEGER NOT NULL DEFAULT 1,
+    hora INTEGER NOT NULL DEFAULT 7,
+    chave_ia_cifrada TEXT,
+    modelo_ia TEXT,
+    atualizado_em TEXT
+  );
+  CREATE TABLE IF NOT EXISTS legislativo_relatorios (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    data TEXT NOT NULL,                 -- AAAA-MM-DD (Brasília)
+    gerado_em TEXT NOT NULL DEFAULT (datetime('now')),
+    modo TEXT NOT NULL DEFAULT 'regras', -- 'ia' | 'regras'
+    janela_desde TEXT,
+    fontes_json TEXT,
+    total_brutos INTEGER NOT NULL DEFAULT 0,
+    aviso_ia TEXT,
+    UNIQUE (escritorio_id, data)
+  );
+  CREATE TABLE IF NOT EXISTS legislativo_itens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    relatorio_id INTEGER NOT NULL REFERENCES legislativo_relatorios(id) ON DELETE CASCADE,
+    escritorio_id INTEGER NOT NULL,
+    chave TEXT NOT NULL,
+    secao TEXT NOT NULL,                -- URGENTE | IMPORTANTE | CONTEXTO
+    tipo TEXT,
+    titulo TEXT NOT NULL,
+    resumo TEXT,
+    impacto TEXT,
+    fonte_id TEXT,
+    fonte_nome TEXT,
+    fonte_url TEXT NOT NULL,
+    publicado_em TEXT,
+    prazo TEXT,
+    nichos_json TEXT,
+    temas_json TEXT,
+    ordem INTEGER NOT NULL DEFAULT 0,
+    ciente_em TEXT,
+    ciente_por INTEGER,
+    UNIQUE (escritorio_id, chave)
+  );
+  CREATE INDEX IF NOT EXISTS idx_leg_itens_relatorio ON legislativo_itens(relatorio_id);
+`);
+// Módulo novo, criado em 2026-11-28: liberado só pro escritório 1 (quem quiser nos outros liga em Escritórios ›
+// Funcionalidades) e com "ver" pros colaboradores dele — o painel é informativo e abre como tela inicial.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'legislativo_modulo_20261128'`).get()) {
+  sqlite.exec(`INSERT OR IGNORE INTO escritorio_funcionalidades (escritorio_id, modulo) SELECT id, 'legislativo' FROM escritorios WHERE id = 1`);
+  sqlite.exec(`INSERT OR IGNORE INTO colaborador_permissoes (user_id, modulo, pode_visualizar, pode_postar, pode_editar)
+    SELECT id, 'legislativo', 1, 0, 0 FROM app_users WHERE perfil = 'Colaborador' AND escritorio_id = 1 AND painel_tv = 0 AND ativo = 1`);
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('legislativo_modulo_20261128')`);
+}
+const LEG_MODELO_PADRAO = "claude-sonnet-5-5";
+function legConfig(escritorioId: number): { ativo: boolean; hora: number; modelo: string; chaveSalva: boolean } {
+  const r = sqlite.prepare(`SELECT ativo, hora, chave_ia_cifrada, modelo_ia FROM legislativo_config WHERE escritorio_id = ?`).get(escritorioId) as any;
+  return { ativo: r ? !!r.ativo : true, hora: r ? Number(r.hora) : 7, modelo: r?.modelo_ia || LEG_MODELO_PADRAO, chaveSalva: !!r?.chave_ia_cifrada };
+}
+function legChaveIa(escritorioId: number): string | null {
+  const r = sqlite.prepare(`SELECT chave_ia_cifrada FROM legislativo_config WHERE escritorio_id = ?`).get(escritorioId) as any;
+  if (r?.chave_ia_cifrada) {
+    try { return nfse.decifrarTexto(r.chave_ia_cifrada); } catch { /* chave ilegível: cai pra variável do servidor */ }
+  }
+  return (process.env.ANTHROPIC_API_KEY || "").trim() || null;
+}
+function legEmpresasPerfil(escritorioId: number): legislativo.EmpresaPerfil[] {
+  const comEmpregados = new Set<number>();
+  try {
+    for (const r of sqlite.prepare(`SELECT DISTINCT empresa_id FROM ferias_funcionarios WHERE escritorio_id = ?`).all(escritorioId) as any[]) comEmpregados.add(r.empresa_id);
+  } catch { /* tabela de funcionários ainda não existe neste banco */ }
+  return (sqlite
+    .prepare(`SELECT id, nome, regime_tributario as regime, uf, inscricao_estadual as ie, inscricao_municipal as im, cnae_principal_json as cnae FROM empresas WHERE escritorio_id = ? AND ativo = 1`)
+    .all(escritorioId) as any[]).map((e) => {
+    let cnae: string | null = null;
+    try { cnae = e.cnae ? String(JSON.parse(e.cnae).codigo || "").replace(/\D/g, "") || null : null; } catch { /* atividade ilegível */ }
+    return { id: e.id, nome: e.nome, regime: e.regime || "simples_nacional", uf: e.uf || null, inscricaoEstadual: !!String(e.ie || "").trim(), inscricaoMunicipal: !!String(e.im || "").trim(), cnae, comEmpregados: comEmpregados.has(e.id) };
+  });
+}
+let legProgresso: { rodando: boolean; escritorioId: number | null; origem: string | null; iniciadaEm: string | null; etapa: string; erro: string | null } = { rodando: false, escritorioId: null, origem: null, iniciadaEm: null, etapa: "", erro: null };
+const legUltimaFalha = new Map<number, number>();
+async function legGerar(escritorioId: number, origem: "agendada" | "manual"): Promise<{ data: string; itens: number; modo: string }> {
+  if (legProgresso.rodando) throw new Error("Já existe uma geração em andamento.");
+  legProgresso = { rodando: true, escritorioId, origem, iniciadaEm: new Date().toISOString(), etapa: "Consultando as fontes oficiais…", erro: null };
+  try {
+    const hoje = legislativo.hojeBrasilia();
+    const ultimo = (sqlite.prepare(`SELECT MAX(data) as d FROM legislativo_relatorios WHERE escritorio_id = ? AND data < ?`).get(escritorioId, hoje) as any)?.d || null;
+    const janela = legislativo.janelaDeColeta(hoje, ultimo);
+    const perfil = legislativo.perfilDaCarteira(legEmpresasPerfil(escritorioId));
+    const { itens: brutos, status } = await legislativo.coletarTudo(janela);
+    if (!status.some((f) => f.ok)) throw new Error("Nenhuma fonte oficial respondeu — confira a conexão do servidor.");
+    legProgresso.etapa = "Analisando o que afeta a sua carteira…";
+    const existente = sqlite.prepare(`SELECT id FROM legislativo_relatorios WHERE escritorio_id = ? AND data = ?`).get(escritorioId, hoje) as any;
+    const jaPublicadas = new Set((sqlite.prepare(`SELECT chave FROM legislativo_itens WHERE escritorio_id = ? AND relatorio_id != ?`).all(escritorioId, existente?.id ?? -1) as any[]).map((r) => r.chave));
+    const novos = brutos.filter((b) => !jaPublicadas.has(legislativo.chaveDe(b.fonteId, b.url, b.titulo)));
+    const porRegras = legislativo.analisarPorRegras(novos, hoje);
+    let finais = porRegras;
+    let modo: "ia" | "regras" = "regras";
+    let avisoIa: string | null = null;
+    const chaveIa = legChaveIa(escritorioId);
+    if (chaveIa && novos.length) {
+      try {
+        const pre = new Map(porRegras.map((i) => [i.chave, i]));
+        const ordenados = [...novos].sort((a, b) => Number(pre.has(legislativo.chaveDe(b.fonteId, b.url, b.titulo))) - Number(pre.has(legislativo.chaveDe(a.fonteId, a.url, a.titulo))));
+        finais = await legislativo.analisarComIa(ordenados, pre, perfil, { apiKey: chaveIa, modelo: legConfig(escritorioId).modelo, hoje });
+        modo = "ia";
+      } catch (e: any) {
+        avisoIa = String(e?.message || e).slice(0, 300);
+        console.error("[legislativo] análise por IA falhou, usando as regras:", avisoIa);
+      }
+    }
+    legProgresso.etapa = "Gravando o relatório…";
+    sqlite.exec("BEGIN");
+    try {
+      const fontesJson = JSON.stringify(status);
+      let relId: number = existente?.id;
+      const ciencias = new Map<string, { ciente_em: string; ciente_por: number | null }>();
+      if (relId) {
+        for (const r of sqlite.prepare(`SELECT chave, ciente_em, ciente_por FROM legislativo_itens WHERE relatorio_id = ? AND ciente_em IS NOT NULL`).all(relId) as any[]) ciencias.set(r.chave, r);
+        sqlite.prepare(`DELETE FROM legislativo_itens WHERE relatorio_id = ?`).run(relId);
+        sqlite.prepare(`UPDATE legislativo_relatorios SET gerado_em = datetime('now'), modo = ?, janela_desde = ?, fontes_json = ?, total_brutos = ?, aviso_ia = ? WHERE id = ?`).run(modo, janela.desde, fontesJson, brutos.length, avisoIa, relId);
+      } else {
+        relId = Number(sqlite.prepare(`INSERT INTO legislativo_relatorios (escritorio_id, data, modo, janela_desde, fontes_json, total_brutos, aviso_ia) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(escritorioId, hoje, modo, janela.desde, fontesJson, brutos.length, avisoIa).lastInsertRowid);
+      }
+      const ins = sqlite.prepare(
+        `INSERT INTO legislativo_itens (relatorio_id, escritorio_id, chave, secao, tipo, titulo, resumo, impacto, fonte_id, fonte_nome, fonte_url, publicado_em, prazo, nichos_json, temas_json, ordem, ciente_em, ciente_por)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      finais.forEach((i, ordem) => {
+        const c = ciencias.get(i.chave);
+        ins.run(relId, escritorioId, i.chave, i.secao, i.tipo, i.titulo, i.resumoFinal, i.impacto, i.fonteId, i.fonteNome, i.url, i.publicadoEm, i.prazo, JSON.stringify(i.nichos), JSON.stringify(i.temas), ordem, c?.ciente_em ?? null, c?.ciente_por ?? null);
+      });
+      sqlite.exec("COMMIT");
+    } catch (e) {
+      sqlite.exec("ROLLBACK");
+      throw e;
+    }
+    console.log(`[legislativo] relatório de ${hoje} (${origem}, ${modo}): ${finais.length} item(ns) de ${brutos.length} coletados; fontes ${status.filter((f) => f.ok).length}/${status.length}`);
+    return { data: hoje, itens: finais.length, modo };
+  } catch (e: any) {
+    legProgresso.erro = String(e?.message || e).slice(0, 300);
+    legUltimaFalha.set(escritorioId, Date.now());
+    throw e;
+  } finally {
+    legProgresso.rodando = false;
+    legProgresso.etapa = "";
+  }
+}
+function legAgendador() {
+  if (legProgresso.rodando) return;
+  const { data: hoje, hora } = agoraBrasiliaTextos();
+  const h = Number(hora.slice(0, 2));
+  for (const { id } of sqlite.prepare(`SELECT id FROM escritorios ORDER BY id`).all() as any[]) {
+    if (!escritorioTemFuncionalidade(id, "legislativo")) continue;
+    const cfg = legConfig(id);
+    if (!cfg.ativo || h < cfg.hora) continue;
+    if (sqlite.prepare(`SELECT 1 FROM legislativo_relatorios WHERE escritorio_id = ? AND data = ?`).get(id, hoje)) continue;
+    if (Date.now() - (legUltimaFalha.get(id) || 0) < 30 * 60_000) continue; // falhou há pouco: tenta de novo em 30 min
+    legGerar(id, "agendada").catch((e) => console.error("[legislativo] geração agendada falhou:", e.message));
+    return;
+  }
+}
+setTimeout(legAgendador, 90_000);
+setInterval(legAgendador, 5 * 60_000);
+
+function legItemJson(r: any, hoje: string, perfilNichos: Record<string, number>, relatorioData: string, arrastado: boolean) {
+  let nichos: string[] = [];
+  let temas: string[] = [];
+  try { nichos = JSON.parse(r.nichos_json || "[]"); } catch { /* sem nichos */ }
+  try { temas = JSON.parse(r.temas_json || "[]"); } catch { /* sem temas */ }
+  return {
+    id: r.id, chave: r.chave, secao: r.secao, tipo: r.tipo, titulo: r.titulo, resumo: r.resumo, impacto: r.impacto,
+    fonte: { id: r.fonte_id, nome: r.fonte_nome, url: r.fonte_url },
+    publicadoEm: r.publicado_em, prazo: r.prazo, diasPrazo: r.prazo ? legislativo.diasEntre(hoje, r.prazo) : null,
+    nichos: nichos.map((c) => ({ chave: c, rotulo: legislativo.rotuloNicho(c), empresas: perfilNichos[c] ?? 0 })),
+    temas, cienteEm: r.ciente_em, cientePor: r.ciente_nome || null, relatorioData, arrastado,
+  };
+}
+// Urgentes ainda sem ciência dos últimos 14 dias (de qualquer relatório) — alimentam o alerta piscante e o selo do menu.
+const LEG_URGENTES_SQL = `SELECT i.*, r.data as relatorio_data, u.nome as ciente_nome FROM legislativo_itens i
+  JOIN legislativo_relatorios r ON r.id = i.relatorio_id LEFT JOIN app_users u ON u.id = i.ciente_por
+  WHERE i.escritorio_id = ? AND i.secao = 'URGENTE' AND i.ciente_em IS NULL AND r.data >= ? AND (i.prazo IS NULL OR i.prazo >= ?)`;
+app.get("/api/legislativo/urgentes", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const hoje = legislativo.hojeBrasilia();
+  const n = (sqlite.prepare(`SELECT COUNT(*) as n FROM (${LEG_URGENTES_SQL})`).get((req as any).user.escritorioId, legislativo.somarDias(hoje, -14), hoje) as any).n;
+  res.json({ pendentes: n });
+});
+app.get("/api/legislativo/status", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const meu = legProgresso.escritorioId === (req as any).user.escritorioId;
+  res.json({ rodando: meu && legProgresso.rodando, etapa: meu ? legProgresso.etapa : "", erro: meu ? legProgresso.erro : null });
+});
+app.post("/api/legislativo/gerar", blockCliente, requirePermissao("legislativo", "editar"), (req, res) => {
+  const user = (req as any).user;
+  if (legProgresso.rodando) return res.status(409).json({ error: "Já existe uma geração em andamento." });
+  void legGerar(user.escritorioId, "manual").catch((e) => console.error("[legislativo] geração manual falhou:", e.message));
+  res.json({ ok: true });
+});
+app.get("/api/legislativo/config", blockCliente, requirePermissao("legislativo", "editar"), (req, res) => {
+  const cfg = legConfig((req as any).user.escritorioId);
+  res.json({ ativo: cfg.ativo, hora: cfg.hora, modelo: cfg.modelo, chaveSalva: cfg.chaveSalva, chaveNoServidor: !!(process.env.ANTHROPIC_API_KEY || "").trim() });
+});
+app.put("/api/legislativo/config", blockCliente, requirePermissao("legislativo", "editar"), (req, res) => {
+  const user = (req as any).user;
+  const { ativo, hora, modelo, chaveIa, removerChave } = req.body || {};
+  const h = Number(hora);
+  if (!Number.isInteger(h) || h < 0 || h > 23) return res.status(400).json({ error: "Informe a hora do relatório (0 a 23)." });
+  const atual = sqlite.prepare(`SELECT chave_ia_cifrada FROM legislativo_config WHERE escritorio_id = ?`).get(user.escritorioId) as any;
+  let chaveCifrada: string | null = atual?.chave_ia_cifrada || null;
+  if (removerChave) chaveCifrada = null;
+  else if (typeof chaveIa === "string" && chaveIa.trim()) {
+    if (!/^sk-ant-[A-Za-z0-9_\-]{20,}$/.test(chaveIa.trim())) return res.status(400).json({ error: "Essa não parece uma chave da Anthropic (ela começa com sk-ant-)." });
+    chaveCifrada = nfse.cifrarTexto(chaveIa.trim());
+  }
+  const modeloLimpo = String(modelo || "").trim().slice(0, 80) || null;
+  sqlite
+    .prepare(
+      `INSERT INTO legislativo_config (escritorio_id, ativo, hora, chave_ia_cifrada, modelo_ia, atualizado_em) VALUES (?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(escritorio_id) DO UPDATE SET ativo = excluded.ativo, hora = excluded.hora, chave_ia_cifrada = excluded.chave_ia_cifrada, modelo_ia = excluded.modelo_ia, atualizado_em = excluded.atualizado_em`
+    )
+    .run(user.escritorioId, ativo === false ? 0 : 1, h, chaveCifrada, modeloLimpo);
+  res.json({ ok: true });
+});
+app.post("/api/legislativo/itens/:chave/ciente", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const r = sqlite.prepare(`UPDATE legislativo_itens SET ciente_em = datetime('now'), ciente_por = ? WHERE chave = ? AND escritorio_id = ?`).run(user.id, String(req.params.chave), user.escritorioId);
+  if (!Number(r.changes)) return res.status(404).json({ error: "Item não encontrado." });
+  res.json({ ok: true });
+});
+app.post("/api/legislativo/itens/:chave/reabrir", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const r = sqlite.prepare(`UPDATE legislativo_itens SET ciente_em = NULL, ciente_por = NULL WHERE chave = ? AND escritorio_id = ?`).run(String(req.params.chave), user.escritorioId);
+  if (!Number(r.changes)) return res.status(404).json({ error: "Item não encontrado." });
+  res.json({ ok: true });
+});
+app.get("/api/legislativo/nichos/:chave/empresas", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const nicho = legislativo.NICHOS.find((n) => n.chave === req.params.chave);
+  if (!nicho) return res.status(404).json({ error: "Nicho não encontrado." });
+  const visiveis = new Set(empresasVisiveis(user));
+  const itens = legEmpresasPerfil(user.escritorioId).filter((e) => nicho.pertence(e) && visiveis.has(e.id)).map((e) => ({ id: e.id, nome: e.nome })).sort((a, b) => a.nome.localeCompare(b.nome));
+  res.json({ rotulo: nicho.rotulo, descricao: nicho.descricao, itens });
+});
+app.get("/api/legislativo/painel", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const esc = user.escritorioId;
+  const hoje = legislativo.hojeBrasilia();
+  const historico = sqlite
+    .prepare(
+      `SELECT r.data, r.modo, (SELECT COUNT(*) FROM legislativo_itens i WHERE i.relatorio_id = r.id AND i.secao = 'URGENTE') as urgentes,
+              (SELECT COUNT(*) FROM legislativo_itens i WHERE i.relatorio_id = r.id AND i.secao = 'IMPORTANTE') as importantes,
+              (SELECT COUNT(*) FROM legislativo_itens i WHERE i.relatorio_id = r.id AND i.secao = 'CONTEXTO') as contexto
+       FROM legislativo_relatorios r WHERE r.escritorio_id = ? ORDER BY r.data DESC LIMIT 45`
+    )
+    .all(esc) as any[];
+  const pedida = typeof req.query.data === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.data) ? req.query.data : null;
+  const dataSel = pedida && historico.some((h) => h.data === pedida) ? pedida : historico[0]?.data || null;
+  const rel = dataSel ? (sqlite.prepare(`SELECT * FROM legislativo_relatorios WHERE escritorio_id = ? AND data = ?`).get(esc, dataSel) as any) : null;
+  const perfil = legislativo.perfilDaCarteira(legEmpresasPerfil(esc));
+  const itensRel = rel
+    ? (sqlite
+        .prepare(`SELECT i.*, u.nome as ciente_nome FROM legislativo_itens i LEFT JOIN app_users u ON u.id = i.ciente_por WHERE i.relatorio_id = ? ORDER BY i.ordem`)
+        .all(rel.id) as any[])
+    : [];
+  const itens = itensRel.map((r) => legItemJson(r, hoje, perfil.nichos, rel.data, false));
+  const maisRecente = !!rel && dataSel === historico[0]?.data;
+  if (maisRecente) {
+    // urgentes de relatórios anteriores que ninguém deu ciência ainda continuam na tela do dia
+    const arrastados = sqlite.prepare(`${LEG_URGENTES_SQL} AND i.relatorio_id != ? ORDER BY i.prazo IS NULL, i.prazo, r.data DESC`).all(esc, legislativo.somarDias(hoje, -14), hoje, rel.id) as any[];
+    for (const r of arrastados) itens.unshift(legItemJson(r, hoje, perfil.nichos, r.relatorio_data, true));
+  }
+  const pendentes = (sqlite.prepare(`SELECT COUNT(*) as n FROM (${LEG_URGENTES_SQL})`).get(esc, legislativo.somarDias(hoje, -14), hoje) as any).n;
+  let fontes: any[] = [];
+  try { fontes = JSON.parse(rel?.fontes_json || "[]"); } catch { /* sem registro de fontes */ }
+  res.json({
+    hoje,
+    relatorio: rel ? { data: rel.data, geradoEm: rel.gerado_em, modo: rel.modo, avisoIa: rel.aviso_ia, totalBrutos: rel.total_brutos, janelaDesde: rel.janela_desde, fontes, maisRecente } : null,
+    itens,
+    historico,
+    pendentesUrgentes: pendentes,
+    carteira: { total: perfil.total, comCnae: perfil.comCnae },
+    gerando: legProgresso.rodando && legProgresso.escritorioId === esc,
+    ultimaFalha: legProgresso.escritorioId === esc ? legProgresso.erro : null,
+    podeEditar: hasPermissao(user, "legislativo", "editar"),
+  });
+});
+app.get("/api/legislativo/relatorios/:data/markdown", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const rel = sqlite.prepare(`SELECT * FROM legislativo_relatorios WHERE escritorio_id = ? AND data = ?`).get(user.escritorioId, String(req.params.data)) as any;
+  if (!rel) return res.status(404).json({ error: "Relatório não encontrado." });
+  const perfil = legislativo.perfilDaCarteira(legEmpresasPerfil(user.escritorioId));
+  const itens = (sqlite.prepare(`SELECT * FROM legislativo_itens WHERE relatorio_id = ? ORDER BY ordem`).all(rel.id) as any[]).map((r): legislativo.ItemAnalisado => ({
+    fonteId: r.fonte_id, fonteNome: r.fonte_nome, tipo: r.tipo, titulo: r.titulo, resumo: r.resumo || "", url: r.fonte_url, publicadoEm: r.publicado_em,
+    chave: r.chave, secao: r.secao, resumoFinal: r.resumo || "", impacto: r.impacto || "", nichos: JSON.parse(r.nichos_json || "[]"), prazo: r.prazo, temas: JSON.parse(r.temas_json || "[]"),
+  }));
+  let status: legislativo.StatusFonte[] = [];
+  try { status = JSON.parse(rel.fontes_json || "[]"); } catch { /* sem registro de fontes */ }
+  const md = legislativo.montarMarkdown({ data: rel.data, itens, status, perfil, modo: rel.modo === "ia" ? "ia" : "regras" });
+  const [a, m, d] = rel.data.split("-");
+  res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="resumo-pautas-${d}-${m}-${a}.md"`);
+  res.send(md);
+});
+
 app.get("/api/admin/diagnostico-servidor", requireAdmin, (_req, res) => {
   const m = process.memoryUsage();
   res.json({ node: process.version, iniciouEm: vidaIniciouEm, uptimeS: Math.round(process.uptime()), rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576), errosDesdeAsubida: ultimosErros, processoAnterior: vidaAnterior, leitura: vidaAnterior ? (vidaAnterior.encerramentoLimpo ? "O processo anterior encerrou limpo (ex.: nova publicação)." : "O processo anterior foi MORTO sem encerrar limpo (falta de memória, kill ou crash). Veja rssMB/erros dele.") : "sem registro anterior" });
