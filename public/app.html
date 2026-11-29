@@ -1052,7 +1052,7 @@ body.theme-glass .rt-ach-rec, body.theme-glass .rt-ach-esp summary{ color:#5fe0a
 
 /* ===== Inteligência Legislativa ===== */
 .leg-cab{ display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; margin:0 0 16px; }
-.leg-cab .field{ margin:0; min-width:230px; }
+.leg-cab .field{ margin:0; width:350px; max-width:100%; }
 .leg-rel-titulo{ font-size:13px; letter-spacing:.07em; font-weight:800; margin:4px 0 2px; }
 .leg-rel-data{ color:var(--ink-soft); font-size:13.5px; margin:0 0 16px; }
 .leg-alerta{ display:flex; gap:14px; align-items:center; padding:14px 18px; border-radius:16px; margin:0 0 18px; border:2px solid #FF3B30; background:rgba(255,59,48,.14); color:var(--ink); font-size:14px; animation:legPiscaFundo 1.2s ease-in-out infinite; }
@@ -3682,12 +3682,21 @@ async function pageLegislativo(dataEscolhida){
     <h1>Inteligência Legislativa</h1>
     <p class="subtitle">Atos e notícias oficiais, federais e do Pará, cruzados com a sua carteira de clientes — relatório gerado todo dia às 07h.</p>
     <div class="leg-cab">
-      ${d.historico.length?`<div class="field"><label>Relatório do dia</label><select id="legData">${d.historico.map(h=>`<option value="${h.data}" ${rel&&h.data===rel.data?'selected':''}>${fmtDateIso(h.data)} — ${h.urgentes} urgente(s), ${h.importantes} importante(s)</option>`).join('')}</select></div>`:''}
+      ${d.historico.length?`<div class="field"><label>Relatório do dia</label>${comboSelectHtml('legData','Digite a data…')}</div>`:''}
       ${d.podeEditar?`<button type="button" class="btn primary" id="legGerar" ${d.gerando?'disabled':''}>🔄 Gerar agora</button><button type="button" class="btn" id="legConfig">⚙ Configurar</button>`:''}
     </div>
     ${corpo}`;
-  const sel = document.getElementById('legData');
-  if(sel) sel.addEventListener('change', ()=>pageLegislativo(sel.value===d.historico[0].data ? null : sel.value));
+  if(d.historico.length){
+    const opcoes = d.historico.map(h=>({ id:h.data, label:`${fmtDateIso(h.data)} — ${h.urgentes} urgente(s), ${h.importantes} importante(s)` }));
+    const combo = document.getElementById('legData');
+    const atual = opcoes.find(o=>rel && o.id===rel.data);
+    const mostrarAtual = ()=>{ combo.querySelector('.combo-value').value = atual?atual.id:''; combo.querySelector('.combo-input').value = atual?atual.label:''; };
+    setupComboSelect('legData', opcoes, id=>{
+      if(!id){ mostrarAtual(); return; } // campo apagado: volta a mostrar o relatório que está na tela
+      if(!atual || id!==atual.id) pageLegislativo(id===d.historico[0].data ? null : id);
+    });
+    mostrarAtual();
+  }
   const acompanhar = async ()=>{
     try{
       const st = await api('/legislativo/status');
