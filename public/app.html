@@ -17627,7 +17627,7 @@ async function serproConsumoModal(comp){
       ${f.itens.map(i=>`<tr><td>${esc(TIPO[i.categoria]||i.categoria)}</td><td class="cd-nw" style="text-align:right;">${n(i.quantidade)}</td><td class="cd-nw" style="text-align:right;">${fmtMoney(i.valorUnitario)}${i.faixa?`<div style="font-size:11px; color:var(--ink-soft);">faixa ${esc(i.faixa)}</div>`:''}</td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(i.total)}</b></td></tr>`).join('')}
       <tr><td colspan="3" style="text-align:right;"><b>Total da fatura</b></td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(f.total)}</b></td></tr>
     </tbody></table>
-    <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">NFS-e ${esc(f.nfse||'—')} do SERPRO · período de apuração ${dm(f.periodoDe)} a ${dm(f.periodoAte)} · lida do e-mail da fatura.</div>`
+    <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">NFS-e ${esc(f.nfse||'—')} do SERPRO${f.periodoDe ? ` · período de apuração ${dm(f.periodoDe)} a ${dm(f.periodoAte)}` : ''} · lida do e-mail da fatura.</div>`
     : `<div class="empty-state" style="padding:12px;">A fatura deste ciclo ainda não chegou — o SERPRO manda entre os dias 21 e 30.${d.ciclo.cobradas?` Pelo consumo registrado até agora, a estimativa é <b>${fmtMoney(d.ciclo.estimado)}</b>.`:''}</div>`;
   let origem;
   if(d.ciclo.semRegistro){

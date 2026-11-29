@@ -26781,7 +26781,7 @@ async function assinaturasCapturarBoletosEmail(escritorioId: number): Promise<{ 
     const ultimo = (sqlite.prepare(`SELECT MAX(recebido_em) AS m FROM assinaturas_email_capturas WHERE escritorio_id = ?`).get(escritorioId) as any)?.m;
     // E-mail já lido cujos itens da NFS-e ainda não foram registrados (lidos antes de existir essa
     // leitura): volta os 4 meses de novo pra completar.
-    const faltaFatura = (sqlite.prepare(`SELECT COUNT(*) n FROM assinaturas_email_capturas c WHERE c.escritorio_id = ? AND NOT EXISTS (SELECT 1 FROM serpro_faturas f WHERE f.escritorio_id = c.escritorio_id AND f.message_id = c.message_id)`).get(escritorioId) as any).n > 0;
+    const faltaFatura = (sqlite.prepare(`SELECT COUNT(*) n FROM assinaturas_email_capturas c WHERE c.escritorio_id = ? AND c.resultado = 'anexado' AND c.criado_em >= datetime('now','-120 days') AND NOT EXISTS (SELECT 1 FROM serpro_faturas f WHERE f.escritorio_id = c.escritorio_id AND f.message_id = c.message_id)`).get(escritorioId) as any).n > 0;
     const desde = ultimo && !faltaFatura ? new Date(new Date(String(ultimo).replace(" ", "T") + "Z").getTime() - 5 * 86_400_000) : new Date(Date.now() - 120 * 86_400_000);
     const lock = await client.getMailboxLock(todos, { readOnly: true }); // só leitura: não marca nada como lido
     try {
