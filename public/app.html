@@ -3683,14 +3683,11 @@ async function pageLegislativo(dataEscolhida){
     <p class="subtitle">Atos e notícias oficiais, federais e do Pará, cruzados com a sua carteira de clientes — relatório gerado todo dia às 07h.</p>
     <div class="leg-cab">
       ${d.historico.length?`<div class="field"><label>Relatório do dia</label><select id="legData">${d.historico.map(h=>`<option value="${h.data}" ${rel&&h.data===rel.data?'selected':''}>${fmtDateIso(h.data)} — ${h.urgentes} urgente(s), ${h.importantes} importante(s)</option>`).join('')}</select></div>`:''}
-      ${rel?`<button type="button" class="btn" id="legBaixar" title="Baixa o relatório em Markdown">⬇ Baixar .md</button>`:''}
       ${d.podeEditar?`<button type="button" class="btn primary" id="legGerar" ${d.gerando?'disabled':''}>🔄 Gerar agora</button><button type="button" class="btn" id="legConfig">⚙ Configurar</button>`:''}
     </div>
     ${corpo}`;
   const sel = document.getElementById('legData');
   if(sel) sel.addEventListener('change', ()=>pageLegislativo(sel.value===d.historico[0].data ? null : sel.value));
-  const baixar = document.getElementById('legBaixar');
-  if(baixar) baixar.addEventListener('click', ()=>window.open('/api/legislativo/relatorios/'+rel.data+'/markdown','_blank'));
   const acompanhar = async ()=>{
     try{
       const st = await api('/legislativo/status');

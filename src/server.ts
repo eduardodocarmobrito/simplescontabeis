@@ -35622,23 +35622,6 @@ app.get("/api/legislativo/painel", blockCliente, requirePermissao("legislativo",
     podeEditar: hasPermissao(user, "legislativo", "editar"),
   });
 });
-app.get("/api/legislativo/relatorios/:data/markdown", blockCliente, requirePermissao("legislativo", "visualizar"), (req, res) => {
-  const user = (req as any).user;
-  const rel = sqlite.prepare(`SELECT * FROM legislativo_relatorios WHERE escritorio_id = ? AND data = ?`).get(user.escritorioId, String(req.params.data)) as any;
-  if (!rel) return res.status(404).json({ error: "Relatório não encontrado." });
-  const perfil = legislativo.perfilDaCarteira(legEmpresasPerfil(user.escritorioId));
-  const itens = (sqlite.prepare(`SELECT * FROM legislativo_itens WHERE relatorio_id = ? ORDER BY ordem`).all(rel.id) as any[]).map((r): legislativo.ItemAnalisado => ({
-    fonteId: r.fonte_id, fonteNome: r.fonte_nome, tipo: r.tipo, titulo: r.titulo, resumo: r.resumo || "", url: r.fonte_url, publicadoEm: r.publicado_em,
-    chave: r.chave, secao: r.secao, resumoFinal: r.resumo || "", impacto: r.impacto || "", nichos: JSON.parse(r.nichos_json || "[]"), prazo: r.prazo, temas: JSON.parse(r.temas_json || "[]"),
-  }));
-  let status: legislativo.StatusFonte[] = [];
-  try { status = JSON.parse(rel.fontes_json || "[]"); } catch { /* sem registro de fontes */ }
-  const md = legislativo.montarMarkdown({ data: rel.data, itens, status, perfil, modo: rel.modo === "ia" ? "ia" : "regras" });
-  const [a, m, d] = rel.data.split("-");
-  res.setHeader("Content-Type", "text/markdown; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename="resumo-pautas-${d}-${m}-${a}.md"`);
-  res.send(md);
-});
 
 app.get("/api/admin/diagnostico-servidor", requireAdmin, (_req, res) => {
   const m = process.memoryUsage();

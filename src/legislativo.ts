@@ -16,11 +16,6 @@ import { jsonSchemaOutputFormat } from "@anthropic-ai/sdk/helpers/json-schema";
 
 export type Secao = "URGENTE" | "IMPORTANTE" | "CONTEXTO";
 export const SECOES: Secao[] = ["URGENTE", "IMPORTANTE", "CONTEXTO"];
-export const ROTULO_SECAO: Record<Secao, string> = {
-  URGENTE: "URGENTE: avisar o cliente hoje",
-  IMPORTANTE: "IMPORTANTE: avisar o cliente durante esta semana",
-  CONTEXTO: "CONTEXTO: manter no radar e acompanhar os desdobramentos",
-};
 
 export type ItemBruto = {
   fonteId: string;
@@ -55,8 +50,6 @@ export function diasEntre(deIso: string, ateIso: string): number {
   return Math.round((Date.parse(`${ateIso}T12:00:00Z`) - Date.parse(`${deIso}T12:00:00Z`)) / 86_400_000);
 }
 export const dataBr = (iso: string | null): string => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : "");
-const DIAS_SEMANA = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"];
-export const diaSemanaPt = (iso: string): string => DIAS_SEMANA[new Date(`${iso}T12:00:00Z`).getUTCDay()];
 const brParaIso = (s: string): string | null => {
   const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(s || "");
   return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
@@ -661,37 +654,6 @@ export async function analisarComIa(brutos: ItemBruto[], pre: Map<string, ItemAn
     });
   }
   return ordenar(out);
-}
-
-// ============================== relatório em Markdown ==============================
-export function montarMarkdown(p: { data: string; itens: ItemAnalisado[]; status: StatusFonte[]; perfil: PerfilResumo; modo: "ia" | "regras" }): string {
-  const L: string[] = [];
-  L.push("# RELATÓRIO DIÁRIO DE ATUALIZAÇÕES CONTÁBEIS, FISCAIS E TRIBUTÁRIAS", "");
-  L.push(`**Data do relatório: ${dataBr(p.data)} – ${diaSemanaPt(p.data)}.**`, "");
-  if (!p.itens.length) {
-    L.push("Não foram identificadas novidades relevantes nas fontes consultadas.", "");
-  }
-  for (const s of SECOES) {
-    const itens = p.itens.filter((i) => i.secao === s);
-    if (!itens.length && p.itens.length) {
-      L.push(`## ${ROTULO_SECAO[s]}`, "", "Nenhum item nesta seção hoje.", "");
-      continue;
-    }
-    if (!itens.length) continue;
-    L.push(`## ${ROTULO_SECAO[s]}`, "");
-    itens.forEach((i, n) => {
-      L.push(`### ${n + 1}. ${i.titulo}`, "");
-      L.push(`- **Fonte oficial:** [${i.fonteNome}](${i.url})${i.publicadoEm ? ` (publicado em ${dataBr(i.publicadoEm)})` : ""}`);
-      L.push(`- **O que mudou:** ${i.resumoFinal}`);
-      if (i.impacto) L.push(`- **Impacto na prática:** ${i.impacto}`);
-      if (i.prazo) L.push(`- **Prazo / vigência:** ${dataBr(i.prazo)}`);
-      if (i.nichos.length) L.push(`- **Quem pode ser afetado:** ${i.nichos.map((n) => `${rotuloNicho(n)} (${p.perfil.nichos[n] ?? 0})`).join(", ")}`);
-      L.push("");
-    });
-  }
-  L.push("---", "", `Fontes consultadas: ${p.status.map((s) => `${s.nome} ${s.ok ? `(${s.itens} item(ns) na janela)` : `(indisponível: ${s.erro})`}`).join("; ")}.`, "");
-  L.push(`Análise: ${p.modo === "ia" ? "por inteligência artificial" : "por regras automáticas"}, sobre a carteira de ${p.perfil.total} empresas ativas.`, "");
-  return L.join("\n");
 }
 
 // Janela de coleta: do dia seguinte ao último relatório até hoje, no mínimo 2 e no máximo 4 dias. O primeiro
