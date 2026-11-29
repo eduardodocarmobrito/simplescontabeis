@@ -307,7 +307,8 @@ const coletorDou: Coletor = {
       const [a, m, dia] = d.split("-");
       const { status, corpo } = await baixar(`https://www.in.gov.br/leiturajornal?secao=do1&data=${dia}-${m}-${a}`);
       const params = /<script id="params"[^>]*>([\s\S]*?)<\/script>/.exec(corpo);
-      if (status !== 200 || !params) throw new Error(status === 404 ? "Imprensa Nacional fora do ar (portal em manutenção)" : `leitura do jornal fora do formato esperado (HTTP ${status})`);
+      if (status === 404 || status >= 500) throw new Error(`Imprensa Nacional fora do ar (portal em manutenção, HTTP ${status})`);
+      if (status !== 200 || !params) throw new Error(`a leitura do jornal não trouxe os atos no formato esperado (HTTP ${status}) — portal em manutenção ou página alterada`);
       leu++;
       for (const it of lista<any>(JSON.parse(params[1])?.jsonArray)) {
         const orgao = String(it.hierarchyStr || "");
@@ -503,7 +504,7 @@ const REGRAS: Regra[] = [
   },
 ];
 // Só relevam como contexto quando casam apenas regras fracas: ruído institucional e operacional.
-const RUIDO = /apreen|reten(m|do)? .{0,40}(kg|tonelada)|entorpecente|maconha|cocaina|skunk|droga|cigarro|contrabando|descaminho|pirataria|falsificad|alfandega|guia do viajante|bagagem|fronteira|ponte da amizade|operacao|concurso de fotografia|premi|homenage|prestigia|posse d|solenidade|nomeia|exonera|diploma|curso gratuito|palestra|hackathon|seminario|workshop|visita|aniversario|inaugura|\bevento\b|webinar|medalha|campeonato|torneio|mentoria|superavit|tesouro direto|monitor macroeconomico/;
+const RUIDO = /apreen|reten(m|do)? .{0,40}(kg|tonelada)|entorpecente|maconha|cocaina|skunk|droga|cigarro|contrabando|descaminho|pirataria|falsificad|alfandega|guia do viajante|bagagem|fronteira|ponte da amizade|operacao|concurso de fotografia|premi|homenage|prestigia|posse d|solenidade|nomeia|exonera|diploma|curso gratuito|palestra|hackathon|seminario|workshop|visita|aniversario|inaugura|\bevento\b|webinar|medalha|campeonato|torneio|mentoria|pistola|armas? de fogo|lideranca global|capacitacao completa|superavit|tesouro direto|monitor macroeconomico/;
 const MESES: Record<string, number> = { janeiro: 1, fevereiro: 2, marco: 3, abril: 4, maio: 5, junho: 6, julho: 7, agosto: 8, setembro: 9, outubro: 10, novembro: 11, dezembro: 12 };
 
 // Datas futuras citadas no texto ("até 9 de dezembro de 2026", "a partir de 16 de dezembro", "15/12/2026").
@@ -558,6 +559,8 @@ export function triarPorRegras(item: ItemBruto, hoje: string): Triagem {
   if (OPERACIONAL.test(texto)) return { relevante: true, secao, nichos, temas, impacto: "Aviso operacional: o serviço pode ficar indisponível no período informado. Programe entregas e consultas dos clientes para fora da janela.", prazo, pontos };
   if ((dias !== null && dias <= 7 && pontos >= 2) || (IMEDIATO.test(texto) && pontos >= 2) || (mp && maxPeso >= 2) || (maxPeso === 3 && dias !== null && dias <= 21)) secao = "URGENTE";
   else if ((dias !== null && dias <= 30 && pontos >= 2) || (ehNorma && maxPeso >= 2) || (maxPeso === 3 && !DEBATE.test(texto)) || (pontos >= 2 && /consulta publica/.test(texto)) || ((item.fonteId === "doe-pa" || item.fonteId === "sefa-pa") && maxPeso >= 2)) secao = "IMPORTANTE";
+  // Aviso do próprio CFC (anuidade, educação continuada) é do escritório, não do cliente: no máximo "importante".
+  if (item.fonteId === "cfc" && secao === "URGENTE") secao = "IMPORTANTE";
   const impacto = forte[0].impacto + (futuras.length ? ` ${futuras.length > 1 ? "Datas identificadas no texto" : "Data identificada no texto"}: ${futuras.slice(0, 3).map(dataBr).join(", ")}.` : "");
   return { relevante: true, secao, nichos, temas, impacto, prazo, pontos };
 }
@@ -691,8 +694,9 @@ export function montarMarkdown(p: { data: string; itens: ItemAnalisado[]; status
   return L.join("\n");
 }
 
-// Janela de coleta: do dia seguinte ao último relatório até hoje, no mínimo 2 e no máximo 4 dias.
+// Janela de coleta: do dia seguinte ao último relatório até hoje, no mínimo 2 e no máximo 4 dias. O primeiro
+// relatório olha 7 dias para já trazer o que ainda está valendo (prazos abertos, programas em vigor).
 export function janelaDeColeta(hoje: string, ultimoRelatorio: string | null): Janela {
-  const dias = ultimoRelatorio ? Math.min(4, Math.max(2, diasEntre(ultimoRelatorio, hoje))) : 2;
+  const dias = ultimoRelatorio ? Math.min(4, Math.max(2, diasEntre(ultimoRelatorio, hoje))) : 7;
   return { hoje, desde: somarDias(hoje, -dias) };
 }
