@@ -200,6 +200,7 @@
   #cardDetalheBody table.data-table th, #cardDetalheBody .tag, #cardDetalheBody .cd-nw{white-space:nowrap;}
   /* Mesma regra na tabela do Financeiro › Assinaturas. */
   #assTabela th, #assTabela .tag, #assTabela .btn, #assTabela .cd-nw{white-space:nowrap;}
+  #scBody table.data-table th, #scBody .tag, #scBody .cd-nw{white-space:nowrap;}
   .tag.ok{background:var(--accent-pale); color:var(--accent-deep);}
   .tag.warn{background:#F5E7D0; color:var(--amber);}
   .tag.bad{background:#F6E6E3; color:var(--debit);}
@@ -17333,6 +17334,7 @@ async function renderAssinaturas(){
         if(c.semRegistro) partes.push(`<div style="font-size:11px; color:var(--ink-soft);">O sistema só passou a registrar as chamadas em ${dm(d.consumoInicio)} — esse período não tem contagem.</div>`);
         else if(c.incompletoDesde) partes.push(`<div style="font-size:11px; color:var(--ink-soft);">Contagem parcial: o registro começou em ${dm(c.incompletoDesde)}.</div>`);
       }
+      if(i.integracao==='serpro') partes.push(`<div><button class="btn small" data-act="serpro-consumo">Detalhar consumo</button></div>`);
       if(i.aoVivo) partes.push(`<div class="ass-vivo" data-vivo="${i.id}" style="font-size:12.5px;"><span style="color:var(--ink-soft);">Consultando o fornecedor…</span></div>`);
       else if(i.integracao==='hostinger' && !i.temToken && podeEditar) partes.push(`<div><a href="#" data-act="editar" style="font-size:12px;">Cadastrar o token da API pra ver a renovação</a></div>`);
       return partes.join('<div style="height:4px;"></div>') || '<span style="color:var(--ink-soft);">—</span>';
@@ -17382,6 +17384,7 @@ async function renderAssinaturas(){
     const itemDe = el => d.items.find(x=>x.id===Number(el.closest('tr').dataset.id));
     corpo.querySelectorAll('[data-act="editar"]').forEach(b=>b.addEventListener('click', ev=>{ ev.preventDefault(); assinaturaModal(itemDe(b), carregar); }));
     corpo.querySelectorAll('[data-act="pagar"]').forEach(b=>b.addEventListener('click', ()=>assinaturaPagarModal(itemDe(b), comp, carregar)));
+    corpo.querySelectorAll('[data-act="serpro-consumo"]').forEach(b=>b.addEventListener('click', ()=>serproConsumoModal(comp)));
     corpo.querySelectorAll('[data-act="desfazer"]').forEach(b=>b.addEventListener('click', async ()=>{
       const i = itemDe(b);
       if(!confirmar(`Desfazer a conferência de ${i.nome} em ${nomeMes}?`)) return;
@@ -17420,6 +17423,61 @@ async function renderAssinaturas(){
   document.getElementById('assComp').addEventListener('change', ()=>{ ASSIN_COMP = document.getElementById('assComp').value; carregar(); });
   if(podePostar) document.getElementById('assNovo').addEventListener('click', ()=>assinaturaModal(null, carregar));
   carregar();
+}
+// Quadro "o que consome o SERPRO": composição oficial da fatura (NFS-e) e, a partir do registro de cada
+// chamada, de onde ela vem (serviço e empresa), o que se repetiu e o que a busca deixou de repetir.
+async function serproConsumoModal(comp){
+  const TIPO = { Consultar:'Consulta', Emitir:'Emissão', Declarar:'Declaração', Apoiar:'Apoio (grátis)', Monitorar:'Monitoramento (grátis)' };
+  const DOC = { declaracao:'Declarações do Simples', situacao_fiscal:'Situação Fiscal', das:'DAS', darf_dctfweb:'DARF da DCTF-Web' };
+  const dm = iso=> iso ? iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4) : '—';
+  const n = v=> Number(v||0).toLocaleString('pt-BR');
+  openModal(`<h3>O que consome o SERPRO</h3><div id="scBody"><div class="empty-state">Carregando…</div></div><div class="modal-actions"><button class="btn" id="scFechar">Fechar</button></div>`, 'min(1000px, 95vw)');
+  document.getElementById('scFechar').addEventListener('click', closeModal);
+  let d;
+  try{ d = await api('/financeiro/assinaturas/serpro/consumo?competencia='+comp); }
+  catch(e){ document.getElementById('scBody').innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
+  const nomeMes = ASSIN_MESES[Number(d.competencia.slice(5,7))-1]+' de '+d.competencia.slice(0,4);
+  const f = d.fatura;
+  const fatura = f ? `
+    <table class="data-table" style="margin-top:6px;"><thead><tr><th>Tipo</th><th style="text-align:right;">Quantidade</th><th style="text-align:right;">Preço por requisição</th><th style="text-align:right;">Total</th></tr></thead><tbody>
+      ${f.itens.map(i=>`<tr><td>${esc(TIPO[i.categoria]||i.categoria)}</td><td class="cd-nw" style="text-align:right;">${n(i.quantidade)}</td><td class="cd-nw" style="text-align:right;">${fmtMoney(i.valorUnitario)}${i.faixa?`<div style="font-size:11px; color:var(--ink-soft);">faixa ${esc(i.faixa)}</div>`:''}</td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(i.total)}</b></td></tr>`).join('')}
+      <tr><td colspan="3" style="text-align:right;"><b>Total da fatura</b></td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(f.total)}</b></td></tr>
+    </tbody></table>
+    <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">NFS-e ${esc(f.nfse||'—')} do SERPRO · período de apuração ${dm(f.periodoDe)} a ${dm(f.periodoAte)} · lida do e-mail da fatura.</div>`
+    : `<div class="empty-state" style="padding:12px;">A fatura deste ciclo ainda não chegou — o SERPRO manda entre os dias 21 e 30.${d.ciclo.cobradas?` Pelo consumo registrado até agora, a estimativa é <b>${fmtMoney(d.ciclo.estimado)}</b>.`:''}</div>`;
+  let origem;
+  if(d.ciclo.semRegistro){
+    const docs = d.atividade.documentos.map(x=>`${esc(DOC[x.tipo]||x.tipo)}: <b>${n(x.n)}</b>`).join(' · ');
+    origem = `<div class="empty-state" style="padding:12px; text-align:left;">O registro de cada chamada começou em ${dm(d.ciclo.registroDesde)} — o detalhe por serviço e por empresa vale a partir do ciclo seguinte.
+      <div style="margin-top:8px;">O que o sistema fez neste ciclo: <b>${n(d.atividade.buscas)}</b> busca(s) automática(s) com todas as empresas${docs?` · documentos guardados — ${docs}`:''}.</div></div>`;
+  } else if(!d.porServico.length){
+    origem = `<div class="empty-state" style="padding:12px;">Nenhuma chamada registrada neste ciclo ainda.</div>`;
+  } else {
+    origem = `${d.ciclo.incompletoDesde?`<div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:6px;">Contagem parcial: o registro começou em ${dm(d.ciclo.incompletoDesde)}, no meio deste ciclo.</div>`:''}
+      <table class="data-table"><thead><tr><th>Serviço</th><th>Tipo</th><th style="text-align:right;">Cobradas</th><th style="text-align:right;" title="A mesma chamada cobrada de novo, pro mesmo CNPJ, no mesmo dia">Repetidas no dia</th><th style="text-align:right;" title="Resposta 'sem procuração' — cobrada mesmo sem trazer nada">Acesso negado</th><th style="text-align:right;">Valor estimado</th></tr></thead><tbody>
+        ${d.porServico.map(x=>`<tr><td>${esc(x.nome)}</td><td class="cd-nw">${esc(TIPO[x.categoria]||x.categoria||'—')}</td><td class="cd-nw" style="text-align:right;">${n(x.cobradas)}${x.total>x.cobradas?`<div style="font-size:11px; color:var(--ink-soft);">+${n(x.total-x.cobradas)} sem cobrança</div>`:''}</td><td class="cd-nw" style="text-align:right; ${x.repetidas?'color:var(--debit); font-weight:600;':''}">${n(x.repetidas)}</td><td class="cd-nw" style="text-align:right; ${x.negadas?'color:var(--debit); font-weight:600;':''}">${n(x.negadas)}</td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(x.valorEstimado)}</b></td></tr>`).join('')}
+      </tbody></table>
+      <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">Valor estimado = chamadas cobradas × preço da faixa do ciclo (tabela pública do SERPRO). Cobradas: respostas 200, 202 e 403 de consulta, emissão e declaração.</div>`;
+  }
+  const empresas = (!d.ciclo.semRegistro && d.porEmpresa.length) ? `<h4 style="margin:18px 0 6px;">Empresas que mais consomem</h4>
+    <table class="data-table"><thead><tr><th>Empresa</th><th style="text-align:right;">Cobradas</th><th style="text-align:right;">Acesso negado</th><th style="text-align:right;">Valor estimado</th></tr></thead><tbody>
+      ${d.porEmpresa.map(e=>`<tr><td>${esc(e.nome)}</td><td class="cd-nw" style="text-align:right;">${n(e.cobradas)}</td><td class="cd-nw" style="text-align:right; ${e.negadas?'color:var(--debit); font-weight:600;':''}">${n(e.negadas)}</td><td class="cd-nw" style="text-align:right;">${fmtMoney(e.valorEstimado)}</td></tr>`).join('')}
+    </tbody></table>` : '';
+  const pausas = `<h4 style="margin:18px 0 6px;">Chamadas que a busca automática deixou de repetir</h4>
+    ${d.pausas.length ? `<table class="data-table"><thead><tr><th>Empresa</th><th>Serviço</th><th>Motivo</th><th>Volta a tentar</th></tr></thead><tbody>
+      ${d.pausas.map(p=>`<tr><td>${esc(p.empresa)}</td><td class="cd-nw">${esc(p.servico)}</td><td style="font-size:12px;">${esc(p.motivo)}</td><td class="cd-nw" style="font-size:12px;">${p.ate?dm(p.ate.slice(0,10)):'quando a situação mudar'}</td></tr>`).join('')}
+    </tbody></table>` : `<div style="font-size:12.5px; color:var(--ink-soft);">Nenhuma no momento. Entram aqui as empresas sem procuração no e-CAC e as guias que a Receita recusou pra mesma declaração — repetir dava o mesmo resultado e cobrava de novo.</div>`}
+    <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">O botão manual da empresa sempre tenta de novo e, dando certo, libera a pausa.</div>`;
+  const historico = d.historico.length > 1 ? `<h4 style="margin:18px 0 6px;">Histórico das faturas</h4>
+    <table class="data-table"><thead><tr><th>Mês</th><th style="text-align:right;">Consultas</th><th style="text-align:right;">Emissões</th><th style="text-align:right;">Declarações</th><th style="text-align:right;">Total</th></tr></thead><tbody>
+      ${d.historico.map(h=>{ const q = c=>{ const it = h.itens.find(i=>i.categoria===c); return it?`${n(it.quantidade)} · ${fmtMoney(it.total)}`:'—'; };
+        return `<tr><td class="cd-nw">${esc(ASSIN_MESES[Number(h.competencia.slice(5,7))-1])}/${h.competencia.slice(0,4)}</td><td class="cd-nw" style="text-align:right;">${q('Consultar')}</td><td class="cd-nw" style="text-align:right;">${q('Emitir')}</td><td class="cd-nw" style="text-align:right;">${q('Declarar')}</td><td class="cd-nw" style="text-align:right;"><b>${fmtMoney(h.total)}</b></td></tr>`; }).join('')}
+    </tbody></table>` : '';
+  document.getElementById('scBody').innerHTML = `
+    <div style="font-size:12.5px; color:var(--ink-soft); margin:-4px 0 10px;">${esc(nomeMes)} · ciclo de faturamento de ${dm(d.ciclo.de)} a ${dm(d.ciclo.ate)} (o SERPRO fecha o consumo no dia 20).</div>
+    <h4 style="margin:4px 0 0;">Fatura oficial</h4>${fatura}
+    <h4 style="margin:18px 0 6px;">De onde vêm as chamadas</h4>${origem}
+    ${empresas}${pausas}${historico}`;
 }
 function assinaturaModal(i, aoSalvar){
   const ehHostinger = !!i && i.integracao==='hostinger';

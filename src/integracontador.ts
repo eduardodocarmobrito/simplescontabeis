@@ -175,6 +175,7 @@ interface RespostaIntegraContador {
   mensagens: { codigo: string; texto: string }[];
   dados: any; // já decodificado de JSON, se a Receita mandar string JSON escapada dentro de "dados"
   etagProtocolo: string | null; // só preenchido quando status===304 no SITFIS — ver extrairProtocoloDoETag
+  etag: string | null; // header ETag cru (no SITFIS, o 204 manda "tempoEspera:4000" aqui)
 }
 // Registro de consumo: toda chamada ao gateway é cobrada pelo SERPRO, e este módulo não tem banco —
 // quem importa (server.ts) se inscreve aqui pra gravar cada chamada que chegou a ter resposta. Erro no
@@ -220,7 +221,11 @@ export async function chamarServico(token: TokenIntegraContador, pedido: PedidoI
   } catch { /* registro de consumo nunca derruba a chamada */ }
   // 304 (Not Modified) no SITFIS não é erro — é o mecanismo de cache deles: o protocolo (pedido
   // anterior, ainda não consumido no /emitir) vem no header ETag em vez do corpo, que fica vazio.
-  if (status === 304) return { status, mensagens: [], dados: null, etagProtocolo: extrairProtocoloDoETag(respHeaders.etag) };
+  const etagCru = respHeaders.etag == null ? null : String(Array.isArray(respHeaders.etag) ? respHeaders.etag[0] : respHeaders.etag);
+  if (status === 304) return { status, mensagens: [], dados: null, etagProtocolo: extrairProtocoloDoETag(respHeaders.etag), etag: etagCru };
+  // 204 vem sem corpo (no SITFIS: "relatório ainda em processamento", com o novo tempo de espera no
+  // ETag) — antes caía no JSON.parse e virava "Resposta inesperada", derrubando a Situação Fiscal.
+  if (status === 204) return { status, mensagens: [], dados: null, etagProtocolo: null, etag: etagCru };
   let json: any;
   try {
     json = JSON.parse(resposta);
@@ -241,7 +246,7 @@ export async function chamarServico(token: TokenIntegraContador, pedido: PedidoI
       /* alguns serviços devolvem "dados" já como objeto, outros como string JSON escapada — mantém como veio se não for parseável */
     }
   }
-  return { status: json.status ?? status, mensagens, dados, etagProtocolo: null };
+  return { status: json.status ?? status, mensagens, dados, etagProtocolo: null, etag: etagCru };
 }
 
 // ===================== PGDASD (DAS + Declaração do Simples Nacional) — confirmado na doc oficial =====================
@@ -404,7 +409,11 @@ export async function consultarPagamentos(
 // Passo 1: pede um "protocolo" (a Receita processa em segundo plano). Passo 2: usa o protocolo pra
 // pegar o relatório em PDF — pode vir "ainda processando" (202, espera X segundos) antes do PDF
 // ficar pronto (200).
-export async function solicitarProtocoloSitfis(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string): Promise<string | null> {
+// tempoEspera do SITFIS é em MILISSEGUNDOS (doc oficial: "Tempo de espera em milissegundos (ms)
+// estimado para acionar o serviço para obter o relatório") e vale já pra 1ª chamada do /Emitir: chamar
+// antes da hora devolve 202 "em processamento" — e o 202 é cobrado (o 204, depois da espera, não).
+// O 200 com [Aviso-Sitfis-AV02] (limite de solicitações) traz tempoEspera e nenhum protocolo.
+export async function solicitarProtocoloSitfis(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string): Promise<{ protocolo: string | null; tempoEsperaMs: number }> {
   const r = await chamarServico(token, {
     base: "Apoiar",
     contratanteCnpj,
@@ -416,12 +425,14 @@ export async function solicitarProtocoloSitfis(token: TokenIntegraContador, cont
   });
   // 304 aqui é o cache do SITFIS: já existe um protocolo pedido antes pra esse contribuinte, ainda
   // não consumido no /emitir — vem no header ETag (extraído em chamarServico), não no corpo.
-  if (r.status === 304) return r.etagProtocolo;
-  const protocolo = r.dados?.protocoloRelatorio || r.dados?.protocolo;
-  if (!protocolo) throw new Error("A Receita não devolveu um protocolo de relatório.");
-  return protocolo;
+  if (r.status === 304) return { protocolo: r.etagProtocolo, tempoEsperaMs: 0 };
+  const protocolo = r.dados?.protocoloRelatorio || r.dados?.protocolo || null;
+  // Protocolo novo sem tempo informado: espera o mínimo (2s) mesmo assim — só o de cache (304) emite na hora.
+  const tempoEsperaMs = Math.max(0, Number(r.dados?.tempoEspera) || 0) || (protocolo ? 2_000 : 0);
+  if (!protocolo && !tempoEsperaMs) throw new Error("A Receita não devolveu um protocolo de relatório.");
+  return { protocolo, tempoEsperaMs };
 }
-export async function emitirRelatorioSitfis(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string, protocoloRelatorio: string): Promise<{ pronto: boolean; pdfBase64: string | null; tempoEsperaSegundos: number | null }> {
+export async function emitirRelatorioSitfis(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string, protocoloRelatorio: string): Promise<{ pronto: boolean; pdfBase64: string | null; tempoEsperaMs: number | null }> {
   const r = await chamarServico(token, {
     base: "Emitir",
     contratanteCnpj,
@@ -431,16 +442,30 @@ export async function emitirRelatorioSitfis(token: TokenIntegraContador, contrat
     versaoSistema: "2.0",
     dados: { protocoloRelatorio },
   });
-  if (r.status === 202 || r.status === 304) return { pronto: false, pdfBase64: null, tempoEsperaSegundos: r.dados?.tempoEspera ?? 5 };
-  return { pronto: true, pdfBase64: r.dados?.pdf || null, tempoEsperaSegundos: null };
+  if (r.status === 202 || r.status === 304) return { pronto: false, pdfBase64: null, tempoEsperaMs: Number(r.dados?.tempoEspera) || null };
+  if (r.status === 204) return { pronto: false, pdfBase64: null, tempoEsperaMs: Number(/tempoEspera:(\d+)/i.exec(String(r.etag || ""))?.[1]) || null };
+  return { pronto: true, pdfBase64: r.dados?.pdf || null, tempoEsperaMs: null };
 }
 // Junta os dois passos — pede o protocolo e espera o relatório ficar pronto (poll respeitando o
 // tempoEspera que a própria Receita manda), com um teto de tentativas pra não esperar pra sempre.
-export async function obterRelatorioSitfisCompleto(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string): Promise<string> {
+// `ate` (timestamp): quem chama desiste nesse instante — passado dele não sai mais nenhuma chamada.
+// Sem isso, depois do corte de tempo da busca o poll seguia sozinho em segundo plano, emitindo (cada
+// /Emitir é cobrado, inclusive o 202 "em processamento") um relatório que ninguém mais ia guardar.
+export async function obterRelatorioSitfisCompleto(token: TokenIntegraContador, contratanteCnpj: string, documentoEmpresa: string, opts: { ate?: number } = {}): Promise<string> {
+  const esgotado = () => new Error("O relatório de situação fiscal não ficou pronto a tempo — tente de novo em alguns minutos.");
+  const esperar = async (ms: number) => {
+    if (opts.ate && Date.now() + ms >= opts.ate) throw esgotado();
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  };
+  // Espera mínima de 2s e máxima de 60s por rodada: o exemplo oficial chega a mandar tempoEspera 30
+  // (30 ms), e um valor absurdo não pode prender a busca.
+  const espera = (ms: number | null | undefined) => Math.min(60_000, Math.max(2_000, Number(ms) || 5_000));
   let protocolo: string | null = null;
   for (let tentativa = 0; tentativa < 10 && !protocolo; tentativa++) {
-    protocolo = await solicitarProtocoloSitfis(token, contratanteCnpj, documentoEmpresa);
-    if (!protocolo) await new Promise((resolve) => setTimeout(resolve, 5000));
+    const p = await solicitarProtocoloSitfis(token, contratanteCnpj, documentoEmpresa);
+    protocolo = p.protocolo;
+    // Aguarda o tempo que a Receita pediu ANTES do 1º /Emitir (e antes de pedir protocolo de novo no AV02).
+    if (!protocolo || p.tempoEsperaMs) await esperar(espera(p.tempoEsperaMs));
   }
   if (!protocolo) throw new Error("A Receita não devolveu um protocolo de relatório a tempo — tente de novo em alguns minutos.");
   let ultimoErroTransitorio: any = null;
@@ -448,7 +473,7 @@ export async function obterRelatorioSitfisCompleto(token: TokenIntegraContador, 
     try {
       const r = await emitirRelatorioSitfis(token, contratanteCnpj, documentoEmpresa, protocolo);
       if (r.pronto && r.pdfBase64) return r.pdfBase64;
-      await new Promise((resolve) => setTimeout(resolve, (r.tempoEsperaSegundos || 5) * 1000));
+      await esperar(espera(r.tempoEsperaMs));
     } catch (e: any) {
       // Achado ao vivo: "[Erro-Sitfis-ER03] : Erro ao obter o relatório. Tente novamente mais
       // tarde." — a própria Receita pedindo retry, não um erro definitivo. chamarServico lança
@@ -457,10 +482,10 @@ export async function obterRelatorioSitfisCompleto(token: TokenIntegraContador, 
       // não pronto" e continua o poll com o mesmo protocolo, até o teto de tentativas.
       if (!/ER03|tente novamente/i.test(String(e?.message || ""))) throw e;
       ultimoErroTransitorio = e;
-      await new Promise((resolve) => setTimeout(resolve, 8000));
+      await esperar(8000);
     }
   }
-  throw ultimoErroTransitorio || new Error("O relatório de situação fiscal não ficou pronto a tempo — tente de novo em alguns minutos.");
+  throw ultimoErroTransitorio || esgotado();
 }
 
 // ===================== DCTFWeb — GERARGUIA31 confirmado contra o catálogo oficial de serviços =====================

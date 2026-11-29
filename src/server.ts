@@ -8895,7 +8895,7 @@ async function dctfwebValidarPares(escritorioId: number, pares: { empresaId: num
   const st = { rodando: true, total: 0, feitas: 0, ativas: 0, erros: 0, periodo: rotulo } as any;
   dctfwebValidacao.set(escritorioId, st);
   const confirmada = sqlite.prepare(`SELECT 1 FROM dctfweb_situacao WHERE empresa_id = ? AND periodo_apuracao = ? AND ativa = 1`);
-  const fila = forcar ? pares : pares.filter((x) => !confirmada.get(x.empresaId, x.periodo));
+  const fila = forcar ? pares : pares.filter((x) => !confirmada.get(x.empresaId, x.periodo) && !icPausa(x.empresaId, "dctfweb_situacao"));
   st.total = fila.length;
   try {
     for (const { empresaId: id, periodo } of fila) {
@@ -8903,6 +8903,7 @@ async function dctfwebValidarPares(escritorioId: number, pares: { empresaId: num
       catch (e: any) {
         st.erros++;
         console.error(`[DCTFWeb situação] empresa ${id} PA ${periodo}:`, e.message);
+        if (icEhAcessoNegado(e.message)) icPausar(id, "dctfweb_situacao", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
         sqlite.prepare(`INSERT INTO dctfweb_situacao (empresa_id, periodo_apuracao, mensagem) VALUES (?, ?, ?)
           ON CONFLICT(empresa_id, periodo_apuracao) DO UPDATE SET mensagem = CASE WHEN ativa = 1 THEN mensagem ELSE excluded.mensagem END, consultado_em = datetime('now')`).run(id, periodo, `Erro na consulta: ${String(e.message).slice(0, 200)}`);
       }
@@ -19204,6 +19205,80 @@ function integraContadorAnexarParcelaEmEnvio(atribuicaoId: number, empresaId: nu
   }
   return true;
 }
+// ---------- Anti-repetição das chamadas pagas da busca automática ----------
+// Toda chamada ao SERPRO é cobrada — inclusive o "acesso negado" (403) de quem não deu procuração e a
+// tentativa de guia que a Receita recusa. `integracontador_pausas` guarda, por empresa e serviço, por
+// que não insistir: com `chave`, a pausa vale enquanto a situação for a mesma (mesma declaração, mesmo
+// recibo, mesma parcela do mês) e cai sozinha quando ela muda; com `ate`, vale até a data. Só a busca
+// AUTOMÁTICA respeita as pausas — botão manual sempre tenta (e, dando certo, tira a pausa).
+sqlite.exec(`CREATE TABLE IF NOT EXISTS integracontador_pausas (
+  empresa_id INTEGER NOT NULL,
+  servico TEXT NOT NULL,
+  chave TEXT NOT NULL DEFAULT '',
+  motivo TEXT,
+  ate TEXT,
+  criado_em TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (empresa_id, servico)
+)`);
+{
+  const cols = (sqlite.prepare(`PRAGMA table_info(integracontador_empresa_config)`).all() as any[]).map((c) => c.name);
+  if (!cols.includes("caixapostal_consultada_em")) sqlite.exec(`ALTER TABLE integracontador_empresa_config ADD COLUMN caixapostal_consultada_em TEXT`);
+}
+const IC_PAUSA_PROCURACAO_DIAS = 7;
+const IC_PARCELAMENTO_ENCERRADO = /encerrad|rescindid|liquidad|conclu[ií]d|cancelad|exclu[ií]d|extint/i;
+function icEhAcessoNegado(msg: any): boolean {
+  return /AcessoNegado|procura[çc][ãa]o autorizada/i.test(String(msg || ""));
+}
+// Falha que pode passar sozinha (rede, gateway, SERPRO lento, token vencido) — essa não pausa nada.
+function icEhTransitorio(msg: any): boolean {
+  return /TOKEN_EXPIRADO|tempo esgotado|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket|ENOTFOUND|EAI_AGAIN|HTTP 5\d\d|no momento|tente novamente|tente de novo|não respondeu|demorou demais|Resposta inesperada|não ficou pronto/i.test(String(msg || ""));
+}
+function icPausa(empresaId: number, servico: string, chave = ""): any | null {
+  const p = sqlite.prepare(`SELECT * FROM integracontador_pausas WHERE empresa_id = ? AND servico = ?`).get(empresaId, servico) as any;
+  if (!p) return null;
+  if (p.ate && p.ate <= new Date().toISOString().slice(0, 19).replace("T", " ")) return null;
+  if (p.chave && p.chave !== chave) return null;
+  return p;
+}
+function icPausar(empresaId: number, servico: string, motivo: any, opts: { dias?: number; chave?: string } = {}): void {
+  const ate = opts.dias ? new Date(Date.now() + opts.dias * 86_400_000).toISOString().slice(0, 19).replace("T", " ") : null;
+  sqlite
+    .prepare(
+      `INSERT INTO integracontador_pausas (empresa_id, servico, chave, motivo, ate) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(empresa_id, servico) DO UPDATE SET chave = excluded.chave, motivo = excluded.motivo, ate = excluded.ate, criado_em = datetime('now')`
+    )
+    .run(empresaId, servico, opts.chave || "", String(motivo || "").slice(0, 300), ate);
+}
+function icDespausar(empresaId: number, servico: string): void {
+  sqlite.prepare(`DELETE FROM integracontador_pausas WHERE empresa_id = ? AND servico = ?`).run(empresaId, servico);
+}
+// Depois de uma falha: sem procuração → 7 dias (uma tentativa por semana descobre quando o cliente
+// libera); recusa da Receita pra mesma situação → até ela mudar (ou `diasSemChave`, quando a situação
+// ainda não é conhecida); falha passageira → nada.
+function icPausarPorFalha(empresaId: number, servico: string, msg: any, chave: string, diasSemChave?: number): void {
+  if (icEhAcessoNegado(msg)) icPausar(empresaId, servico, msg, { dias: IC_PAUSA_PROCURACAO_DIAS });
+  else if (!icEhTransitorio(msg)) icPausar(empresaId, servico, msg, diasSemChave ? { chave, dias: diasSemChave } : { chave });
+}
+// Declarações gravadas em duplicidade antes do dedup de 01/11/2026 (a busca diária regravava a mesma
+// declaração a cada rodada — até 10 cópias). Fica uma por empresa+competência+número: a que tem PDF, ou
+// a mais recente (traz o "DAS pago" mais atual). As cópias vão antes pra uma tabela de backup.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'declaracoes_duplicadas_20261128'`).get()) {
+  const repetidas = `tipo = 'declaracao' AND numero_documento IS NOT NULL AND id NOT IN (
+    SELECT COALESCE(MAX(CASE WHEN pdf_path IS NOT NULL THEN id END), MAX(id)) FROM integracontador_documentos
+     WHERE tipo = 'declaracao' AND numero_documento IS NOT NULL GROUP BY empresa_id, periodo_apuracao, numero_documento)`;
+  try {
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS integracontador_documentos_duplicados_bkp AS SELECT * FROM integracontador_documentos WHERE 0`);
+    sqlite.exec("BEGIN");
+    sqlite.exec(`INSERT INTO integracontador_documentos_duplicados_bkp SELECT * FROM integracontador_documentos WHERE ${repetidas}`);
+    const r = sqlite.prepare(`DELETE FROM integracontador_documentos WHERE ${repetidas}`).run();
+    sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('declaracoes_duplicadas_20261128')`);
+    sqlite.exec("COMMIT");
+    console.log(`[Integra Contador] ${r.changes} declaração(ões) repetida(s) removida(s) (cópia em integracontador_documentos_duplicados_bkp)`);
+  } catch (e: any) {
+    try { sqlite.exec("ROLLBACK"); } catch { /* nada aberto */ }
+    console.error("[Integra Contador] limpeza das declarações repetidas falhou:", e.message);
+  }
+}
 // Teto de tempo pra busca inteira — sem isso, uma chamada à Receita/SERPRO que trava (sem dar
 // timeout HTTP limpo, ex.: handshake mTLS pendurado) deixa a trava "integraContadorBuscasEmAndamento"
 // presa pra sempre (só um restart do processo destrava), já que o .finally() que libera a trava só
@@ -19226,16 +19301,22 @@ function integraContadorComLimiteTempo<T>(p: Promise<T>, ms: number, msgErro: st
   ]);
 }
 async function integraContadorBuscarEmpresa(empresaId: number, empresaCnpj: string, optante: boolean, buscaDctfweb: boolean, forcarSitfis = false, apenasDctfweb = false): Promise<{ novos: number; erro: string | null }> {
-  return Promise.race([
-    integraContadorBuscarEmpresaInterno(empresaId, empresaCnpj, optante, buscaDctfweb, forcarSitfis, false, apenasDctfweb),
-    new Promise<{ novos: number; erro: string | null }>((resolve) =>
-      setTimeout(() => {
-        const msg = "A busca não respondeu em 5 minutos (Receita/SERPRO travado ou muito lento) — tente de novo mais tarde.";
-        sqlite.prepare(`UPDATE integracontador_empresa_config SET ultima_busca_em = datetime('now'), ultimo_erro = ? WHERE empresa_id = ?`).run(msg, empresaId);
-        resolve({ novos: 0, erro: msg });
-      }, INTEGRACONTADOR_TIMEOUT_BUSCA_MS)
-    ),
-  ]);
+  // O temporizador é cancelado quando a busca termina: antes ele disparava SEMPRE, 5 min depois, e
+  // sobrescrevia o resultado real com "não respondeu em 5 minutos" (achado 2026-11-28: 83 de 84
+  // empresas mostravam esse erro falso, escondendo os erros de verdade, como falta de procuração).
+  let temporizador: ReturnType<typeof setTimeout> | undefined;
+  const limite = new Promise<{ novos: number; erro: string | null }>((resolve) => {
+    temporizador = setTimeout(() => {
+      const msg = "A busca não respondeu em 5 minutos (Receita/SERPRO travado ou muito lento) — tente de novo mais tarde.";
+      sqlite.prepare(`UPDATE integracontador_empresa_config SET ultima_busca_em = datetime('now'), ultimo_erro = ? WHERE empresa_id = ?`).run(msg, empresaId);
+      resolve({ novos: 0, erro: msg });
+    }, INTEGRACONTADOR_TIMEOUT_BUSCA_MS);
+  });
+  try {
+    return await Promise.race([integraContadorBuscarEmpresaInterno(empresaId, empresaCnpj, optante, buscaDctfweb, forcarSitfis, false, apenasDctfweb), limite]);
+  } finally {
+    clearTimeout(temporizador);
+  }
 }
 // apenasDctfweb (botão "Buscar só DCTF-Web" na tela da empresa): roda só o bloco de geração do DARF
 // da DCTF-Web abaixo, pulando declaração/DAS, parcelamento, Situação Fiscal e Caixa Postal — útil pra
@@ -19257,6 +19338,8 @@ async function integraContadorBuscarEmpresaInterno(
   try {
     const token = await obterTokenIntegraContador(cfg);
     const cnpjEscritorio = cfg.cnpj;
+    // Busca automática respeita as pausas anti-repetição (ver integracontador_pausas); botão manual não.
+    const automatica = !forcarSitfis && !apenasDctfweb;
     // ORDEM (ajuste 2026-10-14): as GUIAS que o cliente precisa pagar — DAS, Declaração, DARF DCTF-Web
     // e parcela de parcelamento — rodam PRIMEIRO. A Situação Fiscal (passo mais lento e mais caro) e a
     // Caixa Postal ficam por ÚLTIMO, pra que, num dia em que o SERPRO está lento, o que importa saia
@@ -19279,9 +19362,9 @@ async function integraContadorBuscarEmpresaInterno(
       let ultimoPeriodoDeclarado: string | null = null;
       let ultimoDasPago = false;
       let numeroDeclaracaoAtual: string | null = null; // nº da declaração da última competência — detecta retificação pra regerar o DAS
+      // Competência que já devia estar declarada (PGDAS-D do mês anterior vence dia 20 do mês seguinte).
+      const competenciaEsperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
       try {
-        // Competência que já devia estar declarada (PGDAS-D do mês anterior vence dia 20 do mês seguinte).
-        const competenciaEsperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
         // Declarações já arquivadas desta empresa (evita rechamar a API PAGA pra competência que já temos).
         const arquivadas = sqlite
           .prepare(`SELECT periodo_apuracao as periodo, numero_documento as numero, detalhes_json as dj FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao'`)
@@ -19296,6 +19379,8 @@ async function integraContadorBuscarEmpresaInterno(
           const topo = arquivadas.find((a) => a.periodo === ultimoPeriodoDeclarado);
           try { const dj = JSON.parse(topo?.dj || "{}"); numeroDeclaracaoAtual = dj.numeroDeclaracao || topo?.numero || null; ultimoDasPago = !!dj.dasPago; } catch {}
           alertaDeclaracao = null;
+        } else if (automatica && icPausa(empresaId, "declaracao", competenciaEsperada)) {
+          // Pausada (sem procuração, ou a Receita recusou a consulta desta competência): não paga de novo.
         } else {
           const declaracoes: integracontador.DeclaracaoSimplesNacional[] = [];
           for (const ano of anosParaBuscar) {
@@ -19314,6 +19399,7 @@ async function integraContadorBuscarEmpresaInterno(
             novos++;
           }
           dasSituacaoGravar(empresaId, empConfig.escritorio_id, declaracoes);
+          icDespausar(empresaId, "declaracao");
           const declUltima = declaracoes.find((d) => d.periodoApuracao === ultimoPeriodoDeclarado);
           ultimoDasPago = !!declUltima?.dasPago;
           numeroDeclaracaoAtual = declUltima?.numeroDeclaracao || null;
@@ -19329,6 +19415,7 @@ async function integraContadorBuscarEmpresaInterno(
       } catch (e: any) {
         console.error(`[Integra Contador] declarações da empresa ${empresaId} falharam:`, e.message);
         falhas.push(`Declaração: ${e.message}`);
+        icPausarPorFalha(empresaId, "declaracao", e.message, competenciaEsperada);
       }
       // DAS — da competência mais recente que já tem declaração transmitida (o mês corrente ainda
       // não tem declaração pra gerar DAS a partir dela).
@@ -19348,10 +19435,15 @@ async function integraContadorBuscarEmpresaInterno(
           if (dj.numeroDeclaracaoOrigem && dj.numeroDeclaracaoOrigem !== numeroDeclaracaoAtual) dasRetificado = true;
         } catch {}
       }
-      if (ultimoPeriodoDeclarado && !ultimoDasPago && !competenciasEmParcelamento(empresaId).has(ultimoPeriodoDeclarado) && (!dasExistente || dasRetificado)) {
+      // Mesma declaração que a Receita já recusou (ex.: sem valor a pagar) dá a mesma recusa — só tenta
+      // de novo quando a declaração muda (retificação) ou no botão manual.
+      const chaveDas = `${ultimoPeriodoDeclarado || ""}|${numeroDeclaracaoAtual || ""}`;
+      if (ultimoPeriodoDeclarado && !ultimoDasPago && !competenciasEmParcelamento(empresaId).has(ultimoPeriodoDeclarado) && (!dasExistente || dasRetificado) && !(automatica && icPausa(empresaId, "das", chaveDas))) {
         try {
           const das = await integracontador.gerarDas(token, cnpjEscritorio, empresaCnpj, ultimoPeriodoDeclarado);
+          if (!das.pdfBase64) icPausarPorFalha(empresaId, "das", "A Receita não devolveu o DAS", chaveDas);
           if (das.pdfBase64) {
+            icDespausar(empresaId, "das");
             const caminho = salvarPdfBase64EmCache(`das_${empresaId}_${ultimoPeriodoDeclarado}_${Date.now()}`, das.pdfBase64);
             sqlite
               .prepare(
@@ -19370,6 +19462,7 @@ async function integraContadorBuscarEmpresaInterno(
         } catch (e: any) {
           console.error(`[Integra Contador] DAS da empresa ${empresaId} falhou:`, e.message);
           falhas.push(`DAS: ${e.message}`);
+          icPausarPorFalha(empresaId, "das", e.message, chaveDas);
         }
       }
     }
@@ -19407,10 +19500,18 @@ async function integraContadorBuscarEmpresaInterno(
             const sit = sqlite.prepare(`SELECT ativa FROM dctfweb_situacao WHERE empresa_id = ? AND periodo_apuracao = ?`).get(empresaId, `${anoPA}${mesPA}`) as any;
             return !!sit && !sit.ativa;
           })();
+      // A guia sai da declaração transmitida: a mesma recusa pro mesmo recibo se repete igual. Recibo ainda
+      // desconhecido (sem consulta de situação): no máximo uma tentativa a cada 4 dias até ele aparecer.
+      const reciboDarf = (sqlite.prepare(`SELECT numero_recibo FROM dctfweb_situacao WHERE empresa_id = ? AND periodo_apuracao = ?`).get(empresaId, `${anoPA}${mesPA}`) as any)?.numero_recibo || "";
+      const chaveDarf = `${anoPA}${mesPA}|${reciboDarf}`;
+      const pausarDarf = (msg: any) => icPausarPorFalha(empresaId, "darf_dctfweb", msg, chaveDarf, reciboDarf ? undefined : 4);
       try {
         if (jaEntregue && !situacaoNaoAtiva) throw Object.assign(new Error("já entregue"), { pular: true });
+        if (automatica && icPausa(empresaId, "darf_dctfweb", chaveDarf)) throw Object.assign(new Error("pausado"), { pular: true });
         const guia = await integracontador.gerarGuiaDctfWeb(token, cnpjEscritorio, empresaCnpj, anoPA, mesPA);
+        if (!guia.pdfBase64) pausarDarf("A Receita não devolveu a guia");
         if (guia.pdfBase64) {
+          icDespausar(empresaId, "darf_dctfweb");
           const caminho = salvarPdfBase64EmCache(`darf_dctfweb_${empresaId}_${anoPA}${mesPA}_${Date.now()}`, guia.pdfBase64);
           sqlite
             .prepare(`INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, pdf_path) VALUES (?, ?, 'darf_dctfweb', ?, ?)`)
@@ -19436,9 +19537,10 @@ async function integraContadorBuscarEmpresaInterno(
           }
         }
       } catch (e: any) {
-        if (e.pular) { /* guia já entregue — nada a fazer */ } else {
+        if (e.pular) { /* guia já entregue (ou pausada) — nada a fazer */ } else {
         console.error(`[Integra Contador] DARF DCTF-Web da empresa ${empresaId} falhou:`, e.message);
         falhas.push(`DARF DCTF-Web: ${e.message}`);
+        pausarDarf(e.message);
         }
       }
     }
@@ -19449,27 +19551,52 @@ async function integraContadorBuscarEmpresaInterno(
     const parcelamentosAtivos = apenasDctfweb
       ? []
       : (sqlite
-          .prepare(`SELECT id, numero_parcelamento as numero, atribuicao_id as atribuicaoId FROM integracontador_parcelamentos WHERE empresa_id = ? AND ativo = 1`)
+          .prepare(`SELECT id, numero_parcelamento as numero, atribuicao_id as atribuicaoId, situacao FROM integracontador_parcelamentos WHERE empresa_id = ? AND ativo = 1`)
           .all(empresaId) as any[]);
+    // A guia da parcela sai por contribuinte e mês (o GERARDAS161 nem recebe o nº do parcelamento): uma
+    // emissão por empresa por rodada — antes era uma por parcelamento vinculado, todas iguais.
+    let parcelaDoMesTratada = false;
     for (const parc of parcelamentosAtivos) {
       if (!parc.atribuicaoId) continue;
+      const hoje = new Date();
+      const anoMes = hoje.getFullYear() * 100 + (hoje.getMonth() + 1);
+      const servicoParc = `parcela:${parc.numero}`;
+      // Encerrado/rescindido não tem mais parcela a emitir (antes consultava e tentava emitir toda rodada).
+      if (IC_PARCELAMENTO_ENCERRADO.test(String(parc.situacao || ""))) continue;
+      // Parcela do mês já anexada: emitir de novo só gastava uma chamada paga e jogava a guia fora.
+      const periodoMes = sqlite.prepare(`SELECT id FROM envio_periodos WHERE atribuicao_id = ? AND ano = ? AND mes = ?`).get(parc.atribuicaoId, hoje.getFullYear(), hoje.getMonth() + 1) as any;
+      if (periodoMes && sqlite.prepare(`SELECT 1 FROM envio_documentos WHERE periodo_id = ? LIMIT 1`).get(periodoMes.id)) continue;
+      if (parcelaDoMesTratada) continue;
+      // A Receita já recusou a parcela deste mês (já paga / não existe / mês futuro): só tenta no mês que vem.
+      if (automatica && icPausa(empresaId, servicoParc, String(anoMes))) continue;
       // Atualiza a situação do parcelamento (ex.: "Aguardando Pagamento da 1ª Parcela" → "Em parcelamento") — antes ela
       // só mudava se alguém clicasse em "Atualizar" e ficava desatualizada mesmo depois do pagamento.
+      let situacaoAtual = parc.situacao;
       try {
         const d = await integracontador.consultarParcelamentoEspecifico(token, cnpjEscritorio, empresaCnpj, parc.numero);
         sqlite.prepare(
           `UPDATE integracontador_parcelamentos SET situacao = ?, valor_total_consolidado = ?, quantidade_parcelas = ?, valor_primeira_parcela = ?, valor_parcela_basica = ?, detalhes_json = ? WHERE id = ?`
         ).run(d.situacao, d.valorTotalConsolidado, d.quantidadeParcelas, d.valorPrimeiraParcela, d.valorParcelaBasica, JSON.stringify(d.detalhesJson), parc.id);
+        situacaoAtual = d.situacao;
       } catch (e: any) {
         console.error(`[Integra Contador] atualização do parcelamento ${parc.numero} (empresa ${empresaId}) falhou:`, e.message);
+        // Sem procuração / parcelamento inexistente: a emissão daria o mesmo erro — não paga as duas.
+        if (!icEhTransitorio(e.message)) {
+          icPausarPorFalha(empresaId, servicoParc, e.message, String(anoMes));
+          sqlite.prepare(`UPDATE integracontador_parcelamentos SET ultima_busca_em = datetime('now'), ultimo_erro = ? WHERE id = ?`).run(e.message, parc.id);
+          continue;
+        }
       }
+      if (IC_PARCELAMENTO_ENCERRADO.test(String(situacaoAtual || ""))) continue;
+      parcelaDoMesTratada = true;
       try {
-        const hoje = new Date();
-        const anoMes = hoje.getFullYear() * 100 + (hoje.getMonth() + 1);
         const { pdfBase64, aviso } = await integracontador.emitirParcelaParcelamento(token, cnpjEscritorio, empresaCnpj, anoMes);
         if (pdfBase64) {
           const anexou = integraContadorAnexarParcelaEmEnvio(parc.atribuicaoId, empresaId, hoje.getFullYear(), hoje.getMonth() + 1, pdfBase64);
           if (anexou) novos++;
+          icDespausar(empresaId, servicoParc);
+        } else if (aviso) {
+          icPausarPorFalha(empresaId, servicoParc, aviso, String(anoMes));
         }
         // "aviso" não é um erro técnico (ex.: "aguardando confirmação do pagamento da 1ª parcela") —
         // mesmo assim grava em ultimo_erro pra aparecer no painel, já que também é motivo de nada ter
@@ -19477,6 +19604,7 @@ async function integraContadorBuscarEmpresaInterno(
         sqlite.prepare(`UPDATE integracontador_parcelamentos SET ultima_busca_em = datetime('now'), ultimo_erro = ? WHERE id = ?`).run(aviso, parc.id);
       } catch (e: any) {
         console.error(`[Integra Contador] parcela do parcelamento ${parc.numero} (empresa ${empresaId}) falhou:`, e.message);
+        icPausarPorFalha(empresaId, servicoParc, e.message, String(anoMes));
         sqlite.prepare(`UPDATE integracontador_parcelamentos SET ultima_busca_em = datetime('now'), ultimo_erro = ? WHERE id = ?`).run(e.message, parc.id);
       }
     }
@@ -19496,10 +19624,10 @@ async function integraContadorBuscarEmpresaInterno(
     // como "recente" e roda de novo — sem afetar as cadências maiores (7/15/30).
     const sitfisJanelaMs = (sitfisFreqDias * 86400 - 43200) * 1000;
     const sitfisRecente = !!ultimaSitfis?.m && Date.now() - new Date(String(ultimaSitfis.m).replace(" ", "T") + "Z").getTime() < sitfisJanelaMs;
-    if (!apenasDctfweb && (forcarSitfis || !sitfisRecente)) {
+    if (!apenasDctfweb && (forcarSitfis || !sitfisRecente) && !(automatica && icPausa(empresaId, "sitfis"))) {
       try {
         const pdfBase64 = await integraContadorComLimiteTempo(
-          integracontador.obterRelatorioSitfisCompleto(token, cnpjEscritorio, empresaCnpj),
+          integracontador.obterRelatorioSitfisCompleto(token, cnpjEscritorio, empresaCnpj, { ate: Date.now() + INTEGRACONTADOR_TIMEOUT_SITFIS_MS - 3_000 }),
           INTEGRACONTADOR_TIMEOUT_SITFIS_MS,
           "Situação Fiscal demorou demais (SERPRO lento) — as outras consultas da empresa seguiram normalmente; tente a Situação Fiscal de novo mais tarde."
         );
@@ -19509,10 +19637,12 @@ async function integraContadorBuscarEmpresaInterno(
           .run(empresaId, empConfig.escritorio_id, caminho);
         integraContadorAnexarSitfisEmEnvio(empConfig.escritorio_id, empresaId, pdfBase64);
         await pgfnExtrairEGravar(empresaId, empConfig.escritorio_id, caminho, new Date().toISOString());
+        icDespausar(empresaId, "sitfis");
         novos++;
       } catch (e: any) {
         console.error(`[Integra Contador] situação fiscal da empresa ${empresaId} falhou:`, e.message);
         falhas.push(`Situação Fiscal: ${e.message}`);
+        if (icEhAcessoNegado(e.message)) icPausar(empresaId, "sitfis", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
       }
     }
     // Caixa Postal do e-CAC (mensagens não lidas da Receita Federal) — vale pra qualquer empresa,
@@ -19521,16 +19651,25 @@ async function integraContadorBuscarEmpresaInterno(
     // aqui — uma vez lida de verdade no e-CAC, some sozinha na próxima busca).
     try {
       if (apenasDctfweb) throw Object.assign(new Error("pulado"), { pular: true });
+      if (automatica) {
+        if (icPausa(empresaId, "caixapostal")) throw Object.assign(new Error("pausado"), { pular: true });
+        // Já consultada nas últimas 20h (ex.: "Consultar agora" do card no mesmo dia): não paga de novo.
+        const ult = (sqlite.prepare(`SELECT caixapostal_consultada_em c FROM integracontador_empresa_config WHERE empresa_id = ?`).get(empresaId) as any)?.c;
+        if (ult && Date.now() - new Date(String(ult).replace(" ", "T") + "Z").getTime() < 20 * 3600_000) throw Object.assign(new Error("recente"), { pular: true });
+      }
       const mensagens = await integracontador.consultarMensagensCaixaPostalNaoLidas(token, cnpjEscritorio, empresaCnpj);
       sqlite.prepare(`DELETE FROM integracontador_caixapostal_mensagens WHERE empresa_id = ?`).run(empresaId);
       const inserirMsg = sqlite.prepare(
         `INSERT INTO integracontador_caixapostal_mensagens (empresa_id, numero_controle, assunto, data_envio, relevancia) VALUES (?, ?, ?, ?, ?)`
       );
       for (const m of mensagens) inserirMsg.run(empresaId, m.numeroControle, m.assunto, m.dataEnvio, m.relevancia);
+      sqlite.prepare(`UPDATE integracontador_empresa_config SET caixapostal_consultada_em = datetime('now') WHERE empresa_id = ?`).run(empresaId);
+      icDespausar(empresaId, "caixapostal");
     } catch (e: any) {
-      if (e.pular) { /* apenasDctfweb — não consulta Caixa Postal */ } else {
+      if (e.pular) { /* só DCTF-Web, pausada ou consultada há pouco — não consulta Caixa Postal */ } else {
         console.error(`[Integra Contador] caixa postal da empresa ${empresaId} falhou:`, e.message);
         falhas.push(`Caixa Postal: ${e.message}`);
+        if (icEhAcessoNegado(e.message)) icPausar(empresaId, "caixapostal", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
       }
     }
     // Achado ao vivo: um token com validade "ainda dentro do prazo" localmente (ver tokenValido) às
@@ -19683,13 +19822,22 @@ async function integraContadorConsultarCaixaPostalTodas(escritorioId: number): P
   const erros: { empresa: string; erro: string }[] = [];
   for (const emp of empresas) {
     if (!emp.cnpj) continue;
+    // Sem procuração confirmada há menos de 7 dias: o "acesso negado" seria cobrado de novo à toa.
+    const pausa = icPausa(emp.empresaId, "caixapostal");
+    if (pausa && icEhAcessoNegado(pausa.motivo)) {
+      erros.push({ empresa: emp.empresaNome, erro: `sem procuração no e-CAC — nova tentativa automática a partir de ${String(pausa.ate || "").slice(8, 10)}/${String(pausa.ate || "").slice(5, 7)}` });
+      continue;
+    }
     try {
       const mensagens = await integracontador.consultarMensagensCaixaPostalNaoLidas(token, cfg.cnpj, emp.cnpj);
       sqlite.prepare(`DELETE FROM integracontador_caixapostal_mensagens WHERE empresa_id = ?`).run(emp.empresaId);
       for (const m of mensagens) inserirMsg.run(emp.empresaId, m.numeroControle, m.assunto, m.dataEnvio, m.relevancia);
+      sqlite.prepare(`UPDATE integracontador_empresa_config SET caixapostal_consultada_em = datetime('now') WHERE empresa_id = ?`).run(emp.empresaId);
+      icDespausar(emp.empresaId, "caixapostal");
       ok++;
     } catch (e: any) {
       erros.push({ empresa: emp.empresaNome, erro: e.message });
+      if (icEhAcessoNegado(e.message)) icPausar(emp.empresaId, "caixapostal", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
     }
   }
   const resultado = { ok, total: empresas.length, erros };
@@ -26168,6 +26316,19 @@ sqlite.exec(`
     UNIQUE(escritorio_id, message_id)
   );
   CREATE TABLE IF NOT EXISTS assinaturas_email_status (escritorio_id INTEGER PRIMARY KEY, ultima_leitura_em TEXT, ultimo_erro TEXT);
+  -- Composição oficial de cada fatura do SERPRO, lida da NFS-e que vem no mesmo e-mail do boleto.
+  CREATE TABLE IF NOT EXISTS serpro_faturas (
+    escritorio_id INTEGER NOT NULL,
+    competencia TEXT NOT NULL,    -- 'AAAA-MM' (mês de referência do ciclo, que fecha no dia 20)
+    periodo_de TEXT,
+    periodo_ate TEXT,
+    itens_json TEXT,              -- [{ categoria, quantidade, valorUnitario, total }]
+    total REAL,
+    nfse TEXT,
+    message_id TEXT,
+    criado_em TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (escritorio_id, competencia)
+  );
 `);
 {
   const cols = (sqlite.prepare(`PRAGMA table_info(financeiro_assinaturas_meses)`).all() as any[]).map((c) => c.name);
@@ -26524,6 +26685,39 @@ function serproCompetenciaDaFatura(recebidoEm: Date): string {
   const base = d.getUTCDate() >= 21 ? d : new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1));
   return `${base.getUTCFullYear()}-${String(base.getUTCMonth() + 1).padStart(2, "0")}`;
 }
+// Itens da fatura na NFS-e do SERPRO (campo xDescServ), ex.: "Integra Contador - Consulta (Qtd.: 2537
+// Vlr Unt: R$ ,18 R$ 456,66)" e "Periodo de apuracao 21/10/2026 a 20/11/2026". Mesmas travas do boleto:
+// só e-mail autenticado do serpro.gov.br.
+function serproNumeroBr(v: string): number {
+  return Number(String(v || "").replace(/\./g, "").replace(",", ".")) || 0;
+}
+function assinaturasRegistrarFaturaSerpro(escritorioId: number, msg: { messageId: string; recebidoEm: Date; de: string; autenticado: boolean; anexos: { nome: string; conteudo: Buffer }[] }): boolean {
+  if (msg.de.toLowerCase() !== SERPRO_FATURA_REMETENTE || !msg.autenticado) return false;
+  const xml = msg.anexos.find((a) => /\.xml$/i.test(a.nome))?.conteudo.toString("utf8");
+  if (!xml) return false;
+  const desc = (xml.match(/<xDescServ>([\s\S]*?)<\/xDescServ>/i)?.[1] || "").replace(/\\[sn]/g, " ").replace(/\s+/g, " ");
+  const CATEGORIA: Record<string, string> = { consulta: "Consultar", emissao: "Emitir", "emissão": "Emitir", declaracao: "Declarar", "declaração": "Declarar" };
+  const itens = [...desc.matchAll(/Integra Contador\s*-\s*(Consulta|Emiss[aã]o|Declara[cç][aã]o)\s*\(Qtd\.?:\s*([\d.]+)\s*Vlr Unt:\s*R\$\s*([\d.,]+)\s*R\$\s*([\d.,]+)\)/gi)].map((m) => ({
+    categoria: CATEGORIA[m[1].toLowerCase()] || m[1],
+    quantidade: Number(m[2].replace(/\./g, "")) || 0,
+    valorUnitario: serproNumeroBr(m[3].startsWith(",") ? "0" + m[3] : m[3]),
+    total: serproNumeroBr(m[4]),
+  }));
+  if (!itens.length) return false;
+  const per = desc.match(/Periodo de apura[cç][aã]o\s*(\d{2})\/(\d{2})\/(\d{4})\s*a\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  const periodoDe = per ? `${per[3]}-${per[2]}-${per[1]}` : null;
+  const periodoAte = per ? `${per[6]}-${per[5]}-${per[4]}` : null;
+  const competencia = periodoAte ? periodoAte.slice(0, 7) : serproCompetenciaDaFatura(msg.recebidoEm);
+  const total = Number(xml.match(/<vServ>([\d.]+)<\/vServ>/i)?.[1]) || Math.round(itens.reduce((t, i) => t + i.total, 0) * 100) / 100;
+  sqlite
+    .prepare(
+      `INSERT INTO serpro_faturas (escritorio_id, competencia, periodo_de, periodo_ate, itens_json, total, nfse, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(escritorio_id, competencia) DO UPDATE SET periodo_de = excluded.periodo_de, periodo_ate = excluded.periodo_ate, itens_json = excluded.itens_json,
+         total = excluded.total, nfse = excluded.nfse, message_id = excluded.message_id, criado_em = datetime('now')`
+    )
+    .run(escritorioId, competencia, periodoDe, periodoAte, JSON.stringify(itens), total, xml.match(/<nNFSe>(\d+)<\/nNFSe>/i)?.[1] || null, msg.messageId);
+  return true;
+}
 // Processa um e-mail de fatura do SERPRO. Devolve o resultado a registrar, ou null quando ainda não dá
 // pra decidir (sem o serviço na lista) — aí a mensagem é relida na próxima rodada.
 async function assinaturasProcessarFaturaSerpro(escritorioId: number, msg: { messageId: string; recebidoEm: Date; de: string; autenticado: boolean; anexos: { nome: string; conteudo: Buffer }[] }): Promise<{ resultado: string; competencia: string | null } | null> {
@@ -26590,9 +26784,13 @@ async function assinaturasCapturarBoletosEmail(escritorioId: number): Promise<{ 
       const uids = ((await client.search({ from: SERPRO_FATURA_REMETENTE, since: desde }, { uid: true })) || []) as number[];
       if (uids.length) {
         const jaLido = sqlite.prepare(`SELECT 1 FROM assinaturas_email_capturas WHERE escritorio_id = ? AND message_id = ?`);
+        // Fatura (itens da NFS-e) é registrada à parte: um e-mail cujo boleto já foi lido antes de existir
+        // essa leitura ainda precisa dela.
+        const faturaLida = sqlite.prepare(`SELECT 1 FROM serpro_faturas WHERE escritorio_id = ? AND message_id = ?`);
         const pendentes: number[] = [];
         for await (const m of client.fetch(uids.join(","), { envelope: true }, { uid: true })) {
-          if (!jaLido.get(escritorioId, m.envelope?.messageId || `uid-${m.uid}`)) pendentes.push(m.uid);
+          const mid = m.envelope?.messageId || `uid-${m.uid}`;
+          if (!jaLido.get(escritorioId, mid) || !faturaLida.get(escritorioId, mid)) pendentes.push(m.uid);
         }
         for (const uid of pendentes) {
           const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
@@ -26601,13 +26799,18 @@ async function assinaturasCapturarBoletosEmail(escritorioId: number): Promise<{ 
           const messageId = msg.envelope?.messageId || parsed.messageId || `uid-${uid}`;
           const recebidoEm = new Date((parsed.date || msg.envelope?.date || new Date()) as Date);
           lidos++;
-          const r = await assinaturasProcessarFaturaSerpro(escritorioId, {
+          const dadosMsg = {
             messageId,
             recebidoEm,
             de: String(parsed.from?.value?.[0]?.address || ""),
             autenticado: emailAutenticadoPeloGmail(parsed.headerLines as any[], "serpro.gov.br"),
             anexos: (parsed.attachments || []).map((a: any) => ({ nome: String(a.filename || ""), conteudo: a.content as Buffer })),
-          });
+          };
+          if (!faturaLida.get(escritorioId, messageId)) {
+            try { assinaturasRegistrarFaturaSerpro(escritorioId, dadosMsg); } catch (e: any) { console.error(`[assinaturas] itens da NFS-e do SERPRO (escritório ${escritorioId}):`, e.message); }
+          }
+          if (jaLido.get(escritorioId, messageId)) continue;
+          const r = await assinaturasProcessarFaturaSerpro(escritorioId, dadosMsg);
           if (!r) continue;
           registrar.run(escritorioId, messageId, recebidoEm.toISOString().slice(0, 19).replace("T", " "), r.competencia, r.resultado);
           if (r.resultado === "anexado") anexados++;
@@ -26660,6 +26863,109 @@ app.post("/api/financeiro/assinaturas/capturar-email", ...assinaturasSoAdmin, as
   } catch (e: any) {
     res.status(400).json({ error: "Não consegui ler o e-mail agora: " + (e?.message || e) });
   }
+});
+// ---- Quadro "o que consome o SERPRO": fatura oficial × consumo registrado por serviço e por empresa ----
+const SERPRO_SERVICO_NOME: Record<string, string> = {
+  "PGDASD/CONSDECLARACAO13": "Declarações do Simples (PGDAS-D)",
+  "PGDASD/CONSDECREC15": "Recibo da declaração do Simples",
+  "PGDASD/GERARDAS12": "DAS do Simples",
+  "PGDASD/GERARDASAVULSO19": "DAS avulso",
+  "PAGTOWEB/PAGAMENTOS71": "Pagamentos do DAS (DAS pago?)",
+  "SITFIS/SOLICITARPROTOCOLO91": "Situação Fiscal — pedido do relatório",
+  "SITFIS/RELATORIOSITFIS92": "Situação Fiscal — relatório",
+  "DCTFWEB/GERARGUIA31": "DARF da DCTF-Web",
+  "DCTFWEB/CONSRECIBO32": "Situação da DCTF-Web",
+  "CAIXAPOSTAL/MSGCONTRIBUINTE61": "Caixa Postal do e-CAC",
+  "PARCSN/PEDIDOSPARC163": "Parcelamento — pedidos",
+  "PARCSN/OBTERPARC164": "Parcelamento — situação",
+  "PARCSN/GERARDAS161": "Parcela do parcelamento",
+};
+const IC_PAUSA_NOME: Record<string, string> = {
+  declaracao: "Declarações do Simples", das: "DAS do Simples", darf_dctfweb: "DARF da DCTF-Web", sitfis: "Situação Fiscal",
+  caixapostal: "Caixa Postal do e-CAC", dctfweb_situacao: "Situação da DCTF-Web",
+};
+// Cobradas pelo SERPRO: respostas 200, 202 e 403 de Consultar/Emitir/Declarar (Apoiar e Monitorar são grátis).
+const SERPRO_COBRAVEL_SQL = `categoria IN ('Consultar','Emitir','Declarar') AND status IN (200,202,403)`;
+app.get("/api/financeiro/assinaturas/serpro/consumo", ...assinaturasSoAdmin, (req, res) => {
+  const esc = (req as any).user.escritorioId;
+  const competencia = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.competencia || "")) ? String(req.query.competencia) : hojeBrasiliaIso().slice(0, 7);
+  const ciclo = assinaturaConsumoNoMes(esc, "serpro", competencia);
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  // Preço unitário de cada tipo = o da faixa atingida pela quantidade cobrada no ciclo (regra da tabela).
+  const preco: Record<string, number> = {};
+  for (const [cat, faixas] of Object.entries(SERPRO_FAIXAS)) preco[cat] = faixas.find(([ate]) => Math.max(1, ciclo.porCategoria[cat] || 0) <= ate)![1];
+  const filtro = `escritorio_id = ? AND provedor = 'serpro' AND substr(datetime(criado_em,'-3 hours'),1,10) BETWEEN ? AND ?`;
+  const args = [esc, ciclo.de, ciclo.ate];
+  // Repetida = mesma consulta/emissão cobrada de novo pro mesmo CNPJ no mesmo dia.
+  const repetidas = new Map(
+    (sqlite
+      .prepare(
+        `SELECT servico, SUM(n - 1) rep FROM (SELECT servico, documento, substr(datetime(criado_em,'-3 hours'),1,10) dia, COUNT(*) n FROM api_consumo
+           WHERE ${filtro} AND ${SERPRO_COBRAVEL_SQL} GROUP BY servico, documento, dia HAVING n > 1) GROUP BY servico`
+      )
+      .all(...args) as any[]).map((r) => [r.servico, Number(r.rep) || 0])
+  );
+  const porServico = (sqlite
+    .prepare(
+      `SELECT servico, categoria, COUNT(*) total, SUM(CASE WHEN ${SERPRO_COBRAVEL_SQL} THEN 1 ELSE 0 END) cobradas, SUM(CASE WHEN status = 403 THEN 1 ELSE 0 END) negadas
+         FROM api_consumo WHERE ${filtro} GROUP BY servico, categoria`
+    )
+    .all(...args) as any[])
+    .map((r) => ({
+      servico: r.servico, nome: SERPRO_SERVICO_NOME[r.servico] || r.servico, categoria: r.categoria,
+      total: Number(r.total), cobradas: Number(r.cobradas), negadas: Number(r.negadas), repetidas: repetidas.get(r.servico) || 0,
+      valorEstimado: r2(Number(r.cobradas) * (preco[r.categoria] || 0)),
+    }))
+    .sort((a, b) => b.valorEstimado - a.valorEstimado || b.total - a.total);
+  const nomes = new Map((sqlite.prepare(`SELECT nome, cnpj FROM empresas WHERE escritorio_id = ?`).all(esc) as any[]).map((e) => [soDigitos(e.cnpj), e.nome]));
+  const empresas = new Map<string, { documento: string; nome: string; cobradas: number; negadas: number; valorEstimado: number }>();
+  for (const r of sqlite
+    .prepare(`SELECT documento, categoria, SUM(CASE WHEN ${SERPRO_COBRAVEL_SQL} THEN 1 ELSE 0 END) cobradas, SUM(CASE WHEN status = 403 THEN 1 ELSE 0 END) negadas FROM api_consumo WHERE ${filtro} GROUP BY documento, categoria`)
+    .all(...args) as any[]) {
+    const doc = String(r.documento || "");
+    const e = empresas.get(doc) || { documento: doc, nome: nomes.get(doc) || doc, cobradas: 0, negadas: 0, valorEstimado: 0 };
+    e.cobradas += Number(r.cobradas); e.negadas += Number(r.negadas); e.valorEstimado = r2(e.valorEstimado + Number(r.cobradas) * (preco[r.categoria] || 0));
+    empresas.set(doc, e);
+  }
+  // Faixa da tabela pública em que a quantidade caiu (ex.: "1.001 a 3.000").
+  const faixaRotulo = (cat: string, q: number) => {
+    const faixas = SERPRO_FAIXAS[cat];
+    if (!faixas) return null;
+    const i = faixas.findIndex(([ate]) => Math.max(1, q) <= ate);
+    const de = i > 0 ? faixas[i - 1][0] + 1 : 1;
+    const n = (v: number) => v.toLocaleString("pt-BR");
+    return faixas[i][0] === Infinity ? `acima de ${n(de - 1)}` : `${n(de)} a ${n(faixas[i][0])}`;
+  };
+  const lerFatura = (f: any) =>
+    f && {
+      competencia: f.competencia, periodoDe: f.periodo_de, periodoAte: f.periodo_ate, total: f.total, nfse: f.nfse,
+      itens: (JSON.parse(f.itens_json || "[]") as any[]).map((i) => ({ ...i, faixa: faixaRotulo(i.categoria, Number(i.quantidade) || 0) })),
+    };
+  const agoraUtc = new Date().toISOString().slice(0, 19).replace("T", " ");
+  res.json({
+    competencia,
+    ciclo: { de: ciclo.de, ate: ciclo.ate, cobradas: ciclo.chamadas, estimado: ciclo.custo, porCategoria: ciclo.porCategoria, semRegistro: ciclo.semRegistro, incompletoDesde: ciclo.incompletoDesde, registroDesde: API_CONSUMO_INICIO },
+    fatura: lerFatura(sqlite.prepare(`SELECT * FROM serpro_faturas WHERE escritorio_id = ? AND competencia = ?`).get(esc, competencia)),
+    historico: (sqlite.prepare(`SELECT * FROM serpro_faturas WHERE escritorio_id = ? ORDER BY competencia DESC LIMIT 6`).all(esc) as any[]).map(lerFatura),
+    porServico,
+    porEmpresa: [...empresas.values()].filter((e) => e.cobradas || e.negadas).sort((a, b) => b.valorEstimado - a.valorEstimado).slice(0, 20),
+    atividade: {
+      buscas: Number((sqlite.prepare(`SELECT COUNT(*) n FROM integracontador_busca_slots WHERE substr(datetime(iniciada_em,'-3 hours'),1,10) BETWEEN ? AND ?`).get(ciclo.de, ciclo.ate) as any)?.n) || 0,
+      documentos: sqlite.prepare(`SELECT tipo, COUNT(*) n FROM integracontador_documentos WHERE escritorio_id = ? AND substr(datetime(criado_em,'-3 hours'),1,10) BETWEEN ? AND ? GROUP BY tipo ORDER BY n DESC`).all(esc, ciclo.de, ciclo.ate),
+    },
+    // Chamadas que a busca automática deixou de repetir (pausas vivas, criadas no último mês).
+    pausas: (sqlite
+      .prepare(
+        `SELECT p.servico, p.motivo, p.ate, e.nome FROM integracontador_pausas p JOIN empresas e ON e.id = p.empresa_id
+          WHERE e.escritorio_id = ? AND (p.ate IS NULL OR p.ate > ?) AND p.criado_em >= datetime('now','-35 days') ORDER BY e.nome`
+      )
+      .all(esc, agoraUtc) as any[]).map((p) => ({
+      empresa: p.nome,
+      servico: IC_PAUSA_NOME[p.servico] || (String(p.servico).startsWith("parcela:") ? `Parcelamento nº ${String(p.servico).slice(8)}` : p.servico),
+      motivo: icEhAcessoNegado(p.motivo) ? "Sem procuração no e-CAC para este serviço" : String(p.motivo || "").slice(0, 200),
+      ate: p.ate,
+    })),
+  });
 });
 // ---- "Ao vivo": o que dá pra ler direto do fornecedor (saldo, renovação, custo aproximado) ----
 // É chamada externa, por isso fica fora da listagem: a tela pede serviço a serviço e o resultado vale
@@ -31230,6 +31536,7 @@ async function dasPagamentoVerificarEmpresa(empresaId: number, anos: number[]): 
   } catch (e: any) {
     sqlite.prepare(`INSERT INTO integracontador_das_verificacao (empresa_id, verificado_em, ultimo_erro) VALUES (?, datetime('now'), ?)
       ON CONFLICT(empresa_id) DO UPDATE SET verificado_em = datetime('now'), ultimo_erro = excluded.ultimo_erro`).run(empresaId, String(e.message || e).slice(0, 500));
+    if (icEhAcessoNegado(e.message)) icPausar(empresaId, "declaracao", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
     throw e;
   }
 }
@@ -31261,6 +31568,8 @@ async function dasPagamentoVerificarTodas(origem: "mensal" | "manual" = "mensal"
   dasPagamentoProgresso = { rodando: true, total: empresas.length, feitas: 0, erros: 0, iniciadaEm: new Date().toISOString(), concluidaEm: null };
   try {
     for (const emp of empresas) {
+      const pausa = icPausa(emp.empresaId, "declaracao");
+      if (origem === "mensal" && pausa && icEhAcessoNegado(pausa.motivo)) { dasPagamentoProgresso.feitas++; continue; }
       const anos = new Set<number>([agora.ano]);
       if (agora.mes === 1) anos.add(agora.ano - 1);
       for (const r of sqlite.prepare(`SELECT DISTINCT substr(periodo_apuracao, 1, 4) a FROM integracontador_das_situacao WHERE empresa_id = ? AND pago = 0`).all(emp.empresaId) as any[]) anos.add(Number(r.a));
