@@ -13654,7 +13654,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const sevPeso: Record<string, number> = { alta: 0, media: 1, baixa: 2, info: 3 };
   achados.sort((a, b) => sevPeso[a.severidade] - sevPeso[b.severidade] || String(b.dhEmi).localeCompare(String(a.dhEmi)));
   const brl = (v: number) => "R$ " + v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const recomendacao = (f: any, perdaAno: number) => {
+  const recomendacao = (f: any, perdaPeriodo: number) => {
     if (saida) {
       const ordem = ["NCM_NAO_VIGENTE", "NCM_INVALIDO", "GRUPO_AUSENTE", "NCM_FORA_ANEXO", "SEM_INCIDENCIA_EM_VENDA", "REDUCAO_ESQUECIDA", "SN_SEM_REGIME", "SN_OPCAO_INCONSISTENTE"];
       const r0 = ordem.find((x) => f.regras.has(x));
@@ -13664,8 +13664,8 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     }
     if (f.regras.has("NCM_NAO_VIGENTE") || f.regras.has("NCM_INVALIDO")) return "Notificar o fornecedor: produto(s) emitido(s) com NCM vencido/inexistente na data da emissão. Exigir atualização do cadastro do produto e correção das notas — sem NCM vigente a tributação do item fica sem amparo (risco de glosa).";
     if (f.regime === "sn_dentro" || f.regime === "sn_indefinido")
-      return `Fornecedor do Simples Nacional ${f.regime === "sn_dentro" ? "recolhendo IBS/CBS dentro do DAS" : "sem informar o regime de IBS/CBS (presume-se dentro do DAS)"}: o crédito de ${empresa.nome} fica limitado ao valor pago no Simples (LC 214, art. 47 §9º). Negociar a opção pelo regime regular de IBS/CBS (janela de março/2027 para o 2º semestre; setembro para o semestre seguinte), renegociar o preço pelo custo líquido (crédito em jogo estimado em ${brl(perdaAno)}/ano em 2027) ou avaliar fornecedor do regime regular.`;
-    if (f.regime === "mei") return `MEI não gera crédito de IBS/CBS. Com o volume de compras deste fornecedor, avaliar alternativa do regime regular (crédito em jogo estimado em ${brl(perdaAno)}/ano em 2027).`;
+      return `Fornecedor do Simples Nacional ${f.regime === "sn_dentro" ? "recolhendo IBS/CBS dentro do DAS" : "sem informar o regime de IBS/CBS (presume-se dentro do DAS)"}: o crédito de ${empresa.nome} fica limitado ao valor pago no Simples (LC 214, art. 47 §9º). Negociar a opção pelo regime regular de IBS/CBS (janela de março/2027 para o 2º semestre; setembro para o semestre seguinte), renegociar o preço pelo custo líquido (crédito em jogo de ${brl(perdaPeriodo)} nas notas do período, com as regras de 2027) ou avaliar fornecedor do regime regular.`;
+    if (f.regime === "mei") return `MEI não gera crédito de IBS/CBS. Com o volume de compras deste fornecedor, avaliar alternativa do regime regular (crédito em jogo de ${brl(perdaPeriodo)} nas notas do período, com as regras de 2027).`;
     if (["NCM_FORA_ANEXO", "ALIQUOTA_DIVERGENTE", "VALOR_DIVERGENTE", "REDUCAO_INCOERENTE", "REDUCAO_NAO_INFORMADA", "CST_X_CCLASSTRIB", "CCLASSTRIB_INEXISTENTE", "CST_INEXISTENTE", "CCLASSTRIB_FORA_VIGENCIA", "SEM_INCIDENCIA_EM_VENDA"].some((x) => f.regras.has(x)))
       return "Notificar o fornecedor com as evidências deste relatório e solicitar correção (CC-e ou NF-e complementar): há erro de enquadramento/valor no IBS/CBS que coloca o crédito em risco de glosa ou reduz o crédito.";
     if (f.regras.has("GRUPO_AUSENTE")) return "Notificar o fornecedor: NF-e sem o grupo IBS/CBS, obrigatório para o regime regular desde 03/08/2026. Sem destaque não há crédito documentado a partir de 2027.";
@@ -13676,19 +13676,27 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const fornecedores = [...fornMap.values()].map((f) => {
     const pesoFalhas = f.alta + f.media * 0.5 + f.baixa * 0.1;
     const score = f.itens ? Math.max(0, Math.round(100 * (1 - pesoFalhas / Math.max(f.itens, 1)))) : 100;
-    const perda2027Anual = r2(Math.max(0, f.referencia2027 - f.aproveitavel2027) * (12 / meses));
+    const perda2027Anual = r2(Math.max(0, f.referencia2027 - f.aproveitavel2027) * (12 / meses)); // só a proposta comercial usa (projeção anual)
+    // Valor real das notas do período (sem projeção): o crédito em jogo e a base (valor das notas) sobre a qual ele é calculado.
+    const perda2027 = r2(Math.max(0, f.referencia2027 - f.aproveitavel2027));
+    const linhasEmJogo = [...f.memoria.values()].filter((m: any) => m.ref - m.aprov > 0.005);
+    const baseEmJogo2027 = r2(linhasEmJogo.reduce((s: number, m: any) => s + m.base, 0));
     return {
       cnpj: f.cnpj, nome: f.nome, uf: f.uf, regime: f.regime, regimeLabel: saida ? (f.regime === "b2b" ? "Empresa (CNPJ)" : "Consumidor final") : reformaAuditoria.REGIME_FORNECEDOR_LABEL[f.regime as reformaAuditoria.RegimeFornecedor],
       notas: f.notas, itens: f.itens, valor: r2(f.valor), pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
       alta: f.alta, media: f.media, baixa: f.baixa, score, status: score >= 90 && !f.alta ? "conforme" : score >= 70 ? "atencao" : "critico",
-      creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, regras: [...f.regras], recomendacao: recomendacao(f, perda2027Anual),
+      creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
+      // percentual da base que fica em jogo: a alíquota cheia de 2027 quando nada é aproveitado; "média" quando mistura alíquotas ou crédito parcial (Simples no DAS)
+      aliqEmJogo2027: baseEmJogo2027 > 0 ? Math.round((perda2027 / baseEmJogo2027) * 10000) / 100 : null,
+      aliqEmJogoMedia: linhasEmJogo.length > 1 || linhasEmJogo.some((m: any) => m.aprov > 0.005),
+      regras: [...f.regras], recomendacao: recomendacao(f, perda2027),
       // Tipo do crédito destacado: "por dentro" = Simples recolhendo IBS/CBS no DAS (gTribSN, crédito limitado
       // ao pago no Simples); "por fora" = regime regular (gIBSCBS, crédito integral).
       // Só pra fornecedor do SIMPLES que destacou no XML (regime normal sempre é "por fora" — não precisa dizer).
       tipoCredito: saida || !(f.creditoDestacado > 0) ? null : f.regime === "sn_dentro" ? "por_dentro" : f.regime === "sn_regular" ? "por_fora" : null,
       emailsNotificacao: saida ? [] : reformaEmailsFornecedor(empresa.id, f.cnpj),
       // Simples sem regime informado e MEI: o crédito limitado ao DAS não vem na nota — fica como zero (advertência).
-      advertencia2027: !saida && perda2027Anual > 0 && (f.regime === "sn_indefinido" || f.regime === "mei")
+      advertencia2027: !saida && perda2027 > 0 && (f.regime === "sn_indefinido" || f.regime === "mei")
         ? (f.regime === "mei" ? "Estimativa: MEI não destaca IBS/CBS na nota; o crédito foi considerado zero." : "Estimativa: o fornecedor do Simples não informou o regime de IBS/CBS na nota; o crédito limitado ao valor pago no DAS não aparece e foi considerado zero — o valor real em jogo pode ser um pouco menor.")
         : null,
       memoria2027: saida ? null : {
@@ -13697,10 +13705,10 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
           .sort((a: any, b: any) => b.perda - a.perda || b.base - a.base),
         perdaPeriodo: r2(Math.max(0, f.referencia2027 - f.aproveitavel2027)),
       },
-      memoriaTexto: saida ? [] : reformaAuditoria.textoMemoria2027({ meses, de, ate: fimEfetivo, cbs: reformaAuditoria.CBS_2027_ESTIMADA, linhas: [...f.memoria.values()].map((m: any) => ({ ...m, perda: Math.max(0, m.ref - m.aprov) })).sort((a: any, b: any) => (b.ref - b.aprov) - (a.ref - a.aprov) || b.base - a.base), perdaPeriodo: r2(Math.max(0, f.referencia2027 - f.aproveitavel2027)) }, perda2027Anual),
+      memoriaTexto: saida ? [] : reformaAuditoria.textoMemoria2027({ meses, de, ate: fimEfetivo, cbs: reformaAuditoria.CBS_2027_ESTIMADA, linhas: [...f.memoria.values()].map((m: any) => ({ ...m, perda: Math.max(0, m.ref - m.aprov) })).sort((a: any, b: any) => (b.ref - b.aprov) - (a.ref - a.aprov) || b.base - a.base), perdaPeriodo: r2(Math.max(0, f.referencia2027 - f.aproveitavel2027)) }),
       ultimaNota: f.ultimaNotaDocId ? { docId: f.ultimaNotaDocId, numero: f.ultimaNotaNumero, serie: f.ultimaNotaSerie, dhEmi: f.ultimaEmissao, valor: r2(f.ultimaNotaValor) } : null,
     };
-  }).sort((a, b) => b.perda2027Anual - a.perda2027Anual || b.alta - a.alta || b.valor - a.valor);
+  }).sort((a, b) => b.perda2027 - a.perda2027 || b.alta - a.alta || b.valor - a.valor);
   const ncms = [...ncmMap.values()].map((nn) => ({
     ncm: nn.ncm, descricao: nn.descricao, descricaoOficial: nn.descricaoOficial, vigente: nn.vigente, cClassTribs: [...nn.cClassTribs], classes: [...nn.classes.values()],
     valor: r2(nn.valor), itens: nn.itens, fornecedores: nn.fornecedores.size,

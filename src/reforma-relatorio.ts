@@ -5,6 +5,7 @@
 const esc = (s: any) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const brl = (v: number) => "R$ " + (Number(v) || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const numBR = (v: number) => (Number(v) || 0).toLocaleString("pt-BR");
+const pct2 = (v: number) => (Number(v) || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + "%";
 const dataBR = (iso: string) => (iso ? String(iso).slice(0, 10).split("-").reverse().join("/") : "");
 const fmtDoc = (d: string) => {
   const x = String(d || "").replace(/\D/g, "");
@@ -27,7 +28,7 @@ export function htmlRelatorioReforma(d: any, escritorioNome: string, timbrado: s
   const saida = d.direcao === "saida";
   const tot = d.mixRegime.reduce((a: number, m: any) => a + m.valor, 0) || 1;
   const pend = d.fornecedores.filter((f: any) => saida ? f.status !== "conforme" : (f.status !== "conforme" || f.regime !== "regular"));
-  const top3 = d.fornecedores.filter((f: any) => f.perda2027Anual > 0).slice(0, 3);
+  const top3 = d.fornecedores.filter((f: any) => f.perda2027 > 0).slice(0, 3);
   const pctDentro = ((d.mixRegime.filter((m: any) => ["sn_dentro", "sn_indefinido", "mei"].includes(m.regime)).reduce((a: number, m: any) => a + m.valor, 0) / tot) * 100).toFixed(1).replace(".", ",");
   const resumoSaida = `Foram auditadas <b>${numBR(k.notas)} notas de saída</b> (NF-e/NFC-e emitidas pela empresa, ${numBR(k.itens)} itens) para <b>${numBR(k.fornecedores)} destinatários</b>, somando <b>${brl(k.valorCompras)}</b> em vendas entre ${dataBR(d.periodo.de)} e ${dataBR(d.periodo.ate)}. ` +
     `<b>${String(k.conformidade).replace(".", ",")}%</b> das notas estão aderentes ao leiaute oficial do IBS/CBS (NT 2025.002-RTC v1.53). ` +
@@ -37,7 +38,7 @@ export function htmlRelatorioReforma(d: any, escritorioNome: string, timbrado: s
   const resumo = saida ? resumoSaida : `Foram auditadas <b>${numBR(k.notas)} NF-e de entrada</b> (${numBR(k.itens)} itens) de <b>${numBR(k.fornecedores)} fornecedores</b>, somando <b>${brl(k.valorCompras)}</b> em compras entre ${dataBR(d.periodo.de)} e ${dataBR(d.periodo.ate)}. ` +
     `<b>${String(k.conformidade).replace(".", ",")}%</b> das notas estão aderentes ao leiaute oficial do IBS/CBS (NT 2025.002-RTC v1.53). ` +
     `<b>${pctDentro}%</b> do valor comprado vem de fornecedores do Simples Nacional sem opção pelo regime regular ou MEI, que geram crédito limitado ou nenhum. ` +
-    (k.perda2027Anual > 0 ? `Mantido o cenário atual, a estimativa é de <b>${brl(k.perda2027Anual)} por ano de crédito de IBS/CBS deixado de aproveitar em 2027${d.empresa.tomaCredito ? "" : " (se a empresa passar a tomar crédito: hoje ela não toma, pelo regime tributário)"}</b>${top3.length ? `, concentrado em ${top3.map((f: any) => esc(f.nome)).join(", ")}` : ""}. ` : "") +
+    (k.perda2027 > 0 ? `Com as alíquotas de 2027, as notas do período deixariam de gerar <b>${brl(k.perda2027)} de crédito de IBS/CBS${d.empresa.tomaCredito ? "" : " (se a empresa passar a tomar crédito: hoje ela não toma, pelo regime tributário)"}</b>${top3.length ? `, concentrado em ${top3.map((f: any) => esc(f.nome)).join(", ")}` : ""}. ` : "") +
     (k.creditoRisco > 0 ? `Há <b>${brl(k.creditoRisco)}</b> de crédito destacado com erro do fornecedor (risco de glosa). ` : "") +
     (k.ncmsVencidos ? `Foram encontrados <b>${k.ncmsVencidos} NCM vencido(s)/inexistente(s)</b> na data da emissão. ` : "");
   const kpi = (t: string, v: string, s = "", dest = false) => `<div class="kpi${dest ? " dest" : ""}"><div class="kt">${t}</div><div class="kv">${v}</div>${s ? `<div class="ks">${s}</div>` : ""}</div>`;
@@ -57,7 +58,7 @@ export function htmlRelatorioReforma(d: any, escritorioNome: string, timbrado: s
     ${kpi(saida ? "Vendas auditadas" : "Compras auditadas", brl(k.valorCompras), `${numBR(k.fornecedores)} ${saida ? "destinatários" : "fornecedores"}`)}
     ${kpi("IBS/CBS destacado", brl(k.ibs + k.cbs), `CBS ${brl(k.cbs)} · IBS ${brl(k.ibs)}`)}
     ${saida ? kpi("Notas sem IBS/CBS", numBR(k.notas - k.notasComGrupo), "grupo obrigatório não informado", true) : kpi("Crédito aproveitável", brl(k.creditoAproveitavel), k.creditoRisco ? `${brl(k.creditoRisco)} em risco de glosa` : "sem risco de glosa")}
-    ${saida ? kpi("Itens a corrigir", numBR(k.itens - k.itensConformes), `de ${numBR(k.itens)} itens`) : kpi(d.empresa.tomaCredito ? "Crédito 2027 em jogo" : "Crédito 2027 em jogo (se tomasse crédito)", brl(k.perda2027Anual) + "/ano", `estimativa com CBS de ${String(d.fontes.cbs2027Estimada).replace(".", ",")}%`, true)}
+    ${saida ? kpi("Itens a corrigir", numBR(k.itens - k.itensConformes), `de ${numBR(k.itens)} itens`) : kpi(d.empresa.tomaCredito ? "Crédito em jogo" : "Crédito em jogo (se tomasse crédito)", brl(k.perda2027), `nas notas do período · alíquotas de 2027 (CBS de ${String(d.fontes.cbs2027Estimada).replace(".", ",")}%)`, true)}
     ${kpi("NCM vencido", numBR(k.ncmsVencidos), "na data da emissão")}
   </div>
 
@@ -68,16 +69,18 @@ export function htmlRelatorioReforma(d: any, escritorioNome: string, timbrado: s
     <tbody>${d.mixRegime.map((m: any) => `<tr><td><span class="sw" style="background:${COR_REGIME[m.regime]};"></span>${esc(m.label)}</td><td class="num">${brl(m.valor)}</td><td class="num">${((m.valor / tot) * 100).toFixed(1).replace(".", ",")}%</td><td class="num">${numBR(m.notas)}</td></tr>`).join("")}</tbody></table>
 
   <h2>${saida ? "Destinatários (clientes)" : "Ranking de fornecedores"}</h2>
-  <table><colgroup><col style="width:27%"><col style="width:19%"><col style="width:6%"><col style="width:13%"><col style="width:10%"><col style="width:13%"><col style="width:12%"></colgroup>
-    <thead><tr><th>${saida ? "Destinatário" : "Fornecedor"}</th><th>${saida ? "Tipo" : "Regime IBS/CBS"}</th><th class="num">NF</th><th class="num">${saida ? "Vendas" : "Compras"}</th><th>Achados</th><th class="num">${saida ? "IBS/CBS destacado" : "Em jogo 2027/ano"}</th><th>Status</th></tr></thead>
+  <table>${saida
+    ? `<colgroup><col style="width:27%"><col style="width:19%"><col style="width:6%"><col style="width:13%"><col style="width:10%"><col style="width:13%"><col style="width:12%"></colgroup>`
+    : `<colgroup><col style="width:23%"><col style="width:16%"><col style="width:5%"><col style="width:12%"><col style="width:9%"><col style="width:13%"><col style="width:11%"><col style="width:11%"></colgroup>`}
+    <thead><tr><th>${saida ? "Destinatário" : "Fornecedor"}</th><th>${saida ? "Tipo" : "Regime IBS/CBS"}</th><th class="num">NF</th><th class="num">${saida ? "Vendas" : "Compras"}</th><th>Achados</th>${saida ? `<th class="num">IBS/CBS destacado</th>` : `<th class="num">Valor das notas em jogo</th><th class="num">Crédito em jogo</th>`}<th>Status</th></tr></thead>
     <tbody>${forn.map((f: any) => `<tr><td><b>${esc(f.nome)}</b><br><span class="mut">${esc(fmtDoc(f.cnpj))} · ${esc(f.uf)}</span></td><td><span class="sw" style="background:${COR_REGIME[f.regime]};"></span>${esc(f.regimeLabel)}${!saida && f.tipoCredito ? `<br><span class="mut">Simples: crédito destacado ${f.tipoCredito === "por_dentro" ? "por dentro (DAS)" : "por fora (regime regular)"}</span>` : ""}</td><td class="num">${numBR(f.notas)}</td><td class="num">${brl(f.valor)}</td>
       <td>${f.alta ? `<span style="color:#c0392b;">⛔ ${f.alta}</span> ` : ""}${f.media ? `<span style="color:#a5730a;">⚠ ${f.media}</span> ` : ""}${!f.alta && !f.media ? '<span style="color:#1f8a52;">✔</span>' : ""}</td>
-      <td class="num">${saida ? brl(f.creditoDestacado) : f.perda2027Anual ? `<b>${brl(f.perda2027Anual)}</b>${f.advertencia2027 ? `<br><span class="mut" style="color:#a5730a;">⚠ estimativa</span>` : ""}` : "—"}</td><td style="color:${STATUS[f.status].cor}; white-space:nowrap;">${STATUS[f.status].ic} ${STATUS[f.status].label}</td></tr>`).join("")}</tbody></table>
+      ${saida ? `<td class="num">${brl(f.creditoDestacado)}</td>` : `<td class="num">${f.baseEmJogo2027 ? `${brl(f.baseEmJogo2027)}<br><span class="mut">× ${pct2(f.aliqEmJogo2027)}${f.aliqEmJogoMedia ? " (média)" : ""}</span>` : "—"}</td><td class="num">${f.perda2027 ? `<b>${brl(f.perda2027)}</b>${f.advertencia2027 ? `<br><span class="mut" style="color:#a5730a;">⚠ estimativa</span>` : ""}` : "—"}</td>`}<td style="color:${STATUS[f.status].cor}; white-space:nowrap;">${STATUS[f.status].ic} ${STATUS[f.status].label}</td></tr>`).join("")}</tbody></table>
   ${d.fornecedores.length > forn.length ? `<p class="mut">+ ${d.fornecedores.length - forn.length} fornecedor(es) no painel do sistema.</p>` : ""}
 
-  ${!saida && forn.some((f: any) => f.perda2027Anual > 0 && f.memoriaTexto?.length) ? `<h2>Memória de cálculo do crédito 2027 em jogo</h2>
-  <p class="mut">Crédito de referência = base de cálculo × alíquota de 2027 (CBS estimada de ${String(d.fontes.cbs2027Estimada).replace(".", ",")}% + IBS de 0,10%, com a redução da classificação do produto). O valor em jogo é o crédito que deixa de ser tomado no período, levado para 12 meses.</p>
-  ${forn.filter((f: any) => f.perda2027Anual > 0 && f.memoriaTexto?.length).map((f: any) => `<div class="reco"><div class="reco-t">${esc(f.nome)} <span class="mut">· ${esc(fmtDoc(f.cnpj))} · em jogo ${brl(f.perda2027Anual)}/ano</span></div>${f.memoriaTexto.map((t: string) => `<div>• ${esc(t)}</div>`).join("")}${f.advertencia2027 ? `<div style="color:#a5730a;">⚠ ${esc(f.advertencia2027)}</div>` : ""}</div>`).join("")}` : ""}
+  ${!saida && forn.some((f: any) => f.perda2027 > 0 && f.memoriaTexto?.length) ? `<h2>Memória de cálculo do crédito em jogo</h2>
+  <p class="mut">Crédito de referência = base de cálculo × alíquota de 2027 (CBS estimada de ${String(d.fontes.cbs2027Estimada).replace(".", ",")}% + IBS de 0,10%, com a redução da classificação do produto). O valor em jogo é o crédito que deixa de ser tomado nas notas do período analisado — valor real, sem projeção.</p>
+  ${forn.filter((f: any) => f.perda2027 > 0 && f.memoriaTexto?.length).map((f: any) => `<div class="reco"><div class="reco-t">${esc(f.nome)} <span class="mut">· ${esc(fmtDoc(f.cnpj))} · ${brl(f.baseEmJogo2027)} em notas · crédito em jogo ${brl(f.perda2027)}</span></div>${f.memoriaTexto.map((t: string) => `<div>• ${esc(t)}</div>`).join("")}${f.advertencia2027 ? `<div style="color:#a5730a;">⚠ ${esc(f.advertencia2027)}</div>` : ""}</div>`).join("")}` : ""}
 
   ${pend.length ? `<h2>${saida ? "Correções por destinatário" : "Recomendações por fornecedor"}</h2>
   ${pend.slice(0, 15).map((f: any) => `<div class="reco"><div class="reco-t">${esc(f.nome)} <span class="mut">· ${esc(fmtDoc(f.cnpj))} · ${esc(f.regimeLabel)}</span></div><div>${esc(f.recomendacao)}</div></div>`).join("")}` : ""}

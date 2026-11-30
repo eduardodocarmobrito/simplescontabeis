@@ -11474,14 +11474,14 @@ async function reformaRadMontar(painel, urlApi){
   }
   painel._radTent = 0;
   const forn = d.fornecedores || [];
-  const elegiveis = forn.filter(f=>f.risco>0 || f.status!=='conforme').sort((a,b)=>(b.risco-a.risco) || (b.perda2027Anual-a.perda2027Anual));
+  const elegiveis = forn.filter(f=>f.risco>0 || f.status!=='conforme').sort((a,b)=>(b.risco-a.risco) || (b.perda2027-a.perda2027));
   const totRisco = forn.reduce((s,f)=>s+(f.risco||0),0);
   const totCredito = forn.reduce((s,f)=>s+(f.creditoDestacado||0),0);
   const tile = (t,v,s,dest)=>`<div class="rt-kpi${dest?' rt-kpi-destaque':''}"><div class="rt-kpi-t">${t}</div><div class="rt-kpi-v">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
   painel.innerHTML = intro + `
     <div class="rt-kpis">
       ${tile('Crédito de CBS em risco', rtBRL(totRisco), 'crédito destacado que o RAD protege contra glosa', true)}
-      ${tile('Crédito 2027 em jogo', rtBRL(k.perda2027Anual||0)+'<span class="rt-kpi-un">/ano</span>', 'estimativa anualizada')}
+      ${tile('Crédito em jogo', rtBRL(k.perda2027||0), 'nas notas do período, com as alíquotas de 2027')}
       ${tile('Crédito destacado nas compras', rtBRL(totCredito), `${rtNum(forn.length)} fornecedor(es) · ${rtNum(k.notas)} nota(s)`)}
       ${tile('Fornecedores a monitorar (RAD)', rtNum(elegiveis.length), 'com risco ou inconsistência no destaque')}
     </div>
@@ -11490,14 +11490,14 @@ async function reformaRadMontar(painel, urlApi){
       <h3 style="margin:0 0 4px;">Compras elegíveis a RAD</h3>
       <p class="subtitle" style="margin:0 0 10px;">Fornecedores com crédito em risco de glosa — onde o adquirente pode recolher a CBS via RAD e assegurar o crédito.</p>
       ${elegiveis.length ? `<table class="data-table">
-        <thead><tr><th>Fornecedor</th><th>Situação</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Crédito destacado</th><th style="text-align:right;">Em risco</th><th style="text-align:right; cursor:help;" title="Diferença entre o crédito que seria tomado se o fornecedor emitisse pelo regime regular e o crédito efetivamente tomado hoje — só existe pra fornecedor do Simples Nacional (recolhe por dentro, no DAS) ou MEI. Fornecedor de regime normal sempre mostra — aqui, mesmo com erro de classificação (CST/cClassTrib): esse risco aparece no Score, não nesta coluna.">Em jogo 2027/ano</th></tr></thead>
+        <thead><tr><th>Fornecedor</th><th>Situação</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Crédito destacado</th><th style="text-align:right;">Em risco</th><th style="text-align:right; cursor:help;" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna.">Crédito em jogo</th></tr></thead>
         <tbody>${elegiveis.map(f=>`<tr>
           <td><b>${esc(f.nome)}</b><div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(f.cnpj))}${f.uf?' · '+esc(f.uf):''}</div></td>
           <td style="white-space:nowrap;">${rtChip(RT_STATUS[f.status])}${f.alta?` <span style="color:#d03b3b; font-size:11px;">⛔ ${esc(f.alta)}</span>`:''}</td>
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.valor)}</td>
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.creditoDestacado)}</td>
           <td style="text-align:right; white-space:nowrap; color:${f.risco?'#d03b3b':'inherit'};">${f.risco?rtBRL(f.risco):'—'}</td>
-          <td style="text-align:right; white-space:nowrap;">${f.perda2027Anual?rtBRL(f.perda2027Anual):'—'}</td>
+          <td style="text-align:right; white-space:nowrap;">${f.perda2027?rtBRL(f.perda2027):'—'}</td>
         </tr>`).join('')}</tbody>
       </table>` : `<div class="empty-state" style="color:#0ca30c;">✔ Nenhum crédito em risco no período — o destaque de IBS/CBS das compras está consistente.</div>`}
       <div class="rt-mut" style="font-size:11.5px; margin-top:10px;">A emissão do DARF do RAD é feita pela integração oficial com a Receita Federal (painel acima) — depende das credenciais do Receita Integra do escritório. Emissão plena do RAD a partir de jan/2027.</div>
@@ -11933,7 +11933,7 @@ function rtPainelHtml(d, urlPdf){
     ${S ? tile('Vendas auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} destinatário(s)`) : tile('Compras auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} fornecedores · ${rtNum(k.fornecedoresComPendencia)} com ponto de atenção`)}
     ${tile('IBS/CBS destacado', rtBRL(k.ibs + k.cbs), `CBS ${rtBRL(k.cbs)} · IBS ${rtBRL(k.ibs)} · ${rtNum(k.notasComGrupo)} de ${rtNum(k.notas)} notas com o grupo`)}
     ${S ? tile('Notas sem IBS/CBS', rtNum(k.notas - k.notasComGrupo), (k.notas - k.notasComGrupo) ? '<span style="color:#d03b3b;">⛔ grupo obrigatório não informado</span>' : 'todas com o grupo IBS/CBS', true) : tile(e.tomaCredito?'Crédito aproveitável':'Crédito (se optasse)', rtBRL(k.creditoAproveitavel), k.creditoRisco>0?`<span style="color:#d03b3b;">⛔ ${rtBRL(k.creditoRisco)} em risco de glosa</span>`:'nenhum valor em risco de glosa')}
-    ${S ? tile('Itens a corrigir', rtNum(k.itens - k.itensConformes), `de ${rtNum(k.itens)} itens emitidos`) : tile(d.empresa.tomaCredito ? 'Crédito 2027 em jogo' : 'Crédito 2027 em jogo (se tomasse crédito)', rtBRL(k.perda2027Anual)+'<span class="rt-kpi-un">/ano</span>', `estimativa anualizada com CBS de ${String(d.fontes.cbs2027Estimada).replace('.',',')}% (Simples por dentro, MEI e fornecedores sem destaque)`, true)}
+    ${S ? tile('Itens a corrigir', rtNum(k.itens - k.itensConformes), `de ${rtNum(k.itens)} itens emitidos`) : tile(d.empresa.tomaCredito ? 'Crédito em jogo' : 'Crédito em jogo (se tomasse crédito)', rtBRL(k.perda2027), `nas notas do período, com as alíquotas de 2027 (CBS de ${String(d.fontes.cbs2027Estimada).replace('.',',')}%) — Simples por dentro, MEI e fornecedores sem destaque`, true)}
     ${tile('NCM vencido', rtNum(k.ncmsVencidos), k.ncmsVencidos?'<span style="color:#d03b3b;">⛔ código(s) extinto(s) na data da emissão</span>':'todos os NCM vigentes na emissão')}
   </div>
 
@@ -11951,8 +11951,8 @@ function rtPainelHtml(d, urlPdf){
   </div>
 
   <div class="card rt-card" ${S?'style="display:none;"':''}>
-    <div class="rt-card-t">Fornecedores com mais crédito em jogo em 2027</div>
-    <div class="rt-card-s">Crédito anual estimado que ${esc(e.nome)} deixa de tomar se nada mudar — base para renegociar preço, pedir a opção pelo regime regular ou trocar de fornecedor.</div>
+    <div class="rt-card-t">Fornecedores com mais crédito em jogo</div>
+    <div class="rt-card-s">Crédito que ${esc(e.nome)} deixaria de tomar nas notas do período, com as alíquotas de 2027 (valor real, sem projeção) — base para renegociar preço, pedir a opção pelo regime regular ou trocar de fornecedor.</div>
     ${rtTopFornHtml(d.fornecedores)}
   </div>
 
@@ -12006,7 +12006,7 @@ function rtPainelHtml(d, urlPdf){
       <li><b>Validação oficial:</b> ${esc(d.fontes.api)}.</li>
       <li><b>Atualização:</b> ${esc(d.fontes.atualizacao)}${d.fontes.atualizadoEm?` Última: ${fmtDateIso(d.fontes.atualizadoEm)}.`:''}${d.fontes.ultimasMudancas&&d.fontes.ultimasMudancas.length?` Mudanças: ${esc(d.fontes.ultimasMudancas.join('; '))}.`:''}</li>
       <li><b>Alíquotas:</b> 2026 — CBS 0,9%, IBS UF 0,1%, IBS Mun 0% (LC 214, arts. 343 e 346; ano-teste, compensável com PIS/COFINS). 2027/2028 — IBS 0,05% + 0,05% (art. 344); CBS de 2027 ainda pendente de resolução do Senado — usada a estimativa de ${String(d.fontes.cbs2027Estimada).replace('.',',')}% (referência TCU 11,3% − 0,1 p.p., art. 347).</li>
-      <li><b>Crédito em jogo 2027:</b> diferença entre o crédito que o cliente tomaria se o fornecedor emitisse no regime regular e o crédito efetivo (Simples por dentro: valor do gTribSN; MEI: zero), anualizada pelo período analisado. Premissa: preço mantido — compare sempre o custo líquido (preço − crédito).</li>
+      <li><b>Crédito em jogo:</b> diferença entre o crédito que o cliente tomaria se o fornecedor emitisse no regime regular e o crédito efetivo (Simples por dentro: valor do gTribSN; MEI: zero), com as alíquotas de 2027, sobre o valor real das notas do período — sem projeção anual. Premissa: preço mantido — compare sempre o custo líquido (preço − crédito).</li>
       <li><b>Simples Nacional:</b> crédito do adquirente limitado ao valor pago no regime único, salvo opção pelo regime regular de IBS/CBS (LC 214, art. 47 §9º; LC 123, art. 23). Opção semestral: setembro (1º semestre do ano seguinte) e março (2º semestre).</li>
       <li><b>Base de cálculo:</b> fórmula oficial UB16-10 (vProd + vFrete + vSeg + vOutro + vII − vDesc − PIS − COFINS − ICMS − ICMS UF Dest − FCP − ICMS mono − ISSQN + IS), tolerância de R$ 0,02 por item.</li>
     </ul>
@@ -12036,14 +12036,15 @@ function rtMensalHtml(mensal){
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto;" role="img" aria-label="Compras por mês">${ticks}${barras}</svg>
     <div class="rt-leg-inline"><span><span class="rt-sw" style="background:#0ca30c;"></span>✔ Conforme</span><span><span class="rt-sw" style="background:#ec835a;"></span>⚠ Com pendência</span></div>`;
 }
+function rtPct2(v){ return Number(v||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2})+'%'; }
 function rtTopFornHtml(forn){
-  const top = forn.filter(f=>f.perda2027Anual>0).slice(0,8);
+  const top = forn.filter(f=>f.perda2027>0).slice(0,8);
   if(!top.length) return '<div class="empty-state">✔ Nenhum fornecedor com crédito em jogo — todas as compras geram crédito integral.</div>';
-  const max = Math.max(...top.map(f=>f.perda2027Anual));
+  const max = Math.max(...top.map(f=>f.perda2027));
   return `<div class="rt-rank">${top.map(f=>`<div class="rt-rank-row" data-forn="${esc(f.cnpj)}" title="Clique para ver as evidências">
     <div class="rt-rank-nome">${esc(f.nome)}<div class="rt-mut" style="font-size:11px;">${rtRegimeChip(f.regime, f.regimeLabel)}</div></div>
-    <div class="rt-rank-bar"><div style="width:${(f.perda2027Anual/max*100).toFixed(1)}%;"></div></div>
-    <div class="rt-rank-v" title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help;">${rtBRL(f.perda2027Anual)}<span class="rt-mut">/ano</span></div></div>`).join('')}</div>`;
+    <div class="rt-rank-bar"><div style="width:${(f.perda2027/max*100).toFixed(1)}%;"></div></div>
+    <div class="rt-rank-v" title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help;">${rtBRL(f.perda2027)}${f.baseEmJogo2027?`<div class="rt-mut" style="font-size:11px; white-space:nowrap;">sobre ${rtBRL(f.baseEmJogo2027)} em notas</div>`:''}</div></div>`).join('')}</div>`;
 }
 function rtFornTabelaHtml(forn){
   const t = normalizaTxt(RT_BUSCA_FORN), dig = RT_BUSCA_FORN.replace(/\D/g,'');
@@ -12051,7 +12052,7 @@ function rtFornTabelaHtml(forn){
   if(!lista.length) return '<div class="empty-state">Nenhum fornecedor encontrado.</div>';
   const todosMarcados = lista.length && lista.every(f=>RT_SEL_FORN.has(f.cnpj));
   const S = RT_DIRECAO==='saida';
-  return `<table class="data-table rt-tabela"><thead><tr>${S?'':`<th style="width:34px;"><input type="checkbox" id="rtSelTodos" title="Marcar todos os da lista" ${todosMarcados?'checked':''}></th>`}<th>${S?'Destinatário':'Fornecedor'}</th><th>${S?'Tipo':'Regime IBS/CBS'}</th><th class="num">Notas</th><th class="num">${S?'Vendas':'Compras'}</th><th class="num">% com IBS/CBS</th><th>Achados</th><th class="num">${S?'IBS/CBS destacado':'Crédito destacado'}</th>${S?'':`<th class="num" title="Diferença entre o crédito que seria tomado se o fornecedor emitisse pelo regime regular e o crédito efetivamente tomado hoje — só existe pra fornecedor do Simples Nacional (recolhe por dentro, no DAS) ou MEI. Fornecedor de regime normal sempre mostra — aqui, mesmo com erro de classificação (CST/cClassTrib): esse risco aparece no Score, não nesta coluna." style="cursor:help;">Em jogo 2027/ano</th>`}<th>Score</th></tr></thead><tbody>
+  return `<table class="data-table rt-tabela"><thead><tr>${S?'':`<th style="width:34px;"><input type="checkbox" id="rtSelTodos" title="Marcar todos os da lista" ${todosMarcados?'checked':''}></th>`}<th>${S?'Destinatário':'Fornecedor'}</th><th>${S?'Tipo':'Regime IBS/CBS'}</th><th class="num">Notas</th><th class="num">${S?'Vendas':'Compras'}</th><th class="num">% com IBS/CBS</th><th>Achados</th><th class="num">${S?'IBS/CBS destacado':'Crédito destacado'}</th>${S?'':`<th class="num" title="Valor das notas deste fornecedor em que o crédito fica em jogo, na base de cálculo do IBS/CBS (fórmula oficial, sem ICMS, PIS e Cofins). Base × alíquota = crédito em jogo." style="cursor:help;">Valor das notas em jogo</th><th class="num" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna." style="cursor:help;">Crédito em jogo</th>`}<th>Score</th></tr></thead><tbody>
     ${lista.map(f=>`<tr class="rt-click" data-forn="${esc(f.cnpj)}">
       ${S?'':`<td class="rt-selcel"><input type="checkbox" class="rtSelForn" value="${esc(f.cnpj)}" ${RT_SEL_FORN.has(f.cnpj)?'checked':''}></td>`}
       <td><b>${esc(f.nome)}</b>${(f.emailsNotificacao||[]).length?` <span title="E-mail para notificação: ${esc(f.emailsNotificacao.join(', '))}" style="cursor:help;">✉️</span>`:''}<div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(f.cnpj))} · ${esc(f.uf||'')}</div></td>
@@ -12059,7 +12060,8 @@ function rtFornTabelaHtml(forn){
       <td class="num">${rtNum(f.notas)}</td><td class="num">${rtBRL(f.valor)}</td><td class="num">${f.pctComGrupo}%</td>
       <td style="white-space:nowrap;">${f.alta?`<span style="color:#d03b3b;">⛔ ${f.alta}</span> `:''}${f.media?`<span style="color:#ec835a;">⚠ ${f.media}</span> `:''}${f.baixa?`<span class="rt-mut">• ${f.baixa}</span>`:''}${!f.alta&&!f.media&&!f.baixa?'<span style="color:#0ca30c;">✔</span>':''}</td>
       <td class="num">${rtBRL(f.creditoDestacado)}${f.tipoCredito?`<div class="rt-mut" style="font-size:11px; white-space:nowrap;" title="${f.tipoCredito==='por_dentro'?'Simples Nacional recolhendo IBS/CBS dentro do DAS: o crédito fica limitado ao valor pago no Simples':'Simples Nacional que optou pelo regime regular: IBS/CBS destacado por fora, crédito integral'}">${f.tipoCredito==='por_dentro'?'Simples: por dentro (DAS)':'Simples: por fora (regime regular)'}</div>`:''}${f.risco?`<div style="color:#d03b3b; font-size:11px;">⛔ ${rtBRL(f.risco)} em risco</div>`:''}</td>
-      ${S?'':`<td class="num">${f.perda2027Anual?`<b title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help; border-bottom:1px dotted currentColor;">${rtBRL(f.perda2027Anual)}</b>${f.advertencia2027?` <span title="${esc(f.advertencia2027)}" style="cursor:help; color:#ec835a;">⚠</span>`:''}`:'—'}</td>`}
+      ${S?'':`<td class="num">${f.baseEmJogo2027?`${rtBRL(f.baseEmJogo2027)}<div class="rt-mut" style="font-size:11px; white-space:nowrap;">× ${rtPct2(f.aliqEmJogo2027)}${f.aliqEmJogoMedia?' (média)':''}</div>`:'—'}</td>
+      <td class="num">${f.perda2027?`<b title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help; border-bottom:1px dotted currentColor;">${rtBRL(f.perda2027)}</b>${f.advertencia2027?` <span title="${esc(f.advertencia2027)}" style="cursor:help; color:#ec835a;">⚠</span>`:''}`:'—'}</td>`}
       <td style="white-space:nowrap;"><b>${f.score}</b> ${rtChip(RT_STATUS[f.status])}</td>
     </tr>`).join('')}</tbody></table>`;
 }
@@ -12122,7 +12124,7 @@ function rtEmailsFornecedoresModal(d, abaInicial){
   let aba = abaInicial || (rtSemEmailQtd(d) ? 'sem' : 'com');
   let busca = '';
   const cliente = STATE.user.perfil==='Cliente';
-  const ordenar = l=>l.slice().sort((a,b)=>(b.alta+b.media)-(a.alta+a.media) || (b.perda2027Anual||0)-(a.perda2027Anual||0) || b.valor-a.valor);
+  const ordenar = l=>l.slice().sort((a,b)=>(b.alta+b.media)-(a.alta+a.media) || (b.perda2027||0)-(a.perda2027||0) || b.valor-a.valor);
   const desenhar = ()=>{
     const todos = rtFornecedoresNotificaveis(d);
     const sem = ordenar(todos.filter(f=>!(f.emailsNotificacao||[]).length)), com = ordenar(todos.filter(f=>(f.emailsNotificacao||[]).length));
@@ -12340,7 +12342,7 @@ function rtFornecedorDrawer(d, cnpj, urlPdf){
       <div class="rt-kpis" style="margin-top:12px;">
         <div class="rt-kpi"><div class="rt-kpi-t">${RT_DIRECAO==='saida'?'Vendas':'Compras'}</div><div class="rt-kpi-v">${rtBRL(f.valor)}</div><div class="rt-kpi-s">${f.notas} NF · ${f.itens} itens · ${f.pctComGrupo}% com IBS/CBS</div></div>
         <div class="rt-kpi"><div class="rt-kpi-t">Crédito destacado</div><div class="rt-kpi-v">${rtBRL(f.creditoDestacado)}</div><div class="rt-kpi-s">${f.risco?`<span style="color:#d03b3b;">⛔ ${rtBRL(f.risco)} em risco</span>`:'sem risco de glosa'}</div></div>
-        <div class="rt-kpi rt-kpi-destaque" ${RT_DIRECAO==='saida'?'style="display:none;"':''}><div class="rt-kpi-t">Em jogo 2027</div><div class="rt-kpi-v">${rtBRL(f.perda2027Anual)}<span class="rt-kpi-un">/ano</span></div></div>
+        <div class="rt-kpi rt-kpi-destaque" ${RT_DIRECAO==='saida'?'style="display:none;"':''}><div class="rt-kpi-t">Crédito em jogo</div><div class="rt-kpi-v">${rtBRL(f.perda2027)}</div><div class="rt-kpi-s">${f.baseEmJogo2027?`${rtBRL(f.baseEmJogo2027)} em notas × ${rtPct2(f.aliqEmJogo2027)}${f.aliqEmJogoMedia?' (média)':''} · alíquotas de 2027`:'nada em jogo nas notas do período'}</div></div>
       </div>
       <div class="rt-reco"><b>Recomendação:</b> ${esc(f.recomendacao)}</div>
       <div class="row" style="gap:8px; margin:10px 0; flex-wrap:wrap; ${RT_DIRECAO==='saida'?'display:none;':''}"><button class="btn small primary" id="rtRelEste">📄 Relatório completo para este fornecedor (PDF)</button><button class="btn small" id="rtCopiarNotif">✉️ Copiar notificação ao fornecedor</button></div>

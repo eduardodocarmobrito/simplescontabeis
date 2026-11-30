@@ -341,8 +341,8 @@ function romano(n: number): string {
   let r = ""; for (const [v, l] of t) while (n >= v) { r += l; n -= v; }
   return r || String(n);
 }
-// Memória de cálculo do "Em jogo 2027/ano" em texto (tooltip da tela e relatório do cliente).
-export function textoMemoria2027(m: { meses: number; de: string; ate: string; cbs: number; linhas: any[]; perdaPeriodo: number } | null, perdaAnual: number): string[] {
+// Memória de cálculo do crédito em jogo em texto (tooltip da tela e relatório do cliente) — valor real das notas do período, sem projeção.
+export function textoMemoria2027(m: { meses: number; de: string; ate: string; cbs: number; linhas: any[]; perdaPeriodo: number } | null): string[] {
   if (!m || !m.linhas.length) return [];
   const brl = (v: number) => "R$ " + v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const pct = (v: number) => v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + "%";
@@ -356,9 +356,7 @@ export function textoMemoria2027(m: { meses: number; de: string; ate: string; cb
     else if (l.situacao === "sn_dentro") out.push(`Simples com IBS/CBS no DAS (${it(l.itens)}): crédito no regime normal ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)}; crédito permitido pelo Simples ${brl(l.aprov)}; diferença ${brl(l.perda)}.`);
     else out.push(`MEI ou Simples sem regime de IBS/CBS informado (${it(l.itens)}): crédito no regime normal ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)}; o crédito limitado ao valor pago no DAS não é informado na nota e foi considerado zero.`);
   }
-  const mesesTxt = m.meses.toLocaleString("pt-BR", { maximumFractionDigits: 1 });
-  out.push(`Total no período de ${data(m.de)} a ${data(m.ate)} (${mesesTxt} ${m.meses === 1 ? "mês" : "meses"}): ${brl(m.perdaPeriodo)}.`);
-  out.push(`Por ano: ${brl(m.perdaPeriodo)} ÷ ${mesesTxt} × 12 = ${brl(perdaAnual)}. Premissa: compras no mesmo ritmo do período e fornecedor emitindo como hoje.`);
+  out.push(`Total em jogo nas notas de ${data(m.de)} a ${data(m.ate)}: ${brl(m.perdaPeriodo)} (valor real das notas, sem projeção).`);
   return out;
 }
 export const REDUCOES_ANEXO_SEM_GRUPO = ["200003", "200014", "200004", "200007", "200030", "200031", "200033", "200034", "200035", "200038", "200039"];
