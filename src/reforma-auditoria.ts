@@ -324,7 +324,7 @@ export interface ResultadoNota {
   nota: NotaRT; regime: RegimeFornecedor; achados: Achado[];
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; devidoIndefinido: number };
   // Memória de cálculo do crédito 2027 (uma linha por item) — somada por fornecedor na tela/relatório.
   memoria2027: LinhaMemoria2027[];
   itensConformes: number;
@@ -371,7 +371,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, devidoIndefinido: 0 };
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
   const add = (a: Achado) => achados.push(a);
@@ -623,6 +623,30 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     }
     const refAno = aliq && regime !== "pf" ? (vBCref * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 : 0;
     const perda = Math.max(0, refAno - aprov);
+    // "Deveria ser destacado" (tabela de RAD): o IBS/CBS que o fornecedor deveria ter destacado nesta operação pelas
+    // regras do ano da emissão, sem projeção. Regime regular: base oficial (UB16-10) × alíquotas do ano com a redução
+    // da classificação, menos diferimento/devolução de tributo informados. Zero quando a operação não tem incidência
+    // (remessa, transferência, comodato, não contribuinte), quando a tributação vai à parte (gTribRegular) ou quando a
+    // nota sem o grupo é anterior à obrigação (03/08/2026). Simples no DAS: base × alíquotas do Simples declaradas no
+    // gTribSN. MEI: zero. Devolução, monofásico e fornecedor sem regime de IBS/CBS identificado: não dá para afirmar.
+    let devidoItem: number | null = null;
+    if (regime === "regular" || regime === "sn_regular") {
+      const base = it.baseFormula > 0 ? it.baseFormula : vBCref;
+      if (nota.finNFe === 4 || it.combustivelMono || it.temMono || /^62/.test(it.cst || "") || !aliq) devidoItem = null;
+      // CST 410 (sem incidência): certo só fora de venda ou para não contribuinte; numa venda deveria ser a alíquota cheia
+      else if (cls && cls.cst === "410") devidoItem = CFOP_VENDA.test(it.cfop) && !CCLASSTRIB_NAO_CONTRIBUINTE.has(cls.cClassTrib) ? (base * ((aliq.pCBS ?? CBS_2027_ESTIMADA) + aliq.pIBSUF + aliq.pIBSMun)) / 100 : 0;
+      else if (CFOP_NAO_ONEROSO.test(it.cfop) || cls?.indTribRegular || (!it.temIBSCBS && nota.dhEmi < INICIO_OBRIGACAO_REGULAR)) devidoItem = 0;
+      else {
+        const abat = [it.uf, it.mun, it.cbs].reduce((s, g) => s + (g ? g.vDif + g.vDevTrib : 0), 0);
+        devidoItem = Math.max(0, (base * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 - abat);
+      }
+    } else if (regime === "sn_dentro" && it.sn) devidoItem = (vBCref * (it.sn.pIBSSN + it.sn.pCBSSN)) / 100;
+    else if (regime === "mei") devidoItem = 0;
+    if (devidoItem === null) cred.devidoIndefinido++;
+    else {
+      cred.devido += devidoItem;
+      cred.destacadoConferido += regime === "sn_dentro" && it.sn ? it.sn.vIBSSN + it.sn.vCBSSN : (it.uf?.v || 0) + (it.mun?.v || 0) + (it.cbs?.v || 0);
+    }
     // "Crédito não aproveitado (falta de destaque)": só a COMPRA de fornecedor do regime regular que veio
     // SEM o grupo IBS/CBS. Antes entrava também nota com o grupo certo e imposto zero por lei (CST 410 não
     // incidência, 515 diferimento…) e operação que nem é compra (retorno de comodato, transferência,

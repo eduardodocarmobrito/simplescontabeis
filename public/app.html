@@ -11490,12 +11490,13 @@ async function reformaRadMontar(painel, urlApi){
       <h3 style="margin:0 0 4px;">Compras elegíveis a RAD</h3>
       <p class="subtitle" style="margin:0 0 10px;">Fornecedores com crédito em risco de glosa — onde o adquirente pode recolher a CBS via RAD e assegurar o crédito.</p>
       ${elegiveis.length ? `<table class="data-table">
-        <thead><tr><th>Fornecedor</th><th>Situação</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Crédito destacado</th><th style="text-align:right;">Em risco</th><th style="text-align:right; cursor:help;" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna.">Crédito em jogo</th></tr></thead>
+        <thead><tr><th>Fornecedor</th><th>Situação</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Crédito destacado</th><th style="text-align:right; cursor:help;" title="IBS/CBS que o fornecedor deveria ter destacado nestas notas, pela regra de cada operação no ano da emissão (2026: CBS 0,9% + IBS 0,1%): base de cálculo oficial × alíquotas, com a redução da classificação do produto; zero em operação sem incidência (remessa, transferência, comodato) e para MEI; Simples no DAS pelas alíquotas do Simples declaradas na nota. Embaixo, a diferença para o que foi destacado nos mesmos itens.">Deveria ser destacado</th><th style="text-align:right;">Em risco</th><th style="text-align:right; cursor:help;" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna.">Crédito em jogo</th></tr></thead>
         <tbody>${elegiveis.map(f=>`<tr>
           <td><b>${esc(f.nome)}</b><div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(f.cnpj))}${f.uf?' · '+esc(f.uf):''}</div></td>
           <td style="white-space:nowrap;">${rtChip(RT_STATUS[f.status])}${f.alta?` <span style="color:#d03b3b; font-size:11px;">⛔ ${esc(f.alta)}</span>`:''}</td>
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.valor)}</td>
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.creditoDestacado)}</td>
+          <td style="text-align:right; white-space:nowrap;">${radDevidoHtml(f)}</td>
           <td style="text-align:right; white-space:nowrap; color:${f.risco?'#d03b3b':'inherit'};">${f.risco?rtBRL(f.risco):'—'}</td>
           <td style="text-align:right; white-space:nowrap;">${f.perda2027?rtBRL(f.perda2027):'—'}</td>
         </tr>`).join('')}</tbody>
@@ -11504,6 +11505,25 @@ async function reformaRadMontar(painel, urlApi){
     </div>${radPerspectivaHtml(d)}`;
   radRfbMontar(radEmpresaId, radDe, radAte);
   radResumoApuracao(document.getElementById('radResumoBox'), urlApi, d);
+}
+// Coluna "Deveria ser destacado" da tabela de RAD: valor pela regra de cada operação × o que o fornecedor destacou
+// nos mesmos itens (tolerância de R$ 0,02 por item, a mesma da auditoria).
+function radDevidoHtml(f){
+  const conferidos = (f.itens||0) - (f.itensSemRegraDevido||0);
+  if(f.devidoDestaque==null || conferidos<=0){
+    const motivo = f.regime==='sn_indefinido' ? 'Fornecedor do Simples sem o regime de IBS/CBS na nota: o valor depende da alíquota do Simples dele, que a nota não informa.'
+      : (f.regime==='pf' || f.regime==='desconhecido') ? 'Fornecedor sem regime de IBS/CBS identificado na nota.'
+      : 'Só há operações sem regra para afirmar o valor (devolução ou combustível monofásico).';
+    return `<span class="rt-mut" style="cursor:help;" title="${esc(motivo)}">—</span>`;
+  }
+  const dif = f.devidoDestaque - (f.destacadoConferido||0);
+  const tol = Math.max(0.05, 0.02*conferidos);
+  const comp = dif > tol ? `<span style="color:#d03b3b;">faltaram ${rtBRL(dif)}</span>`
+    : dif < -tol ? `<span style="color:#ec835a;">${rtBRL(-dif)} a mais</span>`
+    : '<span style="color:#0ca30c;">✔ confere</span>';
+  const parcial = f.itensSemRegraDevido ? ` · <span style="cursor:help;" title="${f.itensSemRegraDevido} item(ns) sem regra para afirmar o valor (devolução, monofásico ou Simples sem regime informado) ficaram fora da conta.">parcial</span>` : '';
+  const comoCalc = f.regime==='sn_dentro' ? 'Pelas alíquotas do Simples declaradas na nota (gTribSN).' : f.regime==='mei' ? 'MEI não destaca IBS/CBS.' : 'Base de cálculo oficial × alíquotas do ano da emissão, com a redução da classificação de cada produto.';
+  return `<b style="cursor:help;" title="${esc(comoCalc+' Destacado nos mesmos itens: '+rtBRL(f.destacadoConferido||0)+'.')}">${rtBRL(f.devidoDestaque)}</b><div style="font-size:11px; white-space:nowrap;">${comp}${parcial}</div>`;
 }
 // Quadro de apuração da CBS: Débitos (saídas/vendas) − Créditos saudáveis (entradas/compras) = Saldo a
 // pagar. Puxa também a auditoria de SAÍDAS do cliente. Valores estimados (simulação), não é apuração oficial.
