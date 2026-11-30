@@ -12070,13 +12070,23 @@ function rtTopFornHtml(forn){
     <div class="rt-rank-bar"><div style="width:${(f.perda2027/max*100).toFixed(1)}%;"></div></div>
     <div class="rt-rank-v" title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help;">${rtBRL(f.perda2027)}${f.baseEmJogo2027?`<div class="rt-mut" style="font-size:11px; white-space:nowrap;">sobre ${rtBRL(f.baseEmJogo2027)} em notas</div>`:''}</div></div>`).join('')}</div>`;
 }
+// Embaixo do "Crédito em jogo": a alíquota e sobre quanto das compras ela incide. A base só aparece quando difere das
+// Compras (parte já gera crédito, fica fora da conta ou é imposto fora da base). Antes era uma coluna própria
+// ("Valor das notas em jogo") que repetia a coluna Compras em ~82% das linhas.
+function rtEmJogoSobreHtml(f){
+  if(!f.baseEmJogo2027) return '';
+  const aliq = `${rtPct2(f.aliqEmJogo2027)}${f.aliqEmJogoMedia?' (média)':''}`;
+  if(Math.abs((f.valor||0) - f.baseEmJogo2027) < 0.01) return `<div class="rt-mut" style="font-size:11px; white-space:nowrap;">${aliq} das compras</div>`;
+  const dica = `Base de cálculo do IBS/CBS das notas em jogo: ${rtBRL(f.baseEmJogo2027)} (compras: ${rtBRL(f.valor||0)}). A diferença é o que já gera crédito, o que fica fora da conta (combustível monofásico, devolução, remessa, transferência) ou imposto que não entra na base (ICMS, PIS, Cofins).`;
+  return `<div class="rt-mut" style="font-size:11px; white-space:nowrap; cursor:help;" title="${esc(dica)}">${aliq} de ${rtBRL(f.baseEmJogo2027)}</div>`;
+}
 function rtFornTabelaHtml(forn){
   const t = normalizaTxt(RT_BUSCA_FORN), dig = RT_BUSCA_FORN.replace(/\D/g,'');
   const lista = forn.filter(f=>(!RT_FORN_ST.size || RT_FORN_ST.has(f.status)) && (!t || normalizaTxt(f.nome).includes(t) || (dig && f.cnpj.includes(dig))));
   if(!lista.length) return '<div class="empty-state">Nenhum fornecedor encontrado.</div>';
   const todosMarcados = lista.length && lista.every(f=>RT_SEL_FORN.has(f.cnpj));
   const S = RT_DIRECAO==='saida';
-  return `<table class="data-table rt-tabela"><thead><tr>${S?'':`<th style="width:34px;"><input type="checkbox" id="rtSelTodos" title="Marcar todos os da lista" ${todosMarcados?'checked':''}></th>`}<th>${S?'Destinatário':'Fornecedor'}</th><th>${S?'Tipo':'Regime IBS/CBS'}</th><th class="num">Notas</th><th class="num">${S?'Vendas':'Compras'}</th><th class="num">% com IBS/CBS</th><th>Achados</th><th class="num">${S?'IBS/CBS destacado':'Crédito destacado'}</th>${S?'':`<th class="num" title="Valor das notas deste fornecedor em que o crédito fica em jogo, na base de cálculo do IBS/CBS (fórmula oficial, sem ICMS, PIS e Cofins). Base × alíquota = crédito em jogo." style="cursor:help;">Valor das notas em jogo</th><th class="num" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna." style="cursor:help;">Crédito em jogo</th>`}<th>Score</th></tr></thead><tbody>
+  return `<table class="data-table rt-tabela"><thead><tr>${S?'':`<th style="width:34px;"><input type="checkbox" id="rtSelTodos" title="Marcar todos os da lista" ${todosMarcados?'checked':''}></th>`}<th>${S?'Destinatário':'Fornecedor'}</th><th>${S?'Tipo':'Regime IBS/CBS'}</th><th class="num">Notas</th><th class="num">${S?'Vendas':'Compras'}</th><th class="num">% com IBS/CBS</th><th>Achados</th><th class="num">${S?'IBS/CBS destacado':'Crédito destacado'}</th>${S?'':`<th class="num" title="Crédito de IBS/CBS que deixaria de ser tomado nestas notas, calculado com as alíquotas de 2027 sobre o valor real das notas do período (sem projeção). Aparece quando o fornecedor não destaca o IBS/CBS na nota, é do Simples recolhendo no DAS ou é MEI. Erro de classificação (CST/cClassTrib) aparece no Score, não nesta coluna. Embaixo, a alíquota aplicada e sobre quanto das compras ela incide." style="cursor:help;">Crédito em jogo</th>`}<th>Score</th></tr></thead><tbody>
     ${lista.map(f=>`<tr class="rt-click" data-forn="${esc(f.cnpj)}">
       ${S?'':`<td class="rt-selcel"><input type="checkbox" class="rtSelForn" value="${esc(f.cnpj)}" ${RT_SEL_FORN.has(f.cnpj)?'checked':''}></td>`}
       <td><b>${esc(f.nome)}</b>${(f.emailsNotificacao||[]).length?` <span title="E-mail para notificação: ${esc(f.emailsNotificacao.join(', '))}" style="cursor:help;">✉️</span>`:''}<div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(f.cnpj))} · ${esc(f.uf||'')}</div></td>
@@ -12084,8 +12094,7 @@ function rtFornTabelaHtml(forn){
       <td class="num">${rtNum(f.notas)}</td><td class="num">${rtBRL(f.valor)}</td><td class="num">${f.pctComGrupo}%</td>
       <td style="white-space:nowrap;">${f.alta?`<span style="color:#d03b3b;">⛔ ${f.alta}</span> `:''}${f.media?`<span style="color:#ec835a;">⚠ ${f.media}</span> `:''}${f.baixa?`<span class="rt-mut">• ${f.baixa}</span>`:''}${!f.alta&&!f.media&&!f.baixa?'<span style="color:#0ca30c;">✔</span>':''}</td>
       <td class="num">${rtBRL(f.creditoDestacado)}${f.tipoCredito?`<div class="rt-mut" style="font-size:11px; white-space:nowrap;" title="${f.tipoCredito==='por_dentro'?'Simples Nacional recolhendo IBS/CBS dentro do DAS: o crédito fica limitado ao valor pago no Simples':'Simples Nacional que optou pelo regime regular: IBS/CBS destacado por fora, crédito integral'}">${f.tipoCredito==='por_dentro'?'Simples: por dentro (DAS)':'Simples: por fora (regime regular)'}</div>`:''}${f.risco?`<div style="color:#d03b3b; font-size:11px;">⛔ ${rtBRL(f.risco)} em risco</div>`:''}</td>
-      ${S?'':`<td class="num">${f.baseEmJogo2027?`${rtBRL(f.baseEmJogo2027)}<div class="rt-mut" style="font-size:11px; white-space:nowrap;">× ${rtPct2(f.aliqEmJogo2027)}${f.aliqEmJogoMedia?' (média)':''}</div>`:'—'}</td>
-      <td class="num">${f.perda2027?`<b title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help; border-bottom:1px dotted currentColor;">${rtBRL(f.perda2027)}</b>${f.advertencia2027?` <span title="${esc(f.advertencia2027)}" style="cursor:help; color:#ec835a;">⚠</span>`:''}`:'—'}</td>`}
+      ${S?'':`<td class="num">${f.perda2027?`<b title="${esc('Memória de cálculo'+String.fromCharCode(10)+(f.memoriaTexto||[]).join(String.fromCharCode(10)))}" style="cursor:help; border-bottom:1px dotted currentColor;">${rtBRL(f.perda2027)}</b>${f.advertencia2027?` <span title="${esc(f.advertencia2027)}" style="cursor:help; color:#ec835a;">⚠</span>`:''}${rtEmJogoSobreHtml(f)}`:'—'}</td>`}
       <td style="white-space:nowrap;"><b>${f.score}</b> ${rtChip(RT_STATUS[f.status])}</td>
     </tr>`).join('')}</tbody></table>`;
 }
