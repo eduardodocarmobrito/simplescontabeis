@@ -623,7 +623,11 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     }
     const refAno = aliq && regime !== "pf" ? (vBCref * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 : 0;
     const perda = Math.max(0, refAno - aprov);
-    if (regime === "regular" || regime === "sn_regular") cred.perdaErro += perda;
+    // "Crédito não aproveitado (falta de destaque)": só a COMPRA de fornecedor do regime regular que veio
+    // SEM o grupo IBS/CBS. Antes entrava também nota com o grupo certo e imposto zero por lei (CST 410 não
+    // incidência, 515 diferimento…) e operação que nem é compra (retorno de comodato, transferência,
+    // remessa).
+    if (regime === "regular" || regime === "sn_regular") { if (!it.temIBSCBS && !foraCredito27) cred.perdaErro += perda; }
     else cred.perdaEstrutural += perda;
     const novos = achados.slice(antes).filter((a) => a.severidade === "alta" || a.severidade === "media");
     if (!novos.length) itensConformes++;
