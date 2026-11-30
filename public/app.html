@@ -11507,8 +11507,8 @@ async function reformaRadMontar(painel, urlApi){
   radResumoApuracao(document.getElementById('radResumoBox'), urlApi, d);
 }
 // Coluna "Deveria ser destacado" da tabela de RAD: valor pela regra de cada operação × o que o fornecedor destacou.
-// A conferência é item a item (cada tributo arredondado em centavos, 1 centavo de folga): "confere" só quando nenhum
-// item diverge — somar folga por item engolia erro real em notas de itens pequenos.
+// A conferência é item a item e tributo a tributo, no centavo: "confere" só quando nenhum item diverge, e os itens
+// contados explicam toda a diferença — somar folga por item engolia erro real em notas de itens pequenos.
 function radDevidoHtml(f){
   const conferidos = (f.itens||0) - (f.itensSemRegraDevido||0);
   if(f.devidoDestaque==null || conferidos<=0){
@@ -11520,7 +11520,7 @@ function radDevidoHtml(f){
   const dif = Math.round((f.devidoDestaque - (f.destacadoTotal||0))*100)/100;
   const n = f.itensDivergentes||0;
   const itensTxt = `${n} ${n===1?'item':'itens'}`;
-  const comp = !n ? `<span style="color:#0ca30c;">✔ confere${Math.abs(dif)>=0.01?` · ${rtBRL(Math.abs(dif))} de arredondamento`:''}</span>`
+  const comp = !n ? '<span style="color:#0ca30c;">✔ confere</span>'
     : dif > 0 ? `<span style="color:#d03b3b;">faltaram ${rtBRL(dif)} · ${itensTxt}</span>`
     : dif < 0 ? `<span style="color:#ec835a;">${rtBRL(-dif)} a mais · ${itensTxt}</span>`
     : `<span style="color:#ec835a;">${itensTxt} com valor diferente</span>`;

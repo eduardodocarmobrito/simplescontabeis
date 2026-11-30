@@ -630,7 +630,8 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // nota sem o grupo é anterior à obrigação (03/08/2026). Simples no DAS: base × alíquotas do Simples declaradas no
     // gTribSN. MEI: zero. Devolução, monofásico e fornecedor sem regime de IBS/CBS identificado: não dá para afirmar.
     // Cada tributo (IBS UF, IBS Mun, CBS) arredondado em centavos, como o fornecedor tem de emitir: assim a nota certa
-    // bate no centavo e a conferência é item a item (1 centavo de folga por arredondamento/truncamento).
+    // bate no centavo. A conferência é item a item e tributo a tributo, sem folga: os itens contados como divergentes
+    // explicam toda a diferença mostrada na tela (com folga de 1 centavo, base errada em item pequeno sumia da contagem).
     const tributo = (base: number, p: number, pRed: number, g: GrupoTrib | null) => Math.max(0, r2((base * p * (1 - pRed / 100)) / 100 - (g ? g.vDif + g.vDevTrib : 0)));
     // [IBS UF, IBS Mun, CBS]: o que deveria ser destacado e o que foi, tributo a tributo.
     let devidoTrib: number[] | null = null;
@@ -652,7 +653,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     else {
       cred.devido += devidoTrib[0] + devidoTrib[1] + devidoTrib[2];
       cred.destacadoConferido += destacadoItem;
-      if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.015)) cred.itensDivergentes++;
+      if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.005)) cred.itensDivergentes++;
     }
     // "Crédito não aproveitado (falta de destaque)": só a COMPRA de fornecedor do regime regular que veio
     // SEM o grupo IBS/CBS. Antes entrava também nota com o grupo certo e imposto zero por lei (CST 410 não
