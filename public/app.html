@@ -11506,8 +11506,9 @@ async function reformaRadMontar(painel, urlApi){
   radRfbMontar(radEmpresaId, radDe, radAte);
   radResumoApuracao(document.getElementById('radResumoBox'), urlApi, d);
 }
-// Coluna "Deveria ser destacado" da tabela de RAD: valor pela regra de cada operação × o que o fornecedor destacou
-// nos mesmos itens (tolerância de R$ 0,02 por item, a mesma da auditoria).
+// Coluna "Deveria ser destacado" da tabela de RAD: valor pela regra de cada operação × o que o fornecedor destacou.
+// A conferência é item a item (cada tributo arredondado em centavos, 1 centavo de folga): "confere" só quando nenhum
+// item diverge — somar folga por item engolia erro real em notas de itens pequenos.
 function radDevidoHtml(f){
   const conferidos = (f.itens||0) - (f.itensSemRegraDevido||0);
   if(f.devidoDestaque==null || conferidos<=0){
@@ -11516,14 +11517,16 @@ function radDevidoHtml(f){
       : 'Só há operações sem regra para afirmar o valor (devolução ou combustível monofásico).';
     return `<span class="rt-mut" style="cursor:help;" title="${esc(motivo)}">—</span>`;
   }
-  const dif = f.devidoDestaque - (f.destacadoConferido||0);
-  const tol = Math.max(0.05, 0.02*conferidos);
-  const comp = dif > tol ? `<span style="color:#d03b3b;">faltaram ${rtBRL(dif)}</span>`
-    : dif < -tol ? `<span style="color:#ec835a;">${rtBRL(-dif)} a mais</span>`
-    : '<span style="color:#0ca30c;">✔ confere</span>';
-  const parcial = f.itensSemRegraDevido ? ` · <span style="cursor:help;" title="${f.itensSemRegraDevido} item(ns) sem regra para afirmar o valor (devolução, monofásico ou Simples sem regime informado) ficaram fora da conta.">parcial</span>` : '';
-  const comoCalc = f.regime==='sn_dentro' ? 'Pelas alíquotas do Simples declaradas na nota (gTribSN).' : f.regime==='mei' ? 'MEI não destaca IBS/CBS.' : 'Base de cálculo oficial × alíquotas do ano da emissão, com a redução da classificação de cada produto.';
-  return `<b style="cursor:help;" title="${esc(comoCalc+' Destacado nos mesmos itens: '+rtBRL(f.destacadoConferido||0)+'.')}">${rtBRL(f.devidoDestaque)}</b><div style="font-size:11px; white-space:nowrap;">${comp}${parcial}</div>`;
+  const dif = Math.round((f.devidoDestaque - (f.destacadoTotal||0))*100)/100;
+  const n = f.itensDivergentes||0;
+  const itensTxt = `${n} ${n===1?'item':'itens'}`;
+  const comp = !n ? `<span style="color:#0ca30c;">✔ confere${Math.abs(dif)>=0.01?` · ${rtBRL(Math.abs(dif))} de arredondamento`:''}</span>`
+    : dif > 0 ? `<span style="color:#d03b3b;">faltaram ${rtBRL(dif)} · ${itensTxt}</span>`
+    : dif < 0 ? `<span style="color:#ec835a;">${rtBRL(-dif)} a mais · ${itensTxt}</span>`
+    : `<span style="color:#ec835a;">${itensTxt} com valor diferente</span>`;
+  const parcial = f.itensSemRegraDevido ? ` · <span style="cursor:help;" title="${f.itensSemRegraDevido} item(ns) sem regra para afirmar o valor (devolução, monofásico ou Simples sem regime informado): entram pelo valor destacado.">parcial</span>` : '';
+  const comoCalc = f.regime==='sn_dentro' ? 'Pelas alíquotas do Simples declaradas na nota (gTribSN).' : f.regime==='mei' ? 'MEI não destaca IBS/CBS.' : 'Base de cálculo oficial × alíquotas do ano da emissão, com a redução da classificação de cada produto, cada tributo arredondado em centavos.';
+  return `<b style="cursor:help;" title="${esc(comoCalc+' Destacado pelo fornecedor (todos os itens, inclusive o valor em risco): '+rtBRL(f.destacadoTotal||0)+'.')}">${rtBRL(f.devidoDestaque)}</b><div style="font-size:11px; white-space:nowrap;">${comp}${parcial}</div>`;
 }
 // Quadro de apuração da CBS: Débitos (saídas/vendas) − Créditos saudáveis (entradas/compras) = Saldo a
 // pagar. Puxa também a auditoria de SAÍDAS do cliente. Valores estimados (simulação), não é apuração oficial.
@@ -11532,7 +11535,7 @@ async function radResumoApuracao(box, urlApi, dEntradas){
   const fe = (dEntradas && dEntradas.fornecedores) || [];
   const creditoEntradas = fe.reduce((s,f)=>s+(f.creditoDestacado||0),0);
   const riscoEntradas = fe.reduce((s,f)=>s+(f.risco||0),0);
-  const saudaveis = Math.max(0, creditoEntradas - riscoEntradas);
+  const saudaveis = creditoEntradas; // creditoDestacado das entradas já vem sem o valor em risco (o servidor separa os dois)
   const kE = (dEntradas && dEntradas.kpis) || {};
   const perdaErro = kE.perdaErro || 0;              // crédito perdido por falta de destaque / erro na nota
   const resumosSemItens = kE.resumosSemItens || 0;  // notas que chegaram incompletas (sem itens)
@@ -11551,8 +11554,8 @@ async function radResumoApuracao(box, urlApi, dEntradas){
     <p class="subtitle" style="margin:0 0 10px;">O que você <b>deve</b> pelas vendas (saídas), menos o <b>crédito saudável</b> das compras (entradas), dá o <b>saldo a pagar</b>. Valores no padrão de <b>2026 (CBS em teste, 0,9%)</b> — em 2027, na alíquota cheia, esses números ficam bem maiores. Não é apuração oficial.</p>
     <div class="rt-kpis">
       ${tile('Débitos por saídas (vendas)', rtBRL(debito), notasSaida?`${rtNum(notasSaida)} nota(s) de venda`:(erroSaida?'sem auditoria de saídas':'sem notas de venda'), '#d03b3b')}
-      ${tile('Créditos saudáveis (entradas)', '− '+rtBRL(saudaveis), 'crédito seguro das compras', '#1f6e43')}
-      ${tile(saldo>=0?'Saldo a pagar (estimado)':'Saldo credor (estimado)', rtBRL(Math.abs(saldo)), saldo>=0?'CBS a recolher no período':'crédito a aproveitar depois', saldo>=0?'var(--accent-deep)':'#1f6e43')}
+      ${tile('(−) Créditos saudáveis (entradas)', rtBRL(saudaveis), 'crédito seguro das compras — abate do débito', '#1f6e43')}
+      ${tile(saldo>=0?'(=) Saldo a pagar (estimado)':'(=) Saldo credor (estimado)', rtBRL(Math.abs(saldo)), saldo>=0?'CBS a recolher no período':'crédito a aproveitar depois', saldo>=0?'var(--accent-deep)':'#1f6e43')}
       ${riscoEntradas>0?tile('Crédito em risco — RAD recupera', rtBRL(riscoEntradas), 'recolhendo a CBS via RAD você garante', '#c9a227'):''}
       ${(perdaErro>0||resumosSemItens>0)?tile('Crédito não aproveitado (falta de destaque)', rtBRL(perdaErro), (resumosSemItens>0?`${rtNum(resumosSemItens)} nota(s) incompleta(s) · `:'')+'notas sem IBS/CBS destacado ou com erro — corrigível pelo fornecedor', '#d08a1b'):''}
     </div>
