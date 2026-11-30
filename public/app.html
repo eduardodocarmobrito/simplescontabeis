@@ -9102,7 +9102,7 @@ async function renderNfseEmitir(){
       document.getElementById('btnSalvarNfse').textContent = 'Salvar como rascunho';
     }catch(e){
       resultado.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Rejeitada pelo Sistema Nacional NFS-e</span>${nfseErroHtml(e.message)}</div>`;
-      toast(e.message,'err');
+      toast(nfseErroCurto(e.message),'err');
     }
   });
 }
@@ -14960,7 +14960,7 @@ async function renderMinhaNfseEmitir(){
       document.getElementById('btnSalvarMinhaNfse').textContent = 'Salvar como rascunho';
     }catch(e){
       resultado.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Rejeitada pelo Sistema Nacional NFS-e</span>${nfseErroHtml(e.message)}</div>`;
-      toast(e.message,'err');
+      toast(nfseErroCurto(e.message),'err');
     }
   });
 }
@@ -23251,9 +23251,11 @@ function nfseErroAmigavel(m){
   if(/E0160|opSimpNac/i.test(m))
     return { titulo:'Divergência na opção do Simples Nacional', texto:'Confira o checkbox "Optante pelo Simples Nacional" em NFS-e › Configuração contra a situação real da empresa na Receita.' };
   if(/403 - Forbidden|Access is denied/i.test(m))
-    return { titulo:'Certificado digital recusado pelo Sistema Nacional', texto:'O governo recusou o certificado desta empresa — quase sempre é certificado vencido ou revogado. Confira a validade e envie o certificado novo em NFS-e › Empresas (ou NFS-e › Configuração).' };
-  if(/certificate has expired|certificado.*venc/i.test(m))
-    return { titulo:'Certificado digital vencido', texto:'Envie um certificado digital válido em NFS-e › Configuração.' };
+    return { titulo:'Certificado digital vencido ou recusado', texto:'Envie o certificado novo da empresa em NFS-e › Empresas (ou NFS-e › Configuração) e emita de novo.' };
+  if(/certificate has expired|certificado.*venc/i.test(m)){
+    const d=(m.match(/venceu em (\d{2}\/\d{2}\/\d{4})/)||[])[1];
+    return { titulo:'Certificado digital vencido'+(d?' em '+d:''), texto:'Envie o certificado novo da empresa em NFS-e › Empresas (ou NFS-e › Configuração) e emita de novo.' };
+  }
   if(/unable to verify|self[- ]signed|SSL|TLS|handshake/i.test(m))
     return { titulo:'Problema de comunicação com o certificado digital', texto:'Reenvie o certificado em NFS-e › Configuração. Se continuar falhando, fale com o suporte.' };
   if(/tempo esgotado|timeout|ECONNRESET|fetch failed|ECONNREFUSED/i.test(m))
@@ -23266,7 +23268,19 @@ function nfseErroAmigavel(m){
 }
 function nfseErroHtml(m){
   const a = nfseErroAmigavel(m);
-  return `<span class="tag warn">⚠ ${esc(a.titulo)}</span><div style="margin:4px 0;">${esc(a.texto)}</div><span class="mut" style="font-size:11.5px;">Mensagem oficial: ${esc(m)}</span>`;
+  return `<span class="tag warn">⚠ ${esc(a.titulo)}</span><div style="margin:4px 0;">${esc(a.texto)}</div>${/certificado digital desta empresa venceu/i.test(String(m||''))?'':`<span class="mut" style="font-size:11.5px;">Mensagem oficial: ${esc(nfseErroResumo(m))}</span>`}`;
+}
+// Quando o governo devolve uma página HTML inteira (ex.: "403 - Forbidden"), mostra só o título dela.
+function nfseErroResumo(m){
+  m = String(m||'');
+  if(!/<!DOCTYPE|<html/i.test(m)) return m;
+  const t = (m.match(/<title>([^<]*)<\/title>/i)||m.match(/<h2>([^<]*)<\/h2>/i)||[])[1];
+  return (t||'o governo devolveu uma página de erro sem detalhes').trim();
+}
+// Texto curto pro aviso rápido (toast): o título amigável quando o erro é conhecido ou veio em HTML.
+function nfseErroCurto(m){
+  const a = nfseErroAmigavel(m);
+  return a.titulo !== 'Erro na emissão' ? a.titulo : nfseErroResumo(m);
 }
 function obrPassaFiltro(l, campo, v){
   if(!v) return true;
