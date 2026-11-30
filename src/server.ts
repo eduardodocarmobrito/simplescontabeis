@@ -13606,13 +13606,13 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     ms.ibs += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0), 0);
     ms.cbs += nt.itens.reduce((a, i) => a + (i.cbs?.v || 0), 0);
     mesMap.set(mk, ms);
-    const f = fornMap.get(parte.cnpj) || { cnpj: parte.cnpj, nome: parte.nome, uf: parte.uf, regime: regimeParte, notas: 0, notasComGrupo: 0, itens: 0, itensConformes: 0, valor: 0, alta: 0, media: 0, baixa: 0, creditoDestacado: 0, risco: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, memoria: new Map<string, any>(), regras: new Set<string>(), ultimaEmissao: "", ultimaNotaDocId: null as number | null, ultimaNotaNumero: "", ultimaNotaSerie: "", ultimaNotaValor: 0 };
+    const f = fornMap.get(parte.cnpj) || { cnpj: parte.cnpj, nome: parte.nome, uf: parte.uf, regime: regimeParte, notas: 0, notasComGrupo: 0, itens: 0, itensConformes: 0, valor: 0, alta: 0, media: 0, baixa: 0, creditoDestacado: 0, risco: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, memoria: new Map<string, any>(), regras: new Set<string>(), ultimaEmissao: "", ultimaNotaDocId: null as number | null, ultimaNotaNumero: "", ultimaNotaSerie: "", ultimaNotaValor: 0 };
     f.notas++; f.itens += nt.itens.length; f.itensConformes += r.itensConformes; f.valor += valor;
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
     if (saida) f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); // IBS/CBS destacado nas vendas
     else { f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
       f.devido += r.credito.devido; f.destacadoConferido += r.credito.destacadoConferido; f.destacadoSemRegra += r.credito.destacadoSemRegra;
-      f.devidoIndefinido += r.credito.devidoIndefinido; f.itensDivergentes += r.credito.itensDivergentes;
+      f.devidoIndefinido += r.credito.devidoIndefinido; f.itensDivergentes += r.credito.itensDivergentes; f.itensArredondamento += r.credito.itensArredondamento;
       for (const l of r.memoria2027) {
         const k = `${l.situacao}|${l.aliq.toFixed(4)}|${l.reducao}`;
         const m = f.memoria.get(k) || { situacao: l.situacao, reducao: l.reducao, aliq: l.aliq, base: 0, ref: 0, aprov: 0, itens: 0 };
@@ -13692,7 +13692,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
       // lados, pra coluna ficar comparável com o total destacado; a conferência é item a item (itensDivergentes).
       devidoDestaque: saida ? null : r2(f.devido + f.destacadoSemRegra), destacadoTotal: saida ? null : r2(f.destacadoConferido + f.destacadoSemRegra),
-      itensSemRegraDevido: saida ? 0 : f.devidoIndefinido, itensDivergentes: saida ? 0 : f.itensDivergentes,
+      itensSemRegraDevido: saida ? 0 : f.devidoIndefinido, itensDivergentes: saida ? 0 : f.itensDivergentes, itensArredondamento: saida ? 0 : f.itensArredondamento,
       // percentual da base que fica em jogo: a alíquota cheia de 2027 quando nada é aproveitado; "média" quando mistura alíquotas ou crédito parcial (Simples no DAS)
       aliqEmJogo2027: baseEmJogo2027 > 0 ? Math.round((perda2027 / baseEmJogo2027) * 10000) / 100 : null,
       aliqEmJogoMedia: linhasEmJogo.length > 1 || linhasEmJogo.some((m: any) => m.aprov > 0.005),

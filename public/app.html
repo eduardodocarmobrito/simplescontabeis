@@ -11518,9 +11518,10 @@ function radDevidoHtml(f){
     return `<span class="rt-mut" style="cursor:help;" title="${esc(motivo)}">—</span>`;
   }
   const dif = Math.round((f.devidoDestaque - (f.destacadoTotal||0))*100)/100;
-  const n = f.itensDivergentes||0;
+  const n = f.itensDivergentes||0, nArr = f.itensArredondamento||0;
   const itensTxt = `${n} ${n===1?'item':'itens'}`;
   const comp = !n ? '<span style="color:#0ca30c;">✔ confere</span>'
+    : nArr === n ? `<span class="rt-mut" style="cursor:help;" title="Mesma base e mesma alíquota: a diferença é só a forma de arredondar o centavo (o fornecedor trunca, ou arredonda o meio centavo para o outro lado). Não é erro de cálculo.">${dif?`${rtBRL(Math.abs(dif))} ${dif>0?'a menos':'a mais'} `:''}(arredondamento) · ${itensTxt}</span>`
     : dif > 0 ? `<span style="color:#d03b3b;">faltaram ${rtBRL(dif)} · ${itensTxt}</span>`
     : dif < 0 ? `<span style="color:#ec835a;">${rtBRL(-dif)} a mais · ${itensTxt}</span>`
     : `<span style="color:#ec835a;">${itensTxt} com valor diferente</span>`;

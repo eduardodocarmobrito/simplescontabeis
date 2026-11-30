@@ -324,7 +324,7 @@ export interface ResultadoNota {
   nota: NotaRT; regime: RegimeFornecedor; achados: Achado[];
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number };
   // Memória de cálculo do crédito 2027 (uma linha por item) — somada por fornecedor na tela/relatório.
   memoria2027: LinhaMemoria2027[];
   itensConformes: number;
@@ -371,7 +371,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0 };
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
   const add = (a: Achado) => achados.push(a);
@@ -632,28 +632,36 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // Cada tributo (IBS UF, IBS Mun, CBS) arredondado em centavos, como o fornecedor tem de emitir: assim a nota certa
     // bate no centavo. A conferência é item a item e tributo a tributo, sem folga: os itens contados como divergentes
     // explicam toda a diferença mostrada na tela (com folga de 1 centavo, base errada em item pequeno sumia da contagem).
-    const tributo = (base: number, p: number, pRed: number, g: GrupoTrib | null) => Math.max(0, r2((base * p * (1 - pRed / 100)) / 100 - (g ? g.vDif + g.vDevTrib : 0)));
-    // [IBS UF, IBS Mun, CBS]: o que deveria ser destacado e o que foi, tributo a tributo.
-    let devidoTrib: number[] | null = null;
+    // Item com a MESMA base e cada tributo a menos de 1 centavo do valor exato é só arredondamento do fornecedor
+    // (trunca, ou leva o meio centavo para baixo/par): conta à parte, para a tela não tratar como erro de cálculo.
+    const exato = (base: number, p: number, pRed: number, g: GrupoTrib | null) => Math.max(0, (base * p * (1 - pRed / 100)) / 100 - (g ? g.vDif + g.vDevTrib : 0));
+    // [IBS UF, IBS Mun, CBS]: valor exato pela regra (sem arredondar) e o que foi destacado, tributo a tributo.
+    let exatoTrib: number[] | null = null;
     let destTrib = [it.uf?.v || 0, it.mun?.v || 0, it.cbs?.v || 0];
+    let mesmaBase = true;
     if (regime === "regular" || regime === "sn_regular") {
       const base = it.baseFormula > 0 ? it.baseFormula : vBCref;
       const pCBSano = aliq ? aliq.pCBS ?? CBS_2027_ESTIMADA : 0;
-      if (nota.finNFe === 4 || it.combustivelMono || it.temMono || /^62/.test(it.cst || "") || !aliq) devidoTrib = null;
+      mesmaBase = Math.abs(it.vBC - base) < 0.01;
+      if (nota.finNFe === 4 || it.combustivelMono || it.temMono || /^62/.test(it.cst || "") || !aliq) exatoTrib = null;
       // CST 410 (sem incidência): certo só fora de venda ou para não contribuinte; numa venda deveria ser a alíquota cheia
-      else if (cls && cls.cst === "410") devidoTrib = CFOP_VENDA.test(it.cfop) && !CCLASSTRIB_NAO_CONTRIBUINTE.has(cls.cClassTrib) ? [tributo(base, aliq.pIBSUF, 0, null), tributo(base, aliq.pIBSMun, 0, null), tributo(base, pCBSano, 0, null)] : [0, 0, 0];
-      else if (CFOP_NAO_ONEROSO.test(it.cfop) || cls?.indTribRegular || (!it.temIBSCBS && nota.dhEmi < INICIO_OBRIGACAO_REGULAR)) devidoTrib = [0, 0, 0];
-      else devidoTrib = [tributo(base, aliq.pIBSUF, pRedIBS, it.uf), tributo(base, aliq.pIBSMun, pRedIBS, it.mun), tributo(base, pCBSano, pRedCBS, it.cbs)];
+      else if (cls && cls.cst === "410") exatoTrib = CFOP_VENDA.test(it.cfop) && !CCLASSTRIB_NAO_CONTRIBUINTE.has(cls.cClassTrib) ? [exato(base, aliq.pIBSUF, 0, null), exato(base, aliq.pIBSMun, 0, null), exato(base, pCBSano, 0, null)] : [0, 0, 0];
+      else if (CFOP_NAO_ONEROSO.test(it.cfop) || cls?.indTribRegular || (!it.temIBSCBS && nota.dhEmi < INICIO_OBRIGACAO_REGULAR)) exatoTrib = [0, 0, 0];
+      else exatoTrib = [exato(base, aliq.pIBSUF, pRedIBS, it.uf), exato(base, aliq.pIBSMun, pRedIBS, it.mun), exato(base, pCBSano, pRedCBS, it.cbs)];
     } else if (regime === "sn_dentro" && it.sn) {
-      devidoTrib = [r2((vBCref * it.sn.pIBSSN) / 100), 0, r2((vBCref * it.sn.pCBSSN) / 100)];
+      exatoTrib = [(vBCref * it.sn.pIBSSN) / 100, 0, (vBCref * it.sn.pCBSSN) / 100];
       destTrib = [it.sn.vIBSSN, 0, it.sn.vCBSSN];
-    } else if (regime === "mei") devidoTrib = [0, 0, 0];
+    } else if (regime === "mei") exatoTrib = [0, 0, 0];
     const destacadoItem = destTrib[0] + destTrib[1] + destTrib[2];
-    if (devidoTrib === null) { cred.devidoIndefinido++; cred.destacadoSemRegra += destacadoItem; }
+    if (exatoTrib === null) { cred.devidoIndefinido++; cred.destacadoSemRegra += destacadoItem; }
     else {
+      const devidoTrib = exatoTrib.map(r2);
       cred.devido += devidoTrib[0] + devidoTrib[1] + devidoTrib[2];
       cred.destacadoConferido += destacadoItem;
-      if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.005)) cred.itensDivergentes++;
+      if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.005)) {
+        cred.itensDivergentes++;
+        if (mesmaBase && exatoTrib.every((e, k) => Math.abs(destTrib[k] - e) < 0.01 - 1e-6)) cred.itensArredondamento++;
+      }
     }
     // "Crédito não aproveitado (falta de destaque)": só a COMPRA de fornecedor do regime regular que veio
     // SEM o grupo IBS/CBS. Antes entrava também nota com o grupo certo e imposto zero por lei (CST 410 não
