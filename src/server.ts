@@ -21735,6 +21735,12 @@ async function nfseTransmitirEmissao(emissaoId: number, empresaId: number, model
   } catch (e: any) {
     return falhaValidacao(e.message);
   }
+  // Certificado vencido: o Sistema Nacional recusa a conexão com uma página "403 - Forbidden" em HTML,
+  // sem dizer o motivo — avisa aqui, antes de transmitir, com a data do vencimento.
+  if (cert.validadeAte && new Date(cert.validadeAte).getTime() < Date.now()) {
+    const caminho = contexto === "cliente" ? "NFS-e › Configuração" : "NFS-e › Empresas";
+    return falhaValidacao(`O certificado digital desta empresa venceu em ${new Date(cert.validadeAte).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" })}. Envie o certificado novo em ${caminho} e emita de novo.`);
+  }
   if (!cnpjPrestador) return falhaValidacao("Esta empresa não tem CNPJ cadastrado — preencha em Empresas antes de emitir.");
   const empresaContato = sqlite.prepare(`SELECT telefone, email FROM empresas WHERE id = ?`).get(empresaId) as any;
 

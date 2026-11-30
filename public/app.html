@@ -23250,6 +23250,8 @@ function nfseErroAmigavel(m){
     return { titulo:'Regime de apuração do Simples não informado', texto:'Confira o campo "Regime de apuração" em NFS-e › Configuração.' };
   if(/E0160|opSimpNac/i.test(m))
     return { titulo:'Divergência na opção do Simples Nacional', texto:'Confira o checkbox "Optante pelo Simples Nacional" em NFS-e › Configuração contra a situação real da empresa na Receita.' };
+  if(/403 - Forbidden|Access is denied/i.test(m))
+    return { titulo:'Certificado digital recusado pelo Sistema Nacional', texto:'O governo recusou o certificado desta empresa — quase sempre é certificado vencido ou revogado. Confira a validade e envie o certificado novo em NFS-e › Empresas (ou NFS-e › Configuração).' };
   if(/certificate has expired|certificado.*venc/i.test(m))
     return { titulo:'Certificado digital vencido', texto:'Envie um certificado digital válido em NFS-e › Configuração.' };
   if(/unable to verify|self[- ]signed|SSL|TLS|handshake/i.test(m))
