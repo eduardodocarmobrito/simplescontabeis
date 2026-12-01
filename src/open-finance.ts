@@ -155,14 +155,80 @@ export class MockProvider implements OpenFinanceProvider {
 export function pluggyConfigurado(): boolean {
   return !!(process.env.PLUGGY_CLIENT_ID && process.env.PLUGGY_CLIENT_SECRET);
 }
+// ---- Cliente da API da Pluggy (https://api.pluggy.ai) ----
+// Fluxo real: (1) o servidor troca clientId/clientSecret por uma apiKey (vale 2 h — guardada em memória);
+// (2) gera um Connect Token por empresa; (3) a tela abre o widget Pluggy Connect com esse token e o usuário
+// autoriza no banco; (4) o widget devolve o ITEM (a conexão) e o servidor lê as contas e os lançamentos.
+const PLUGGY_API = "https://api.pluggy.ai";
+let pluggyKeyCache: { key: string; ate: number } | null = null;
+async function pluggyApiKey(): Promise<string> {
+  if (pluggyKeyCache && Date.now() < pluggyKeyCache.ate) return pluggyKeyCache.key;
+  const r = await fetch(`${PLUGGY_API}/auth`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clientId: process.env.PLUGGY_CLIENT_ID, clientSecret: process.env.PLUGGY_CLIENT_SECRET }), signal: AbortSignal.timeout(20_000) });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || !j.apiKey) throw new Error(`Pluggy recusou a chave (HTTP ${r.status}): ${j.message || "confira PLUGGY_CLIENT_ID/PLUGGY_CLIENT_SECRET"}`);
+  pluggyKeyCache = { key: j.apiKey, ate: Date.now() + 100 * 60_000 };
+  return j.apiKey;
+}
+async function pluggy(metodo: string, caminho: string, corpo?: any): Promise<any> {
+  const r = await fetch(`${PLUGGY_API}${caminho}`, { method: metodo, headers: { "X-API-KEY": await pluggyApiKey(), "Content-Type": "application/json" }, body: corpo ? JSON.stringify(corpo) : undefined, signal: AbortSignal.timeout(30_000) });
+  if (r.status === 401 || r.status === 403) pluggyKeyCache = null;
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Pluggy ${metodo} ${caminho.split("?")[0]} respondeu HTTP ${r.status}: ${j.message || j.codeDescription || "erro"}`);
+  return j;
+}
+// Enquanto a aplicação na Pluggy for de desenvolvimento/trial, só existem os bancos de TESTE dela.
+export function pluggyIncluiSandbox(): boolean { return process.env.PLUGGY_SANDBOX === "1"; }
+export async function pluggyConnectToken(clientUserId: string, itemId?: string): Promise<string> {
+  const j = await pluggy("POST", "/connect_token", { clientUserId, ...(itemId ? { itemId } : {}) });
+  if (!j.accessToken) throw new Error("A Pluggy não devolveu o token de conexão.");
+  return j.accessToken;
+}
+export interface PluggyItemInfo { itemId: string; status: string; banco: string; bankId: string; validadeAte: string | null; contas: OFContaBancaria[] }
+// Lê a conexão (item) recém-autorizada e as contas bancárias dela (cartão de crédito fica de fora).
+export async function pluggyLerItem(itemId: string): Promise<PluggyItemInfo> {
+  const item = await pluggy("GET", `/items/${encodeURIComponent(itemId)}`);
+  const acc = await pluggy("GET", `/accounts?itemId=${encodeURIComponent(itemId)}`);
+  const banco = String(item.connector?.name || "Banco");
+  const contas: OFContaBancaria[] = (acc.results || []).filter((a: any) => a.type === "BANK").map((a: any) => {
+    // bankData.transferNumber costuma vir "COMPE/AGÊNCIA/CONTA" (ex.: "133/0001/96176-4").
+    const tn = String(a.bankData?.transferNumber || "").split("/").map((x: string) => x.trim());
+    const bankId = (tn.length >= 3 ? tn[0] : "").replace(/\D/g, "").padStart(3, "0");
+    const numero = tn.length >= 3 ? `${tn[1]}/${tn.slice(2).join("/")}` : String(a.number || a.name || a.id);
+    return { idExterno: String(a.id), banco, bankId: bankId === "000" ? "" : bankId, numero, tipo: a.subtype === "SAVINGS_ACCOUNT" ? "SAVINGS" as const : "CHECKING" as const };
+  });
+  return { itemId: String(item.id), status: String(item.status || ""), banco, bankId: contas[0]?.bankId || "", validadeAte: item.consentExpiresAt ? String(item.consentExpiresAt).slice(0, 10) : null, contas };
+}
+export async function pluggyApagarItem(itemId: string): Promise<void> { await pluggy("DELETE", `/items/${encodeURIComponent(itemId)}`); }
+export async function pluggyConectores(filtro = ""): Promise<{ id: number; nome: string; tipo: string; openFinance: boolean }[]> {
+  const j = await pluggy("GET", `/connectors?${pluggyIncluiSandbox() ? "sandbox=true&" : ""}${filtro ? "name=" + encodeURIComponent(filtro) : ""}`);
+  return (j.results || []).map((c: any) => ({ id: c.id, nome: c.name, tipo: c.type, openFinance: !!c.isOpenFinance }));
+}
 export class PluggyProvider implements OpenFinanceProvider {
   nome = "Pluggy (Open Finance)";
   modo = "producao" as const;
+  // Na Pluggy o consentimento nasce no widget (Pluggy Connect), não numa chamada do servidor — ver pluggyConnectToken/pluggyLerItem.
   async criarConsentimento(): Promise<OFConsentimento> {
-    throw new Error("Integração Pluggy ainda não finalizada: configure PLUGGY_CLIENT_ID/PLUGGY_CLIENT_SECRET e conclua o fluxo de Connect Token + Item. Enquanto isso, use o modo Sandbox.");
+    throw new Error("Com a Pluggy, a conta é conectada pela janela de autorização do banco (botão \"Conectar conta\").");
   }
-  async listarTransacoes(): Promise<OfxTransacao[]> {
-    throw new Error("Integração Pluggy ainda não finalizada. Use o modo Sandbox.");
+  async listarTransacoes(args: { empresaId: number; conta: OFContaBancaria; dataDe: string; dataAte: string }): Promise<OfxTransacao[]> {
+    const out: OfxTransacao[] = [];
+    // GET /v2/transactions (paginação por cursor): a resposta traz "next" = query string pronta da próxima página.
+    let query = `?accountId=${encodeURIComponent(args.conta.idExterno)}&dateFrom=${args.dataDe}&dateTo=${args.dataAte}`;
+    for (let pagina = 1; pagina <= 60 && query; pagina++) {
+      const j = await pluggy("GET", `/v2/transactions${query}`);
+      for (const t of j.results || []) {
+        // A data vem em UTC com hora; o extrato é no horário de Brasília (senão o lançamento das 23h cai no dia seguinte).
+        const bruta = String(t.date || "");
+        const data = /T/.test(bruta) ? new Date(new Date(bruta).getTime() - 3 * 3600_000).toISOString().slice(0, 10) : bruta.slice(0, 10);
+        if (!data || data < args.dataDe || data > args.dataAte) continue;
+        const v = Number(t.amount) || 0;
+        const debito = v !== 0 ? v < 0 : String(t.type || "").toUpperCase() === "DEBIT";
+        out.push({ fitid: String(t.id), data, valor: debito ? -Math.abs(v) : Math.abs(v), descricao: String(t.description || t.descriptionRaw || "").trim(), tipoOfx: debito ? "DEBIT" : "CREDIT" });
+      }
+      const next = j.next ? String(j.next) : "";
+      query = next ? (next.startsWith("?") ? next : "?" + next.replace(/^.*\?/, "")) : "";
+    }
+    return out;
   }
 }
 

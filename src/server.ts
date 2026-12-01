@@ -9052,12 +9052,13 @@ async function ofConectarEmpresa(empresaId: number, escritorioId: number, bancoI
   return { conexaoId, modo: provider.modo, provedor: provider.nome };
 }
 async function ofSincronizar(empresaId: number, competencia: string) {
-  const provider = openFinance.getProvider();
+  const provPluggy = new openFinance.PluggyProvider(), provMock = new openFinance.MockProvider();
   const dataDe = competencia + "-01", dataAte = ofUltimoDiaMes(competencia);
-  const contas = sqlite.prepare(`SELECT c.* FROM of_contas c JOIN of_conexoes x ON x.id = c.conexao_id WHERE c.empresa_id = ? AND c.ativo = 1 AND x.status = 'ativo' AND x.modo != 'arquivo'`).all(empresaId) as any[];
+  const contas = sqlite.prepare(`SELECT c.*, x.modo AS conexao_modo FROM of_contas c JOIN of_conexoes x ON x.id = c.conexao_id WHERE c.empresa_id = ? AND c.ativo = 1 AND x.status = 'ativo' AND x.modo != 'arquivo'`).all(empresaId) as any[];
   let novas = 0, total = 0;
   const ins = sqlite.prepare(`INSERT OR IGNORE INTO of_transacoes (conta_id, empresa_id, fitid, data, competencia, valor, descricao, tipo_ofx, tipo_mov, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente')`);
   for (const conta of contas) {
+    const provider = conta.conexao_modo === "producao" ? provPluggy : provMock;
     const tx = await provider.listarTransacoes({ empresaId, conta: ofContaParaProvedor(conta), dataDe, dataAte });
     for (const t of tx) {
       total++;
@@ -9180,7 +9181,11 @@ function ofAplicarClassificacao(empresaId: number, competencia: string, palavraC
 
 app.get("/api/open-finance/status", blockCliente, requirePermissao("open_finance", "visualizar"), (_req, res) => {
   const p = openFinance.getProvider();
-  res.json({ provedor: p.nome, modo: p.modo, pluggyConfigurado: openFinance.pluggyConfigurado(), bancos: openFinance.BANCOS_OPEN_FINANCE });
+  res.json({ provedor: p.nome, modo: p.modo, pluggyConfigurado: openFinance.pluggyConfigurado(), pluggySandbox: openFinance.pluggyIncluiSandbox(), bancos: openFinance.BANCOS_OPEN_FINANCE });
+});
+app.get("/api/open-finance/minha-empresa/status", requireCliente, (_req, res) => {
+  const p = openFinance.getProvider();
+  res.json({ provedor: p.nome, modo: p.modo, pluggyConfigurado: openFinance.pluggyConfigurado(), pluggySandbox: openFinance.pluggyIncluiSandbox(), bancos: openFinance.BANCOS_OPEN_FINANCE });
 });
 app.get("/api/open-finance/conexoes", blockCliente, requirePermissao("open_finance", "visualizar"), (req, res) => {
   const user = (req as any).user;
@@ -9225,6 +9230,65 @@ function ofImportarOfx(empresaId: number, escritorioId: number, conteudo: string
   }
   return { arquivo: nomeArquivo, banco, conta: numero, total: ext.transacoes.length, novas, competencias: [...comps].sort() };
 }
+// ---- Pluggy: conexão automática (janela de autorização do banco) ----
+// A tela pede um Connect Token, abre o widget Pluggy Connect e, quando o usuário termina de autorizar, manda o
+// itemId pra cá: o servidor lê o item + as contas na Pluggy e grava a conexão (modo 'producao').
+async function ofPluggyRegistrar(empresaId: number, escritorioId: number, itemId: string) {
+  const info = await openFinance.pluggyLerItem(itemId);
+  if (!info.contas.length) throw new Error("A conexão foi autorizada, mas não veio nenhuma conta corrente/poupança (só cartão?).");
+  let cx = sqlite.prepare(`SELECT * FROM of_conexoes WHERE empresa_id = ? AND consent_id = ? AND modo = 'producao'`).get(empresaId, info.itemId) as any;
+  const validade = info.validadeAte || (() => { const d = new Date(); d.setMonth(d.getMonth() + 12); return d.toISOString().slice(0, 10); })();
+  if (cx) sqlite.prepare(`UPDATE of_conexoes SET status = 'ativo', validade_ate = ?, atualizado_em = datetime('now') WHERE id = ?`).run(validade, cx.id);
+  else {
+    const r = sqlite.prepare(`INSERT INTO of_conexoes (empresa_id, escritorio_id, provedor, modo, consent_id, status, validade_ate) VALUES (?, ?, 'Pluggy (Open Finance)', 'producao', ?, 'ativo', ?)`).run(empresaId, escritorioId, info.itemId, validade);
+    cx = { id: Number(r.lastInsertRowid) };
+  }
+  for (const c of info.contas) {
+    const ja = sqlite.prepare(`SELECT id FROM of_contas WHERE conexao_id = ? AND id_externo = ?`).get(cx.id, c.idExterno) as any;
+    if (ja) sqlite.prepare(`UPDATE of_contas SET banco = ?, bank_id = ?, numero = ?, tipo = ?, ativo = 1 WHERE id = ?`).run(c.banco, c.bankId, c.numero, c.tipo, ja.id);
+    else sqlite.prepare(`INSERT INTO of_contas (conexao_id, empresa_id, id_externo, banco, bank_id, numero, tipo) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(cx.id, empresaId, c.idExterno, c.banco, c.bankId, c.numero, c.tipo);
+  }
+  return { conexaoId: cx.id, banco: info.banco, contas: info.contas.length, status: info.status };
+}
+// Revogar: além de desativar aqui, apaga o item na Pluggy (encerra o consentimento lá). Falha lá não trava aqui.
+function ofPluggyRevogar(conexao: any) {
+  if (conexao?.modo === "producao" && conexao.consent_id && openFinance.pluggyConfigurado()) void openFinance.pluggyApagarItem(String(conexao.consent_id)).catch((e) => console.warn("[Pluggy] apagar item:", e.message));
+}
+app.post("/api/open-finance/pluggy/connect-token", blockCliente, requirePermissao("open_finance", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  const empresaId = Number(req.body?.empresaId);
+  if (!empresaId || !podeAcessarEmpresa(user, empresaId)) return res.status(400).json({ error: "Empresa inválida." });
+  if (!openFinance.pluggyConfigurado()) return res.status(400).json({ error: "A chave da Pluggy ainda não está configurada no servidor." });
+  try { res.json({ accessToken: await openFinance.pluggyConnectToken(`empresa-${empresaId}`), includeSandbox: openFinance.pluggyIncluiSandbox() }); }
+  catch (e: any) { res.status(502).json({ error: e.message }); }
+});
+app.post("/api/open-finance/pluggy/registrar", blockCliente, requirePermissao("open_finance", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  const empresaId = Number(req.body?.empresaId), itemId = String(req.body?.itemId || "");
+  if (!empresaId || !podeAcessarEmpresa(user, empresaId) || !itemId) return res.status(400).json({ error: "Dados inválidos." });
+  try { res.json(await ofPluggyRegistrar(empresaId, user.escritorioId, itemId)); }
+  catch (e: any) { res.status(502).json({ error: e.message }); }
+});
+app.get("/api/open-finance/pluggy/bancos", blockCliente, requirePermissao("open_finance", "visualizar"), async (req, res) => {
+  if (!openFinance.pluggyConfigurado()) return res.json({ bancos: [] });
+  try { res.json({ bancos: await openFinance.pluggyConectores(String(req.query.q || "")) }); }
+  catch (e: any) { res.status(502).json({ error: e.message }); }
+});
+// Cliente (paridade): ele mesmo autoriza o banco da própria empresa.
+app.post("/api/open-finance/minha-empresa/pluggy/connect-token", requireCliente, async (req, res) => {
+  const user = (req as any).user;
+  if (!user.empresaId) return res.status(400).json({ error: "Nenhuma empresa vinculada." });
+  if (!openFinance.pluggyConfigurado()) return res.status(400).json({ error: "Conexão automática ainda não habilitada pelo escritório." });
+  try { res.json({ accessToken: await openFinance.pluggyConnectToken(`empresa-${user.empresaId}`), includeSandbox: openFinance.pluggyIncluiSandbox() }); }
+  catch (e: any) { res.status(502).json({ error: e.message }); }
+});
+app.post("/api/open-finance/minha-empresa/pluggy/registrar", requireCliente, async (req, res) => {
+  const user = (req as any).user;
+  const itemId = String(req.body?.itemId || "");
+  if (!user.empresaId || !itemId) return res.status(400).json({ error: "Dados inválidos." });
+  try { res.json(await ofPluggyRegistrar(user.empresaId, user.escritorioId, itemId)); }
+  catch (e: any) { res.status(502).json({ error: e.message }); }
+});
 app.post("/api/open-finance/importar-ofx", blockCliente, requirePermissao("open_finance", "editar"), uploadLicencasBulk.array("arquivos", 24), (req, res) => {
   const user = (req as any).user;
   const empresaId = Number(req.body?.empresaId);
@@ -9246,6 +9310,7 @@ app.post("/api/open-finance/conexoes/:id/revogar", blockCliente, requirePermissa
   const user = (req as any).user;
   const conexao = sqlite.prepare(`SELECT * FROM of_conexoes WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!conexao || !podeAcessarEmpresa(user, conexao.empresa_id)) return res.status(404).json({ error: "Conexão não encontrada." });
+  ofPluggyRevogar(conexao);
   sqlite.prepare(`UPDATE of_conexoes SET status = 'revogado', atualizado_em = datetime('now') WHERE id = ?`).run(conexao.id);
   res.json({ ok: true });
 });
@@ -9480,6 +9545,7 @@ app.post("/api/open-finance/minha-empresa/conexoes/:id/revogar", requireCliente,
   const user = (req as any).user;
   const conexao = sqlite.prepare(`SELECT * FROM of_conexoes WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!conexao || conexao.empresa_id !== user.empresaId) return res.status(404).json({ error: "Conexão não encontrada." });
+  ofPluggyRevogar(conexao);
   sqlite.prepare(`UPDATE of_conexoes SET status = 'revogado', atualizado_em = datetime('now') WHERE id = ?`).run(conexao.id);
   res.json({ ok: true });
 });
