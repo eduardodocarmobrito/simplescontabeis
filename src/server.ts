@@ -13760,7 +13760,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       alta: f.alta, media: f.media, baixa: f.baixa, score,
       // "Conforme" só sem nenhum achado alto OU médio: com advertência (⚠) o fornecedor fica em "Atenção", mesmo
       // com score alto — antes 1 item com erro em 34 dava score 99 "Conforme" ao lado do ⚠ (achado 2026-11-30).
-      status: score >= 90 && !f.alta && !f.media ? "conforme" : score >= 70 ? "atencao" : "critico",
+      status: score >= 90 && !f.alta && !f.media && !(f as any).regimeAConfirmar ? "conforme" : score >= 70 ? "atencao" : "critico",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
@@ -13777,7 +13777,9 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       tipoCredito: saida || !(f.creditoDestacado > 0) ? null : f.regime === "sn_dentro" ? "por_dentro" : f.regime === "sn_regular" ? ((f as any).regimeAConfirmar ? "por_fora_confirmar" : "por_fora") : null,
       emailsNotificacao: saida ? [] : reformaEmailsFornecedor(empresa.id, f.cnpj),
       // Simples sem regime informado e MEI: o crédito limitado ao DAS não vem na nota — fica como zero (advertência).
-      advertencia2027: !saida && perda2027 > 0 && (f.regime === "sn_indefinido" || f.regime === "mei")
+      advertencia2027: !saida && perda2027 > 0 && (f as any).regimeAConfirmar && f.regime === "sn_regular"
+        ? "O fornecedor do Simples destacou IBS/CBS por fora, mas não informou o regime na nota. Sem a opção formal pelo regime regular, o crédito fica limitado ao valor pago no DAS — por isso o valor está em jogo até ele confirmar."
+        : !saida && perda2027 > 0 && (f.regime === "sn_indefinido" || f.regime === "mei")
         ? (f.regime === "mei" ? "Estimativa: MEI não destaca IBS/CBS na nota; o crédito foi considerado zero." : "Estimativa: o fornecedor do Simples não informou o regime de IBS/CBS na nota; o crédito limitado ao valor pago no DAS não aparece e foi considerado zero — o valor real em jogo pode ser um pouco menor.")
         : null,
       memoria2027: saida ? null : {

@@ -378,6 +378,7 @@ export function textoMemoria2027(m: { meses: number; de: string; ate: string; cb
   for (const l of m.linhas) {
     if (l.situacao === "com_destaque") out.push(`Com IBS/CBS destacado (${it(l.itens)}): base ${brl(l.base)} — crédito integral de ${brl(l.ref)}, nada em jogo.`);
     else if (l.situacao === "sem_destaque") out.push(`Sem o grupo IBS/CBS na nota (${it(l.itens)}): base ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)} de crédito que não seria tomado.`);
+    else if (l.situacao === "sn_a_confirmar") out.push(`Simples que destacou IBS/CBS por fora sem informar o regime (${it(l.itens)}): base ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)} de crédito em jogo até o fornecedor confirmar a opção pelo regime regular.`);
     else if (l.situacao === "sn_dentro") out.push(`Simples com IBS/CBS no DAS (${it(l.itens)}): crédito no regime normal ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)}; crédito permitido pelo Simples ${brl(l.aprov)}; diferença ${brl(l.perda)}.`);
     else out.push(`MEI ou Simples sem regime de IBS/CBS informado (${it(l.itens)}): crédito no regime normal ${brl(l.base)} × ${aliqTxt(l)} = ${brl(l.ref)}; o crédito limitado ao valor pago no DAS não é informado na nota e foi considerado zero.`);
   }
@@ -658,7 +659,9 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     let aprov = 0, aprov27 = 0;
     if (regime === "regular" || regime === "sn_regular") {
       aprov = (it.uf?.v || 0) + (it.mun?.v || 0) + (it.cbs?.v || 0);
-      aprov27 = it.temIBSCBS ? ref27 : 0; // emitindo certo, toma o crédito integral
+      // Simples que destacou por fora SEM informar o regime: o crédito fica EM JOGO até a confirmação — sem a
+      // opção formal pelo regime regular, o crédito do adquirente é limitado ao pago no DAS (decisão 2026-11-30).
+      aprov27 = regimeAConfirmar ? 0 : it.temIBSCBS ? ref27 : 0; // emitindo certo, toma o crédito integral
     } else if (regime === "sn_dentro" && it.sn) {
       aprov = it.sn.vIBSSN + it.sn.vCBSSN;
       aprov27 = foraCredito27 ? 0 : Math.min(ref27, (vBCref * (it.sn.pIBSSN + it.sn.pCBSSN)) / 100);
@@ -675,7 +678,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     else cred.aproveitavel += aprov;
     cred.aproveitavel2027 += aprov27;
     if (!foraCredito27) {
-      const situacao = regime === "regular" || regime === "sn_regular" ? (it.temIBSCBS ? "com_destaque" : "sem_destaque") : regime === "sn_dentro" && it.sn ? "sn_dentro" : "sem_credito";
+      const situacao = regimeAConfirmar ? "sn_a_confirmar" : regime === "regular" || regime === "sn_regular" ? (it.temIBSCBS ? "com_destaque" : "sem_destaque") : regime === "sn_dentro" && it.sn ? "sn_dentro" : "sem_credito";
       memoria2027.push({ situacao, reducao: reducaoTxt, base: vBCref, aliq: CBS_2027_ESTIMADA * (1 - pRedCBS / 100) + 0.1 * (1 - pRedIBS / 100), ref: ref27, aprov: aprov27 });
     }
     const refAno = aliq && regime !== "pf" && !diferidoAgro && !semCompraOp ? (vBCref * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 : 0;
