@@ -33109,6 +33109,7 @@ async function deskcommRoboResolverConversa(telefone: string, nomeContato: strin
   if (digitos.length <= 11) digitos = "55" + digitos;
   const phoneNumber = "+" + digitos;
   let conversationId: string | null = null;
+  let jaAberta = false, checou = false;
   try {
     const { data: contato } = await deskcommCtx().admin!.from("contacts").select("id").eq("organization_id", deskcommCtx().orgId).eq("phone_number", phoneNumber).maybeSingle();
     if (contato) {
@@ -33122,14 +33123,99 @@ async function deskcommRoboResolverConversa(telefone: string, nomeContato: strin
         .limit(1)
         .maybeSingle();
       if (conv && (conv.status === "closed" || conv.status === "archived")) conversationId = conv.id;
+      else if (conv) jaAberta = true; // já estava em atendimento/na fila: não é o robô quem abriu
     }
+    checou = true;
   } catch { /* checagem falhou: cai no caminho normal abaixo (open-with-contact) */ }
   if (!conversationId) {
     const r = await deskcommRoboApi("/conversations/open-with-contact", { method: "POST", body: { phone_number: phoneNumber, name: nomeContato } });
     conversationId = r.conversation_id;
+    // Contato sem conversa nenhuma: o open-with-contact CRIA uma conversa aberta, que ia parar na Fila
+    // como "Aguardando atendente" só por causa do envio automático. Marca pra fechar depois do envio.
+    if (checou && !jaAberta && conversationId) deskcommAbertasPeloRobo.add(conversationId);
   }
   return conversationId!;
 }
+// Conversas que só existem abertas porque o robô mandou algo (ver deskcommRoboResolverConversa): depois
+// do envio, fecha de novo — envio automático não pode deixar conversa aguardando atendente. Só fecha se
+// continua sem dono e o cliente não respondeu nesse meio-tempo.
+const deskcommAbertasPeloRobo = new Set<string>();
+async function deskcommRoboFecharSeAbriu(conversationId: string): Promise<void> {
+  if (!deskcommAbertasPeloRobo.delete(conversationId)) return;
+  try {
+    const { data: c } = await deskcommCtx().admin!.from("conversations").select("status, assigned_to_user_id, service_revision, service_started_at, last_inbound_at").eq("organization_id", deskcommCtx().orgId).eq("id", conversationId).maybeSingle();
+    if (!c || c.status !== "open" || c.assigned_to_user_id) return;
+    if (c.last_inbound_at && c.service_started_at && new Date(c.last_inbound_at).getTime() >= new Date(c.service_started_at).getTime() - 60_000) return;
+    const fechar = (body: any) => deskcommRoboApi(`/conversations/${conversationId}/close`, { method: "POST", body });
+    try {
+      await fechar(c.service_revision ? { expected_revision: c.service_revision } : {});
+    } catch {
+      try { await fechar({}); } catch { await deskcommRoboApi(`/conversations/${conversationId}/claim`, { method: "POST", body: {} }); await fechar({}); }
+    }
+  } catch (e: any) {
+    console.error("[deskcomm] não consegui fechar a conversa aberta pelo envio automático", conversationId, e.message);
+  }
+}
+// Reenvio do que ficou parado na fila porque o WhatsApp estava desconectado. O deskcomm grava a mensagem
+// como 'queued' (metadata.queued_reason = channel_session_not_working) e NUNCA reenvia sozinho — achado
+// real (2026-12-01): a sessão caiu à noite e 25 notas/arquivos da manhã ficaram com o reloginho pra
+// sempre. Aqui, com o canal de volta (WORKING), cada uma é mandada de novo na mesma conversa e a
+// original vira 'failed' com o aviso de que foi reenviada. Só as últimas 24h; no máximo 3 tentativas.
+let deskcommReenvioRodando = false;
+async function deskcommReenviarFilaParada(): Promise<number> {
+  const ctx = deskcommContextoPrincipal();
+  if (!ctx?.admin || !ctx.orgId || deskcommReenvioRodando) return 0;
+  deskcommReenvioRodando = true;
+  let reenviadas = 0;
+  try {
+    const { data: canais } = await ctx.admin.from("channel_sessions").select("id").eq("organization_id", ctx.orgId).eq("status", "WORKING").is("archived_at", null);
+    const canaisOk = (canais || []).map((c: any) => c.id);
+    if (!canaisOk.length) return 0;
+    const { data: paradas } = await ctx.admin.from("messages")
+      .select("id, conversation_id, type, body, media_storage_path, media_mime, media_size_bytes, metadata, created_at")
+      .eq("organization_id", ctx.orgId).eq("direction", "outbound").eq("status", "queued").in("channel_session_id", canaisOk)
+      .eq("metadata->>queued_reason", "channel_session_not_working")
+      .gte("created_at", new Date(Date.now() - 24 * 3600_000).toISOString()).lte("created_at", new Date(Date.now() - 2 * 60_000).toISOString())
+      .order("created_at", { ascending: true }).limit(40);
+    for (const m of (paradas || []) as any[]) {
+      const meta = { ...(m.metadata || {}) };
+      const tentativas = Number(meta.reenvio_tentativas) || 0;
+      if (tentativas >= 3) continue;
+      delete meta.queued_reason; delete meta.reenvio_tentativas;
+      // Alguém já mandou a mesma coisa de novo na mão depois da queda? Então não duplica.
+      const { data: depois } = await ctx.admin.from("messages").select("id, body, metadata").eq("organization_id", ctx.orgId).eq("conversation_id", m.conversation_id)
+        .eq("direction", "outbound").eq("type", m.type).in("status", ["sent", "delivered", "read"]).gt("created_at", m.created_at).limit(50);
+      if ((depois || []).some((d: any) => (d.body || "") === (m.body || "") && (d.metadata?.filename || "") === (meta.filename || ""))) {
+        await ctx.admin.from("messages").update({ status: "failed", error_code: "reenviada", error_message: "O WhatsApp estava desconectado na hora do envio — a mesma mensagem já foi enviada de novo depois." }).eq("organization_id", ctx.orgId).eq("id", m.id).eq("status", "queued");
+        continue;
+      }
+      const corpo: any = { conversation_id: m.conversation_id, type: m.type, metadata: { ...meta, reenvio_de: m.id } };
+      if (m.body) corpo.body = m.body;
+      if (m.media_storage_path) { corpo.media_storage_path = m.media_storage_path; corpo.media_mime = m.media_mime; corpo.media_size_bytes = m.media_size_bytes; }
+      let nova: any = null, erro = "";
+      try { nova = await deskcommRoboApi("/messages", { method: "POST", body: corpo }); } catch (e: any) { erro = e.message; }
+      if (nova?.id && nova.status !== "queued" && nova.status !== "failed") {
+        await ctx.admin.from("messages").update({ status: "failed", error_code: "reenviada", error_message: "O WhatsApp estava desconectado na hora do envio — reenviada automaticamente quando a conexão voltou." }).eq("organization_id", ctx.orgId).eq("id", m.id).eq("status", "queued");
+        reenviadas++;
+      } else {
+        // Canal caiu de novo (ou a API recusou): a cópia não fica pendurada e a original tenta na próxima rodada.
+        if (nova?.id && nova.status === "queued") await ctx.admin.from("messages").update({ status: "failed", error_code: "reenvio_falhou", error_message: "Tentativa de reenvio sem conexão com o WhatsApp." }).eq("organization_id", ctx.orgId).eq("id", nova.id);
+        await ctx.admin.from("messages").update({ metadata: { ...(m.metadata || {}), reenvio_tentativas: tentativas + 1 } }).eq("organization_id", ctx.orgId).eq("id", m.id);
+        console.error(`[deskcomm] reenvio da mensagem ${m.id} não saiu: ${erro || nova?.status || "sem resposta"}`);
+        if (nova?.status === "queued") break;
+      }
+      await new Promise((r) => setTimeout(r, 4000)); // espaça os envios (anti-bloqueio do WhatsApp)
+    }
+    if (reenviadas) console.log(`[deskcomm] ${reenviadas} mensagem(ns) parada(s) na fila reenviada(s) após o WhatsApp reconectar`);
+  } catch (e: any) {
+    console.error("[deskcomm] reenvio da fila parada:", e.message);
+  } finally {
+    deskcommReenvioRodando = false;
+  }
+  return reenviadas;
+}
+setInterval(() => { deskcommReenviarFilaParada().catch(() => 0); }, 2 * 60_000);
+setTimeout(() => { deskcommReenviarFilaParada().catch(() => 0); }, 45_000);
 // Manda só texto (sem anexo) pela conversa de WhatsApp do cliente, prefixado pelo setor atual —
 // usado pela pesquisa de pagamento (DAS/DARF DCTF-Web). Devolve o conversation_id, pra quem chamou
 // acompanhar a resposta depois (ver deskcommPrimeiraRespostaDoCliente).
@@ -33146,6 +33232,7 @@ async function deskcommRoboEnviarTexto(telefone: string, nomeContato: string, te
     }
   } catch { /* sem o setor, manda sem prefixo mesmo */ }
   await deskcommRoboApi("/messages", { method: "POST", body: { conversation_id: conversationId, type: "text", body: corpo } });
+  await deskcommRoboFecharSeAbriu(conversationId);
   return conversationId;
 }
 async function deskcommRoboEnviarArquivo(telefone: string, nomeContato: string, arquivo: { nome: string; tipo: string; buffer: Buffer }, legenda: string): Promise<void> {
@@ -33167,6 +33254,7 @@ async function deskcommRoboEnviarArquivo(telefone: string, nomeContato: string, 
     method: "POST",
     body: { conversation_id: conversationId, type: up.kind, media_storage_path: up.storage_path, media_mime: up.media_mime, media_size_bytes: up.media_size_bytes, metadata: { filename: arquivo.nome }, ...(texto ? { body: texto } : {}) },
   });
+  await deskcommRoboFecharSeAbriu(conversationId);
 }
 // Adapta pra assinatura antiga (escritorioId + vars[] + origem) esperada pelo central-envio.ts —
 // achado ao vivo 2026-09-29: era o 6º chamador de whatsappEnviarArquivo, passado por injeção de
