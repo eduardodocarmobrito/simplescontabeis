@@ -11629,9 +11629,14 @@ async function radResumoApuracao(box, urlApi, dEntradas){
 // Tabela "perspectiva" (demonstração pro cliente): as compras REAIS dos XMLs dele, a CBS destacada em
 // cada fornecedor e o que o RAD faz. Valores estimados — não é emissão. Aparece pro escritório e pro cliente.
 function radPerspectivaHtml(d){
-  const forn = (d.fornecedores||[]).filter(f=>f.creditoDestacado>0).sort((a,b)=>b.creditoDestacado-a.creditoDestacado).slice(0,60);
+  // TODOS os fornecedores do período (antes só os que destacaram imposto, e no máximo 60): assim cada total da
+  // tabela fecha com um card de cima — pedido do usuário 2026-11-30 ("o certo não seria bater?").
+  const forn = (d.fornecedores||[]).slice().sort((a,b)=>(b.creditoDestacado-a.creditoDestacado) || ((b.perda2027||0)-(a.perda2027||0)) || ((b.valor||0)-(a.valor||0)));
   if(!forn.length) return '';
+  const kk = d.kpis || {};
   const totValor = forn.reduce((s,f)=>s+(f.valor||0),0);
+  const totJogo = forn.reduce((s,f)=>s+(f.perda2027||0),0);
+  const totMenor = forn.reduce((s,f)=>s+(f.destacadoMenor2027||0),0);
   // "CBS no crédito" = só a CBS destacada; "Crédito 2027" = o cálculo item a item da auditoria (IBS + CBS de 2027,
   // com a redução de cada produto) — antes era o crédito de hoje × um fator único, que não batia com a auditoria.
   const cbsDe = f => (f.cbsDestacada != null ? f.cbsDestacada : (f.creditoDestacado||0));
@@ -11650,6 +11655,7 @@ function radPerspectivaHtml(d){
     <td style="text-align:right; white-space:nowrap;">${rtBRL(f.valor)}</td>
     <td style="text-align:right; white-space:nowrap;"><b>${rtBRL(cbsDe(f))}</b></td>
     <td style="text-align:right; white-space:nowrap; color:#1f6e43;">${c27De(f)>0.005 ? `<b>${rtBRL(c27De(f))}</b>` : `<span class="rt-mut" style="cursor:help;" title="Sem crédito estimado para 2027 nestas compras: combustível (o crédito vem pelo regime monofásico, por litro, e não é estimado aqui), fornecedor do Simples com o regime a confirmar, ou operação sem crédito.">—</span>`}${f.destacadoMenor2027>0.005 ? `<div style="font-size:11px; color:#d08a1b; white-space:normal;" title="O fornecedor destaca menos IBS/CBS do que a regra manda. Este valor só vira crédito se ele corrigir a emissão.">+ ${rtBRL(f.destacadoMenor2027)} se o fornecedor corrigir o destaque</div>` : ''}</td>
+    <td style="text-align:right; white-space:nowrap; color:${f.perda2027>0.005?'#d03b3b':'inherit'};">${f.perda2027>0.005 ? `<b>${rtBRL(f.perda2027)}</b>` : '—'}</td>
     <td style="white-space:normal;">${f.risco>0 ? `<span style="color:#d03b3b;">⛔ Crédito em risco — pelo RAD você recolhe a CBS e <b>garante o crédito</b></span>`
       : f.status==='conforme' ? `<span style="color:#0ca30c;">✔ ${esc(f.statusMotivo || 'Crédito ok — fornecedor com destaque consistente')}</span>`
       : `<span style="color:#d08a1b;">⚠ ${esc(f.statusMotivo || 'Ponto de atenção no destaque')}${f.destacadoMenor2027>0.005 ? ' · destaca a menos que o devido' : ''}</span>`}</td>
@@ -11659,10 +11665,22 @@ function radPerspectivaHtml(d){
     <p class="subtitle" style="margin:0 0 10px;">Demonstração com as <b>suas notas de compra reais</b> (extraídas dos XMLs). Mostra, por fornecedor, a CBS destacada no crédito e o que o Recolhimento pelo Adquirente (RAD) faz. <b>Valores estimados · simulação, não é emissão.</b></p>
     <div class="rt-mut" style="font-size:11.5px; margin:-4px 0 10px; color:#d08a1b;">⚠️ A CBS destacada hoje está na <b>alíquota de transição de 2026 (0,9%)</b> — por isso o valor parece pequeno. A partir de <b>2027</b> ela vai à alíquota cheia (estimada ~8,8%–11%) e o crédito fica cerca de <b>10× maior</b> (ver o KPI "Crédito 2027 em jogo").</div>
     <table class="data-table">
-      <thead><tr><th>Fornecedor</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Compras</th><th style="text-align:right;">CBS no crédito<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">hoje · 2026 · 0,9%</div></th><th style="text-align:right; cursor:help;" title="Crédito de IBS + CBS que estas mesmas compras dariam com as alíquotas de 2027, calculado item a item (com a redução de cada produto) — é o mesmo número usado no Crédito em jogo da aba Auditoria.">Crédito em 2027<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">mesmas compras · CBS ${cbs2027Txt} + IBS 0,1%</div></th><th>O que o RAD faz</th></tr></thead>
+      <thead><tr><th>Fornecedor</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Compras</th><th style="text-align:right;">CBS no crédito<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">hoje · 2026 · 0,9%</div></th><th style="text-align:right; cursor:help;" title="Crédito de IBS + CBS que estas mesmas compras dariam com as alíquotas de 2027, calculado item a item (com a redução de cada produto) — é o mesmo número usado no Crédito em jogo da aba Auditoria.">Crédito em 2027<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">mesmas compras · CBS ${cbs2027Txt} + IBS 0,1%</div></th><th style="text-align:right; cursor:help;" title="Crédito que NÃO seria tomado nestas compras em 2027, pelo regime do fornecedor (Simples com imposto no DAS, MEI) ou por nota sem o imposto destacado. A soma é o card Crédito em jogo.">Crédito em jogo<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">não toma em 2027</div></th><th>Situação / o que o RAD faz</th></tr></thead>
       <tbody>${linhas}</tbody>
-      <tfoot><tr style="font-weight:700; background:var(--paper);"><td>Total</td><td style="text-align:right;">${rtNum(forn.reduce((s,f)=>s+(f.notas||0),0))}</td><td style="text-align:right;">${rtBRL(totValor)}</td><td style="text-align:right;">${rtBRL(totCredito)}</td><td style="text-align:right; color:#1f6e43;">${rtBRL(tot2027)}</td><td style="white-space:normal;">${totRisco>0?`<span style="color:#d03b3b;">${rtBRL(totRisco)} de crédito em risco — o RAD protege</span>`:(atencao?`<span style="color:#d08a1b;">${atencao} fornecedor(es) com ponto de atenção</span>`:'Créditos consistentes')}</td></tr></tfoot>
+      <tfoot><tr style="font-weight:700; background:var(--paper);"><td>Total</td><td style="text-align:right;">${rtNum(forn.reduce((s,f)=>s+(f.notas||0),0))}</td><td style="text-align:right;">${rtBRL(totValor)}</td><td style="text-align:right;">${rtBRL(totCredito)}</td><td style="text-align:right; color:#1f6e43;">${rtBRL(tot2027)}</td><td style="text-align:right; color:#d03b3b;">${rtBRL(totJogo)}</td><td style="white-space:normal;">${totRisco>0?`<span style="color:#d03b3b;">${rtBRL(totRisco)} de crédito em risco — o RAD protege</span>`:(atencao?`<span style="color:#d08a1b;">${atencao} fornecedor(es) com ponto de atenção</span>`:'Créditos consistentes')}</td></tr></tfoot>
     </table>
+    ${(()=>{
+      const ok = (a,b)=>Math.abs((a||0)-(b||0))<=0.05;
+      const linha = (rot, a, b, card)=>`<div>${ok(a,b)?'<span style="color:#0ca30c;">✔</span>':'<span style="color:#d03b3b;">✖</span>'} <b>${rot}:</b> ${rtBRL(a)} na tabela ${ok(a,b)?'=':'≠'} ${rtBRL(b)} no card "${card}"</div>`;
+      const cbsCard = (d.fornecedores||[]).reduce((s,f)=>s+cbsDe(f),0);
+      return `<div style="margin-top:10px; padding:10px 12px; border:1px solid var(--rule,#e5eae7); border-radius:8px; font-size:12.5px; display:flex; flex-direction:column; gap:3px;">
+        <b>Como esta tabela fecha com os cards de cima</b>
+        ${linha('Compras', totValor, kk.valorCompras, 'Compras auditadas (aba Auditoria)')}
+        ${linha('CBS no crédito (hoje)', totCredito, cbsCard, 'Créditos saudáveis (entradas)')}
+        ${linha('Crédito em jogo', totJogo, kk.perda2027, 'Crédito em jogo')}
+        <div style="margin-top:4px;"><b>As mesmas compras em 2027:</b> ${rtBRL(tot2027)} de crédito que você toma (mantido o destaque de hoje)${totMenor>0.005?` + ${rtBRL(totMenor)} que depende de o fornecedor corrigir o destaque`:''} + ${rtBRL(totJogo)} em jogo = <b>${rtBRL(tot2027+totMenor+totJogo)}</b>, o crédito cheio se todos os fornecedores fossem do regime regular e destacassem certo. "Crédito em 2027" não tem card próprio: é a projeção do card "Créditos saudáveis" para a alíquota de 2027.</div>
+      </div>`;
+    })()}
     <div class="rt-mut" style="font-size:11.5px; margin-top:8px;">Como vai funcionar: para as compras com crédito em risco (fornecedor que pode não recolher a CBS), o <b>adquirente</b> usa o RAD para recolher a CBS da operação e <b>assegurar o crédito</b>, quitando o débito do fornecedor. A emissão do DARF é feita pela integração com a Receita Federal (operação plena a partir de jan/2027).<br>A coluna <b>Crédito em 2027</b> é o cálculo <b>item a item</b> da auditoria com a CBS de <b>${cbs2027Txt}</b> e o IBS de 0,1%, já com a redução de cada produto — o mesmo número da aba "Auditoria de entradas".</div>
   </div>`;
 }
