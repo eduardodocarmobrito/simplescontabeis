@@ -757,7 +757,9 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // explicam toda a diferença mostrada na tela (com folga de 1 centavo, base errada em item pequeno sumia da contagem).
     // Item com a MESMA base e cada tributo a menos de 1 centavo do valor exato é só arredondamento do fornecedor
     // (trunca, ou leva o meio centavo para baixo/par): conta à parte, para a tela não tratar como erro de cálculo.
-    const exato = (base: number, p: number, pRed: number, g: GrupoTrib | null) => Math.max(0, (base * p * (1 - pRed / 100)) / 100 - (g ? g.vDif + g.vDevTrib : 0));
+    // O diferimento é um percentual do imposto: quando a base da nota difere da base certa, o valor diferido
+    // acompanha a base (senão um item 100% diferido com base a menor apareceria com imposto "devido" e não pago).
+    const exato = (base: number, p: number, pRed: number, g: GrupoTrib | null) => Math.max(0, (base * p * (1 - pRed / 100)) / 100 - (g ? g.vDif * (it.vBC > 0 && base > 0 ? base / it.vBC : 1) + g.vDevTrib : 0));
     // [IBS UF, IBS Mun, CBS]: valor exato pela regra (sem arredondar) e o que foi destacado, tributo a tributo.
     let exatoTrib: number[] | null = null;
     let destTrib = [it.uf?.v || 0, it.mun?.v || 0, it.cbs?.v || 0];
