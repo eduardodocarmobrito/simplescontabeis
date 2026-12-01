@@ -192,6 +192,10 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
   const inf = j?.nfeProc?.NFe?.infNFe || j?.NFe?.infNFe;
   if (!inf) return lerCteReforma(docId, j);
   const ide = inf.ide || {}, emit = inf.emit || {};
+  // Nota que abate o ICMS desonerado do preço sem marcar indDeduzDeson: o total denuncia (vNF = soma − vICMSDeson).
+  const totN = inf.total?.ICMSTot || {};
+  const somaSemDeson = n(totN.vProd) - n(totN.vDesc) + n(totN.vST) + n(totN.vFCPST) + n(totN.vFrete) + n(totN.vSeg) + n(totN.vOutro) + n(totN.vII) + n(totN.vIPI) + n(totN.vIPIDevol);
+  const desonAbatidoNoTotal = n(totN.vICMSDeson) > 0.05 && Math.abs(n(totN.vNF) - (somaSemDeson - n(totN.vICMSDeson))) < 0.05;
   const itens: ItemRT[] = arr(inf.det).map((d: any, i: number) => {
     const prod = d.prod || {}, imp = d.imposto || {};
     const icms = primeiroFilho(imp.ICMS);
@@ -202,7 +206,7 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
     // ICMS desonerado abatido do preço (indDeduzDeson = 1): o vNF já sai menor, o comprador paga o valor sem esse
     // ICMS — funciona como desconto incondicional (LC 214/2025, art. 12, § 2º), então sai da base também. Sem isso
     // a auditoria acusava "base fora da fórmula" e "destaque a menor" em nota certa (insumo agro isento de ICMS).
-    const vDesonDeduzido = Number(icms.indDeduzDeson) === 1 ? n(icms.vICMSDeson) : 0;
+    const vDesonDeduzido = Number(icms.indDeduzDeson) === 1 || desonAbatidoNoTotal ? n(icms.vICMSDeson) : 0;
     const baseFormula = r2(
       n(prod.vProd) + n(prod.vFrete) + n(prod.vSeg) + n(prod.vOutro) + n(imp.II?.vII)
       - n(prod.vDesc) - vDesonDeduzido - vPIS - vCOFINS - n(icms.vICMS) - n(ufDest.vICMSUFDest) - n(icms.vFCP) - n(ufDest.vFCPUFDest)
@@ -623,7 +627,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         // Base de cálculo pela fórmula oficial (UB16-10 — a SEFAZ ainda não valida).
         if (it.vBC > 0 && Math.abs(it.vBC - it.baseFormula) > 0.02 && !it.temMono) {
           addItem({ regra: "BASE_DIVERGENTE", severidade: "media", titulo: "Base de cálculo de IBS/CBS fora da fórmula oficial",
-            detalhe: `${ident}: vBC = vProd + vFrete + vSeg + vOutro + vII − vDesc − vPIS − vCOFINS − vICMS − vICMSUFDest − vFCP − vFCPUFDest − vICMSMono − vISSQN + vIS (NT 2025.002, UB16-10). A SEFAZ ainda não rejeita por essa regra, por isso precisa de auditoria.`,
+            detalhe: `${ident}: vBC = vProd + vFrete + vSeg + vOutro + vII − vDesc − vPIS − vCOFINS − vICMS − vICMSUFDest − vFCP − vFCPUFDest − vICMSMono − vISSQN + vIS (NT 2025.002, UB16-10); o ICMS desonerado abatido do preço também sai da base. A SEFAZ ainda não rejeita por essa regra, por isso precisa de auditoria.`,
             evidencia: `<vBC>${fx(it.vBC)}</vBC> · fórmula: R$ ${fmt(it.baseFormula)} (diferença R$ ${fmt(it.vBC - it.baseFormula)})`, esperado: `<vBC>${fx(it.baseFormula)}</vBC>`,
             recomendacao: it.vBC < it.baseFormula ? "Base a menor reduz o crédito destacado. Solicitar correção." : "Base a maior infla o crédito — risco de glosa. Solicitar correção.", valor: r2(it.vBC - it.baseFormula) });
         }
