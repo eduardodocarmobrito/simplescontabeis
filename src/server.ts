@@ -16940,6 +16940,9 @@ function cardSefaDebitos(user: any): any[] {
       porEmpresa.set(r.empresa_id, e);
     }
     const situacao = sefaPa.rotuloSituacaoDebito(r.codigo_situacao, r.vencimento, hoje, r.situacao_portal);
+    // Débito "vencido" com saldo atualizado zero não é pendência: o portal ainda lista a conta (já paga,
+    // aguardando baixa), mas não há nada a recolher. Sem isso a empresa entrava no card devendo R$ 0,00.
+    if (situacao === "VENCIDO" && !(r.valor_atualizado >= 0.01)) continue;
     if (situacao === "VENCIDO") e.totalVencido += r.valor_atualizado;
     if (r.consultado_em > e.atualizadoEm) e.atualizadoEm = r.consultado_em;
     e.debitos.push({
@@ -17199,7 +17202,7 @@ app.post("/api/efd-omisso/empresa/:id/consultar", blockCliente, requirePermissao
     await efdSefaConsultarEmpresa(user.escritorioId, emp);
     const competencias = (sqlite.prepare(`SELECT COUNT(*) as n FROM efd_omissos WHERE empresa_id = ?`).get(empresaId) as any).n;
     const hoje = agoraBrasiliaTextos().data;
-    const debitos = (sqlite.prepare(`SELECT codigo_situacao, vencimento, situacao_portal FROM sefa_debitos WHERE escritorio_id = ? AND empresa_id = ?`).all(user.escritorioId, empresaId) as any[]).map((d) => sefaPa.rotuloSituacaoDebito(d.codigo_situacao, d.vencimento, hoje, d.situacao_portal));
+    const debitos = (sqlite.prepare(`SELECT codigo_situacao, vencimento, situacao_portal, valor_atualizado FROM sefa_debitos WHERE escritorio_id = ? AND empresa_id = ?`).all(user.escritorioId, empresaId) as any[]).map((d) => ({ s: sefaPa.rotuloSituacaoDebito(d.codigo_situacao, d.vencimento, hoje, d.situacao_portal), v: d.valor_atualizado })).filter((d) => !(d.s === "VENCIDO" && !(d.v >= 0.01))).map((d) => d.s);
     res.json({ ok: true, empresaNome: emp.nome, competencias, debitos: debitos.length, debitosVencidos: debitos.filter((x) => x === "VENCIDO").length });
   } catch (e: any) {
     res.status(e instanceof sefaPa.SefaPaIndisponivel ? 503 : 500).json({ error: e.message });
