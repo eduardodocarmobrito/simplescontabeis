@@ -86,11 +86,42 @@ export function aplicarTabelasOficiais(d: { data: string; classes?: any[]; situa
 
 // Alíquotas nominais oficiais por ano (LC 214/2025). CBS de 2027/2028 = referência − 0,1 p.p. (art. 347),
 // ainda dependente de resolução do Senado → não validada; só usada como ESTIMATIVA na projeção.
-export const CBS_2027_ESTIMADA = 11.2; // TCU: referência 11,3% (estimativa) − 0,1 p.p.
-function aliquotasAno(ano: number): { pCBS: number | null; pIBSUF: number; pIBSMun: number } | null {
+// "let": o robô de regras troca pela alíquota OFICIAL assim que a Calculadora da Receita passar a informar a
+// CBS de 2027 (hoje responde "não encontrada" — depende da resolução do Senado). Enquanto isso, estimativa.
+export let CBS_2027_ESTIMADA = 11.2; // TCU: referência 11,3% (estimativa) − 0,1 p.p.
+export let CBS_2027_OFICIAL = false;
+type AliquotasAno = { pCBS: number | null; pIBSUF: number; pIBSMun: number };
+function aliquotasPadrao(ano: number): AliquotasAno | null {
   if (ano === 2026) return { pCBS: 0.9, pIBSUF: 0.1, pIBSMun: 0 };
   if (ano === 2027 || ano === 2028) return { pCBS: null, pIBSUF: 0.05, pIBSMun: 0.05 };
   return null;
+}
+// Alíquotas confirmadas na API oficial (dados-abertos/aliquota-uniao|uf|municipio), por ano. O que a API não
+// informar fica no padrão da LC 214 acima.
+const ALIQ_OFICIAIS = new Map<number, AliquotasAno>();
+export const ALIQUOTAS_FONTE: Record<number, { pCBS: number | null; pIBSUF: number; pIBSMun: number; oficial: boolean; conferidoEm: string | null }> = {};
+function aliquotasAno(ano: number): AliquotasAno | null {
+  return ALIQ_OFICIAIS.get(ano) || aliquotasPadrao(ano);
+}
+// Aplica o que a API oficial respondeu. Devolve as mudanças em texto (pro histórico do robô de regras).
+export function definirAliquotasOficiais(lista: { ano: number; pCBS: number | null; pIBSUF: number | null; pIBSMun: number | null; conferidoEm?: string }[]): string[] {
+  const mudancas: string[] = [];
+  const pct = (v: number | null) => (v == null ? "—" : String(v).replace(".", ",") + "%");
+  for (const a of lista) {
+    const padrao = aliquotasPadrao(a.ano) || { pCBS: null, pIBSUF: 0, pIBSMun: 0 };
+    const atual = aliquotasAno(a.ano) || padrao;
+    const nova: AliquotasAno = { pCBS: a.pCBS != null ? a.pCBS : padrao.pCBS, pIBSUF: a.pIBSUF != null ? a.pIBSUF : padrao.pIBSUF, pIBSMun: a.pIBSMun != null ? a.pIBSMun : padrao.pIBSMun };
+    const oficial = a.pCBS != null || a.pIBSUF != null;
+    if (oficial && (nova.pCBS !== atual.pCBS || nova.pIBSUF !== atual.pIBSUF || nova.pIBSMun !== atual.pIBSMun))
+      mudancas.push(`Alíquotas de ${a.ano}: CBS ${pct(atual.pCBS)} → ${pct(nova.pCBS)}, IBS estadual ${pct(atual.pIBSUF)} → ${pct(nova.pIBSUF)}, IBS municipal ${pct(atual.pIBSMun)} → ${pct(nova.pIBSMun)}`);
+    if (oficial) ALIQ_OFICIAIS.set(a.ano, nova);
+    ALIQUOTAS_FONTE[a.ano] = { ...nova, oficial, conferidoEm: a.conferidoEm || null };
+    if (a.ano === 2027 && a.pCBS != null) {
+      if (!CBS_2027_OFICIAL || CBS_2027_ESTIMADA !== a.pCBS) mudancas.push(`CBS de 2027 publicada na Calculadora oficial: ${pct(a.pCBS)} (antes: estimativa de ${pct(CBS_2027_ESTIMADA)})`);
+      CBS_2027_ESTIMADA = a.pCBS; CBS_2027_OFICIAL = true;
+    }
+  }
+  return mudancas;
 }
 // Obrigação legal de destacar o grupo IBSCBS no regime regular (Ato Conjunto RFB/CGIBS nº 4/2026).
 const INICIO_OBRIGACAO_REGULAR = "2026-08-03";
@@ -127,6 +158,7 @@ export interface NotaRT {
   docId: number; chave: string; numero: string; serie: string; dhEmi: string; mod: string; finNFe: number;
   emitCnpj: string; emitNome: string; emitUF: string; crt: number | null; tpRegimeIBSCBS: string | null;
   destDoc: string; destNome: string; destUF: string; // destinatário (usado na auditoria das notas de SAÍDA)
+  destMun?: string; // código IBGE do município do destinatário (cMun) — exigido pela Calculadora oficial
   // 0 = nota de ENTRADA (do ponto de vista de quem emitiu — ex.: CFOP 1101 "Compra para industrialização"),
   // 1 = nota de SAÍDA (venda normal). Achado real (2026-11-23): numa nota de entrada, quem emite é o
   // COMPRADOR (ex.: frigorífico comprando gado) e o campo <dest> é o VENDEDOR (ex.: produtor rural pessoa
@@ -202,7 +234,7 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
     // explícito da nota, pra nunca esconder uma compra de verdade por dado faltando.
     tpNF: ide.tpNF != null && String(ide.tpNF) !== "" ? n(ide.tpNF) : 1,
     emitCnpj: String(emit.CNPJ || emit.CPF || ""), emitNome: String(emit.xNome || ""), emitUF: String(emit.enderEmit?.UF || ""),
-    destDoc: String(inf.dest?.CNPJ || inf.dest?.CPF || ""), destNome: String(inf.dest?.xNome || ""), destUF: String(inf.dest?.enderDest?.UF || ""),
+    destDoc: String(inf.dest?.CNPJ || inf.dest?.CPF || ""), destNome: String(inf.dest?.xNome || ""), destUF: String(inf.dest?.enderDest?.UF || ""), destMun: String(inf.dest?.enderDest?.cMun || ""),
     crt: emit.CRT != null ? Number(emit.CRT) : null, tpRegimeIBSCBS: emit.tpRegimeIBSCBS != null ? String(emit.tpRegimeIBSCBS) : null,
     natOp: String(ide.natOp || "").trim(),
     vNF: n(inf.total?.ICMSTot?.vNF), itens,
@@ -346,7 +378,7 @@ export interface ResultadoNota {
   regimeAConfirmar: boolean; // Simples que destacou por fora sem informar o regime (tpRegimeIBSCBS)
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number; destacadoMenor: number; destacadoMenor2027: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number; destacadoMenor: number; destacadoMenor2027: number; cbsAproveitavel: number; cbsRisco: number; itensCalculoOficial: number; itensCalculoPendente: number; devidoOficial: number };
   // Natureza da operação pelo CFOP (cfop-operacao.ts): quanto da nota é compra/venda de verdade (onerosa)
   // e quanto é remessa, transferência, parceria, devolução, bonificação… (não entra em compras nem em crédito).
   valorOneroso: number; natureza: Natureza; naturezas: Partial<Record<Natureza, number>>; icmsDiferido: boolean;
@@ -392,13 +424,16 @@ function grupoDispensado(nota: NotaRT, it: ItemRT) {
   return nota.finNFe === 2 || nota.finNFe === 4 || it.combustivelMono;
 }
 
-export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVigencia: ConsultaVigenciaNcm = () => undefined): ResultadoNota {
+// Situação da conferência do cálculo de uma classificação na Calculadora oficial (robô de regras):
+// "ok"/"ajustada" = o valor devido calculado aqui é o mesmo que a Calculadora da Receita calcula.
+export type ConsultaCalculo = (ano: number, cClassTrib: string) => string | undefined;
+export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVigencia: ConsultaVigenciaNcm = () => undefined, consultaCalculo: ConsultaCalculo = () => undefined): ResultadoNota {
   const regime = regimeFornecedor(nota);
   const regimeAConfirmar = simplesPorForaAConfirmar(nota);
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0, destacadoMenor: 0, destacadoMenor2027: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0, destacadoMenor: 0, destacadoMenor2027: 0, cbsAproveitavel: 0, cbsRisco: 0, itensCalculoOficial: 0, itensCalculoPendente: 0, devidoOficial: 0 };
   const resumoOp = resumirOperacaoNota(nota.itens.map((i) => ({ cfop: i.cfop, valor: i.valorItem, cstIcms: i.cstIcms })), nota.natOp, nota.finNFe, nota.vNF, nota.visao);
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
@@ -676,6 +711,11 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     }
     if (altaNoItem && aprov > 0) cred.risco += aprov;
     else cred.aproveitavel += aprov;
+    // Parcela só de CBS do mesmo crédito: o RAD (DARF na Receita) recolhe a CBS da nota, não o IBS — a aba RAD
+    // mostrava IBS+CBS com rótulo de CBS (reavaliação do módulo, 2026-11-30).
+    const cbsItem = aprov > 0 ? Math.min(aprov, regime === "sn_dentro" && it.sn ? it.sn.vCBSSN : cls && cls.creditoAdquirenteCbs === false ? 0 : it.cbs?.v || 0) : 0;
+    if (altaNoItem && aprov > 0) cred.cbsRisco += cbsItem;
+    else cred.cbsAproveitavel += cbsItem;
     cred.aproveitavel2027 += aprov27;
     if (!foraCredito27) {
       const situacao = regimeAConfirmar ? "sn_a_confirmar" : regime === "regular" || regime === "sn_regular" ? (it.temIBSCBS ? "com_destaque" : "sem_destaque") : regime === "sn_dentro" && it.sn ? "sn_dentro" : "sem_credito";
@@ -718,6 +758,13 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
       const devidoTrib = exatoTrib.map(r2);
       cred.devido += devidoTrib[0] + devidoTrib[1] + devidoTrib[2];
       cred.destacadoConferido += destacadoItem;
+      // O "devido" deste item é o do CÁLCULO OFICIAL quando a classificação já foi conferida na Calculadora da
+      // Receita (mesma alíquota, mesma redução, mesmo valor no centavo) e a base é a da fórmula oficial.
+      if (it.temIBSCBS && it.cClassTrib && (regime === "regular" || regime === "sn_regular")) {
+        const sit = consultaCalculo(ano, it.cClassTrib);
+        if (sit === "ok" || sit === "ajustada") { cred.itensCalculoOficial++; cred.devidoOficial += devidoTrib[0] + devidoTrib[1] + devidoTrib[2]; }
+        else cred.itensCalculoPendente++;
+      }
       if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.005)) {
         cred.itensDivergentes++;
         const soArredondamento = mesmaBase && exatoTrib.every((e, k) => Math.abs(destTrib[k] - e) < 0.01 - 1e-6);
@@ -840,4 +887,81 @@ export function conformidadeItem(nota: NotaRT, it: ItemRT, regime: RegimeFornece
     else if (nota.dhEmi < INICIO_OBRIGACAO_REGULAR) { partes.push("Nota emitida antes de 03/08/2026, quando o grupo IBS/CBS ainda não era obrigatório para o regime regular."); base.push("Ato Conjunto RFB/CGIBS nº 4/2026 — obrigatoriedade do grupo IBSCBS a partir de 03/08/2026"); }
   }
   return { operacao: op.rotulo, cfop: it.cfop, onerosa: op.onerosa, cst: it.cst, cClassTrib: it.cClassTrib, classificacao: cls ? cls.nome : null, explicacao: partes.join(" "), baseLegal: [...new Set(base)] };
+}
+
+// ---- Robô de regras: versão da base da Receita, alíquotas oficiais e conferência do NOSSO cálculo ----
+// Tudo na API pública da Calculadora de Tributos (RFB/CGIBS), sem autenticação. Pedido do usuário (2026-11-30):
+// os robôs devem buscar sozinhos as regras novas e o cálculo do sistema tem que bater com o da Receita.
+const API_CALC_RAIZ = "https://consumo.tributos.gov.br/servico/calcular-tributos-consumo/api/calculadora";
+async function getOficial(caminho: string): Promise<any | null> {
+  const r = await fetch(`${API_CALC_RAIZ}/${caminho}`, { signal: AbortSignal.timeout(25_000), headers: { Accept: "application/json" } });
+  if (r.status === 404) return null; // "não encontrada" (ex.: alíquota de 2027 ainda não publicada)
+  if (!r.ok) throw new Error(`Calculadora RFB respondeu HTTP ${r.status} em ${caminho.split("?")[0]}`);
+  return r.json();
+}
+// Versão da base de regras da Calculadora (muda quando a Receita publica regra nova).
+export async function consultarVersaoRegrasApi(): Promise<{ versaoDb: string; dataVersaoDb: string; descricao: string; versaoApp: string }> {
+  const j = await getOficial("dados-abertos/versao");
+  if (!j?.versaoDb) throw new Error("Resposta inesperada da Calculadora RFB (versão)");
+  return { versaoDb: String(j.versaoDb), dataVersaoDb: String(j.dataVersaoDb || ""), descricao: String(j.descricaoVersaoDb || ""), versaoApp: String(j.versaoApp || "") };
+}
+// Alíquotas de referência numa data: CBS (União), IBS estadual e IBS municipal. null = ainda não publicada.
+export async function consultarAliquotasApi(data: string, codigoUf: number | null, codigoMunicipio: string | null): Promise<{ pCBS: number | null; pIBSUF: number | null; pIBSMun: number | null }> {
+  const num = (j: any) => (j && typeof j.aliquotaReferencia === "number" ? j.aliquotaReferencia : null);
+  const [u, e, m] = await Promise.all([
+    getOficial(`dados-abertos/aliquota-uniao?data=${data}`),
+    codigoUf ? getOficial(`dados-abertos/aliquota-uf?codigoUf=${codigoUf}&data=${data}`) : Promise.resolve(null),
+    codigoMunicipio ? getOficial(`dados-abertos/aliquota-municipio?codigoMunicipio=${codigoMunicipio}&data=${data}`) : Promise.resolve(null),
+  ]);
+  return { pCBS: num(u), pIBSUF: num(e), pIBSMun: num(m) };
+}
+export interface CalculoOficial { vCBS: number; vIBSUF: number; vIBSMun: number; pCBS: number; pIBSUF: number; pIBSMun: number; pRedCBS: number; pRedIBS: number; memoria: string }
+// Cálculo OFICIAL de um item (POST regime-geral). erro = a Calculadora recusou (ex.: NCM não vinculada à
+// classificação) — devolvido como texto, não como exceção, porque também é um resultado da conferência.
+export async function calcularOficialApi(p: { data: string; uf: string; municipio: string; ncm: string; cst: string; cClassTrib: string; base: number }): Promise<{ ok: true; calc: CalculoOficial } | { ok: false; erro: string }> {
+  const corpo = { id: "conferencia", versao: "1.0.0", dataHoraEmissao: `${p.data}T12:00:00-03:00`, municipio: Number(p.municipio), uf: p.uf,
+    itens: [{ numero: 1, ncm: p.ncm, quantidade: 1, unidade: "UN", cst: p.cst, baseCalculo: p.base, cClassTrib: p.cClassTrib }] };
+  const r = await fetch(`${API_CALC_RAIZ}/regime-geral`, { method: "POST", signal: AbortSignal.timeout(30_000), headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(corpo) });
+  const j: any = await r.json().catch(() => null);
+  if (r.status === 400 || r.status === 422) return { ok: false, erro: String(j?.detail || j?.title || `HTTP ${r.status}`) };
+  if (!r.ok || !j?.objetos?.[0]) throw new Error(`Calculadora RFB respondeu HTTP ${r.status} no cálculo`);
+  const g = j.objetos[0]?.tribCalc?.IBSCBS?.gIBSCBS || {};
+  const mem = j.objetos[0]?.tribCalc?.IBSCBS?.memoriaCalculo || {};
+  return { ok: true, calc: {
+    vCBS: n(g.gCBS?.vCBS), vIBSUF: n(g.gIBSUF?.vIBSUF), vIBSMun: n(g.gIBSMun?.vIBSMun),
+    pCBS: n(g.gCBS?.pCBS), pIBSUF: n(g.gIBSUF?.pIBSUF), pIBSMun: n(g.gIBSMun?.pIBSMun),
+    pRedCBS: n(g.gCBS?.gRed?.pRedAliq), pRedIBS: n(g.gIBSUF?.gRed?.pRedAliq), memoria: String(mem.cbs || ""),
+  } };
+}
+// O que o NOSSO motor considera devido para a mesma classificação e base (mesma conta do "Deveria ser
+// destacado"). null = classificação sem regra de valor no motor (regime próprio: monofásico, tributação regular…).
+export function calcularInterno(cClassTrib: string, ano: number, base: number): { vCBS: number; vIBSUF: number; vIBSMun: number; pRedCBS: number; pRedIBS: number } | null {
+  const cls = CLASS.get(cClassTrib), aliq = aliquotasAno(ano);
+  if (!cls || !aliq || aliq.pCBS == null || cls.indTribRegular || cls.indMono || /^62/.test(cls.cst)) return null;
+  const semImposto = cls.cst === "410" || cls.cst === "510" || cls.cst === "515" || cls.cst === "400" || cls.cst === "550";
+  const v = (p: number, red: number) => (semImposto ? 0 : r2((base * p * (1 - red / 100)) / 100));
+  return { vCBS: v(aliq.pCBS, cls.pRedCBS), vIBSUF: v(aliq.pIBSUF, cls.pRedIBS), vIBSMun: v(aliq.pIBSMun, cls.pRedIBS), pRedCBS: cls.pRedCBS, pRedIBS: cls.pRedIBS };
+}
+// "Aprende" com a Calculadora: quando a redução oficial de uma classificação difere da nossa tabela, passa a
+// valer a oficial (a Receita é a referência). Devolve o texto da mudança, ou null se já estava igual.
+export function ajustarReducaoOficial(cClassTrib: string, pRedIBS: number, pRedCBS: number): string | null {
+  const cls = CLASS.get(cClassTrib);
+  if (!cls || (cls.pRedIBS === pRedIBS && cls.pRedCBS === pRedCBS)) return null;
+  const txt = `cClassTrib ${cClassTrib}: redução ajustada pela Calculadora oficial — CBS ${cls.pRedCBS}% → ${pRedCBS}%, IBS ${cls.pRedIBS}% → ${pRedIBS}%`;
+  cls.pRedIBS = pRedIBS; cls.pRedCBS = pRedCBS;
+  return txt;
+}
+// Classificações (com um NCM de exemplo) que aparecem nas notas — o que o robô confere na Calculadora.
+export function classificacoesParaConferir(notas: NotaRT[]): { ano: number; cst: string; cClassTrib: string; ncm: string; uf: string; municipio: string }[] {
+  const out = new Map<string, { ano: number; cst: string; cClassTrib: string; ncm: string; uf: string; municipio: string }>();
+  for (const nota of notas) {
+    const ano = Number(nota.dhEmi.slice(0, 4));
+    if (!nota.destUF || !/^\d{7}$/.test(nota.destMun || "")) continue;
+    for (const it of nota.itens) {
+      if (!it.temIBSCBS || !it.cClassTrib || !it.cst || !/^\d{8}$/.test(it.ncm)) continue;
+      const k = `${ano}|${it.cClassTrib}`;
+      if (!out.has(k)) out.set(k, { ano, cst: it.cst, cClassTrib: it.cClassTrib, ncm: it.ncm, uf: nota.destUF, municipio: nota.destMun! });
+    }
+  }
+  return [...out.values()];
 }

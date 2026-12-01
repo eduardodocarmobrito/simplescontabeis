@@ -11477,12 +11477,15 @@ async function reformaRadMontar(painel, urlApi){
   const elegiveis = forn.filter(f=>f.risco>0 || f.status!=='conforme').sort((a,b)=>(b.risco-a.risco) || (b.perda2027-a.perda2027));
   const totRisco = forn.reduce((s,f)=>s+(f.risco||0),0);
   const totCredito = forn.reduce((s,f)=>s+(f.creditoDestacado||0),0);
+  // O RAD (DARF na Receita) recolhe só a CBS — os cards separam a CBS do IBS (antes somavam os dois com rótulo de CBS).
+  const totCbsRisco = forn.reduce((s,f)=>s+(f.cbsRisco||0),0), totCbs = forn.reduce((s,f)=>s+(f.cbsDestacada||0),0);
+  window._radAuditoria = d; // usado no cruzamento com os recolhimentos e com o DARF devolvidos pela Receita
   const tile = (t,v,s,dest)=>`<div class="rt-kpi${dest?' rt-kpi-destaque':''}"><div class="rt-kpi-t">${t}</div><div class="rt-kpi-v">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
   painel.innerHTML = intro + `
     <div class="rt-kpis">
-      ${tile('Crédito de CBS em risco', rtBRL(totRisco), 'crédito destacado que o RAD protege contra glosa', true)}
-      ${tile('Crédito em jogo', rtBRL(k.perda2027||0), 'nas notas do período, com as alíquotas de 2027')}
-      ${tile('Crédito destacado nas compras', rtBRL(totCredito), `${rtNum(forn.length)} fornecedor(es) · ${rtNum(k.notas)} nota(s)`)}
+      ${tile('CBS em risco (valor do RAD)', rtBRL(totCbsRisco), `só a CBS — é o que o DARF do RAD recolhe${totRisco-totCbsRisco>0.005?` · mais ${rtBRL(totRisco-totCbsRisco)} de IBS em risco`:''}`, true)}
+      ${tile('Crédito em jogo', rtBRL(k.perda2027||0), 'nas notas do período, com as alíquotas de 2027 — igual à aba Auditoria')}
+      ${tile('Crédito destacado nas compras', rtBRL(totCredito), `CBS ${rtBRL(totCbs)} · IBS ${rtBRL(totCredito-totCbs)} · ${rtNum(forn.length)} fornecedor(es) · ${rtNum(k.notas)} nota(s)`)}
       ${tile('Fornecedores a monitorar (RAD)', rtNum(elegiveis.length), 'com risco ou inconsistência no destaque')}
     </div>
     <div id="radResumoBox" style="margin-bottom:14px;"></div>
@@ -11497,12 +11500,12 @@ async function reformaRadMontar(painel, urlApi){
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.valor)}</td>
           <td style="text-align:right; white-space:nowrap;">${rtBRL(f.creditoDestacado)}</td>
           <td style="text-align:right; white-space:nowrap;">${radDevidoHtml(f)}</td>
-          <td style="text-align:right; white-space:nowrap; color:${f.risco?'#d03b3b':'inherit'};">${f.risco?rtBRL(f.risco):'—'}</td>
+          <td style="text-align:right; white-space:nowrap; color:${f.risco?'#d03b3b':'inherit'};">${f.risco?`${rtBRL(f.risco)}<div class="rt-mut" style="font-size:11px;" title="O DARF do RAD recolhe só a CBS desta parcela">CBS ${rtBRL(f.cbsRisco||0)}</div>`:'—'}</td>
           <td style="text-align:right; white-space:nowrap;">${f.perda2027?rtBRL(f.perda2027):'—'}</td>
         </tr>`).join('')}</tbody>
       </table>` : `<div class="empty-state" style="color:#0ca30c;">✔ Nenhum crédito em risco no período — o destaque de IBS/CBS das compras está consistente.</div>`}
       <div class="rt-mut" style="font-size:11.5px; margin-top:10px;">A emissão do DARF do RAD é feita pela integração oficial com a Receita Federal (painel acima) — depende das credenciais do Receita Integra do escritório. Emissão plena do RAD a partir de jan/2027.</div>
-    </div>${radPerspectivaHtml(d)}`;
+    </div>${rtCruzamentoHtml(d)}${radPerspectivaHtml(d)}`;
   radRfbMontar(radEmpresaId, radDe, radAte);
   radResumoApuracao(document.getElementById('radResumoBox'), urlApi, d);
 }
@@ -11534,8 +11537,10 @@ function radDevidoHtml(f){
 async function radResumoApuracao(box, urlApi, dEntradas){
   if(!box) return;
   const fe = (dEntradas && dEntradas.fornecedores) || [];
-  const creditoEntradas = fe.reduce((s,f)=>s+(f.creditoDestacado||0),0);
-  const riscoEntradas = fe.reduce((s,f)=>s+(f.risco||0),0);
+  // Resumo da CBS: só a CBS (antes entrava IBS + CBS com rótulo de CBS). O IBS fica fora desta conta.
+  const cbsDe = f => (f.cbsDestacada != null ? f.cbsDestacada : (f.creditoDestacado||0));
+  const creditoEntradas = fe.reduce((s,f)=>s+cbsDe(f),0);
+  const riscoEntradas = fe.reduce((s,f)=>s+(f.cbsRisco != null ? f.cbsRisco : (f.risco||0)),0);
   const saudaveis = creditoEntradas; // creditoDestacado das entradas já vem sem o valor em risco (o servidor separa os dois)
   const kE = (dEntradas && dEntradas.kpis) || {};
   const perdaErro = kE.perdaErro || 0;              // crédito perdido por falta de destaque / erro na nota
@@ -11545,7 +11550,7 @@ async function radResumoApuracao(box, urlApi, dEntradas){
   try{
     const ds = await api(urlApi + '&direcao=saida');
     const fs = (ds && ds.fornecedores) || [];
-    debito = fs.reduce((s,f)=>s+(f.creditoDestacado||0),0);
+    debito = fs.reduce((s,f)=>s+cbsDe(f),0);
     notasSaida = (ds.kpis && ds.kpis.notas) || 0;
   }catch(e){ erroSaida = e.message; }
   const saldo = debito - saudaveis;
@@ -11569,16 +11574,21 @@ function radPerspectivaHtml(d){
   const forn = (d.fornecedores||[]).filter(f=>f.creditoDestacado>0).sort((a,b)=>b.creditoDestacado-a.creditoDestacado).slice(0,60);
   if(!forn.length) return '';
   const totValor = forn.reduce((s,f)=>s+(f.valor||0),0);
-  const totCredito = forn.reduce((s,f)=>s+(f.creditoDestacado||0),0);
-  const totRisco = forn.reduce((s,f)=>s+(f.risco||0),0);
-  const cbs2027 = (d.fontes && d.fontes.cbs2027Estimada) || 11.2, fator2027 = cbs2027 / 0.9;
-  const tot2027 = totCredito * fator2027;
+  // "CBS no crédito" = só a CBS destacada; "Crédito 2027" = o cálculo item a item da auditoria (IBS + CBS de 2027,
+  // com a redução de cada produto) — antes era o crédito de hoje × um fator único, que não batia com a auditoria.
+  const cbsDe = f => (f.cbsDestacada != null ? f.cbsDestacada : (f.creditoDestacado||0));
+  const c27De = f => (f.credito2027 != null ? f.credito2027 : 0);
+  const totCredito = forn.reduce((s,f)=>s+cbsDe(f),0);
+  const totRisco = forn.reduce((s,f)=>s+(f.cbsRisco != null ? f.cbsRisco : (f.risco||0)),0);
+  const cbs2027 = (d.fontes && d.fontes.cbs2027Estimada) || 11.2;
+  const cbs2027Txt = String(cbs2027).replace('.',',') + '%' + ((d.fontes && d.fontes.cbs2027Oficial) ? ' (oficial)' : ' (estimada)');
+  const tot2027 = forn.reduce((s,f)=>s+c27De(f),0);
   const linhas = forn.map(f=>`<tr>
     <td><b>${esc(f.nome)}</b><div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(f.cnpj))}${f.uf?' · '+esc(f.uf):''}</div></td>
     <td style="text-align:right; white-space:nowrap;">${rtNum(f.notas||0)}</td>
     <td style="text-align:right; white-space:nowrap;">${rtBRL(f.valor)}</td>
-    <td style="text-align:right; white-space:nowrap;"><b>${rtBRL(f.creditoDestacado)}</b></td>
-    <td style="text-align:right; white-space:nowrap; color:#1f6e43;"><b>${rtBRL(f.creditoDestacado*fator2027)}</b></td>
+    <td style="text-align:right; white-space:nowrap;"><b>${rtBRL(cbsDe(f))}</b></td>
+    <td style="text-align:right; white-space:nowrap; color:#1f6e43;"><b>${rtBRL(c27De(f))}</b></td>
     <td>${f.risco>0 ? `<span style="color:#d03b3b;">⛔ Crédito em risco — pelo RAD você recolhe a CBS e <b>garante o crédito</b></span>` : `<span style="color:#0ca30c;">✔ Crédito ok — fornecedor com destaque consistente</span>`}</td>
   </tr>`).join('');
   return `<div class="card" style="overflow-x:auto;">
@@ -11586,11 +11596,11 @@ function radPerspectivaHtml(d){
     <p class="subtitle" style="margin:0 0 10px;">Demonstração com as <b>suas notas de compra reais</b> (extraídas dos XMLs). Mostra, por fornecedor, a CBS destacada no crédito e o que o Recolhimento pelo Adquirente (RAD) faz. <b>Valores estimados · simulação, não é emissão.</b></p>
     <div class="rt-mut" style="font-size:11.5px; margin:-4px 0 10px; color:#d08a1b;">⚠️ A CBS destacada hoje está na <b>alíquota de transição de 2026 (0,9%)</b> — por isso o valor parece pequeno. A partir de <b>2027</b> ela vai à alíquota cheia (estimada ~8,8%–11%) e o crédito fica cerca de <b>10× maior</b> (ver o KPI "Crédito 2027 em jogo").</div>
     <table class="data-table">
-      <thead><tr><th>Fornecedor</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Compras</th><th style="text-align:right;">CBS no crédito<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">2026 · 0,9%</div></th><th style="text-align:right;">CBS 2027 (est.)<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">${String(cbs2027).replace('.',',')}%</div></th><th>O que o RAD faz</th></tr></thead>
+      <thead><tr><th>Fornecedor</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Compras</th><th style="text-align:right;">CBS no crédito<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">2026 · 0,9%</div></th><th style="text-align:right; cursor:help;" title="Crédito de IBS + CBS que estas mesmas compras dariam com as alíquotas de 2027, calculado item a item (com a redução de cada produto) — é o mesmo número usado no Crédito em jogo da aba Auditoria.">Crédito em 2027<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">CBS ${cbs2027Txt} + IBS 0,1%</div></th><th>O que o RAD faz</th></tr></thead>
       <tbody>${linhas}</tbody>
       <tfoot><tr style="font-weight:700; background:var(--paper);"><td>Total</td><td style="text-align:right;">${rtNum(forn.reduce((s,f)=>s+(f.notas||0),0))}</td><td style="text-align:right;">${rtBRL(totValor)}</td><td style="text-align:right;">${rtBRL(totCredito)}</td><td style="text-align:right; color:#1f6e43;">${rtBRL(tot2027)}</td><td>${totRisco>0?`<span style="color:#d03b3b;">${rtBRL(totRisco)} de crédito em risco — o RAD protege</span>`:'Créditos consistentes'}</td></tr></tfoot>
     </table>
-    <div class="rt-mut" style="font-size:11.5px; margin-top:8px;">Como vai funcionar: para as compras com crédito em risco (fornecedor que pode não recolher a CBS), o <b>adquirente</b> usa o RAD para recolher a CBS da operação e <b>assegurar o crédito</b>, quitando o débito do fornecedor. A emissão do DARF é feita pela integração com a Receita Federal (operação plena a partir de jan/2027).<br>A coluna <b>CBS 2027 (est.)</b> projeta o crédito de hoje para a alíquota estimada de <b>${String(cbs2027).replace('.',',')}%</b> — estimativa simples (não considera reduções por NCM de 2027; o valor fino por item está na aba "Auditoria de entradas").</div>
+    <div class="rt-mut" style="font-size:11.5px; margin-top:8px;">Como vai funcionar: para as compras com crédito em risco (fornecedor que pode não recolher a CBS), o <b>adquirente</b> usa o RAD para recolher a CBS da operação e <b>assegurar o crédito</b>, quitando o débito do fornecedor. A emissão do DARF é feita pela integração com a Receita Federal (operação plena a partir de jan/2027).<br>A coluna <b>Crédito em 2027</b> é o cálculo <b>item a item</b> da auditoria com a CBS de <b>${cbs2027Txt}</b> e o IBS de 0,1%, já com a redução de cada produto — o mesmo número da aba "Auditoria de entradas".</div>
   </div>`;
 }
 // Painel de configuração + emissão do RAD via API da RFB (só escritório). Valida a conexão ao entrar.
@@ -11657,16 +11667,21 @@ async function radGerarDarfModal(empresaId, de, ate){
   let r; try{ r = await api(`/rad/notas?empresaId=${empresaId}&de=${de}&ate=${ate}`); }catch(e){ toast(e.message,'err'); return; }
   if(!r.items.length){ toast('Nenhuma nota de entrada com chave no período.','err'); return; }
   const linhas = r.items.slice(0,300).map(n=>`<tr>
-    <td><input type="checkbox" class="radChk" data-chave="${esc(n.chave)}"></td>
+    <td><input type="checkbox" class="radChk" data-chave="${esc(n.chave)}" data-cbs="${Number(n.cbs)||0}"></td>
     <td><b>${esc(n.fornecedor||'—')}</b><div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(n.fornecedorCnpj||''))} · ${esc((n.data||'').slice(0,10))}</div><div style="font-size:10px; color:var(--ink-soft); word-break:break-all;">${esc(n.chave)}</div></td>
-    <td style="text-align:right; white-space:nowrap;">${rtBRL(n.valor||0)}</td></tr>`).join('');
+    <td style="text-align:right; white-space:nowrap;">${rtBRL(n.valor||0)}</td>
+    <td style="text-align:right; white-space:nowrap;">${n.cbs>0?`<b>${rtBRL(n.cbs)}</b>`:'<span class="rt-mut" title="Nota sem CBS destacada: não há o que recolher por RAD">—</span>'}</td></tr>`).join('');
   openModal(`<h3>Gerar DARF do RAD</h3>
     <div style="font-size:12.5px; color:var(--ink-soft); margin-bottom:8px;">Selecione as notas de compra (DF-e) cujo CBS você quer recolher como adquirente (pagamento total). A emissão é feita direto na Receita Federal.</div>
-    <div style="max-height:320px; overflow:auto; border:1px solid var(--rule); border-radius:8px;"><table class="data-table"><thead><tr><th style="width:36px;"></th><th>Nota / fornecedor</th><th style="text-align:right;">Valor</th></tr></thead><tbody>${linhas}</tbody></table></div>
+    <div style="max-height:320px; overflow:auto; border:1px solid var(--rule); border-radius:8px;"><table class="data-table"><thead><tr><th style="width:36px;"></th><th>Nota / fornecedor</th><th style="text-align:right;">Valor da nota</th><th style="text-align:right;" title="CBS destacada no XML da nota — é o valor que o DARF do RAD deve trazer">CBS da nota</th></tr></thead><tbody>${linhas}</tbody></table></div>
+    <div class="rt-mut" style="font-size:11.5px; margin-top:6px;">Só aparecem compras de verdade em que a empresa é a destinatária (remessa, transferência, devolução e carga de terceiros ficam fora). CBS marcada: <b id="radCbsSel">R$ 0,00</b> — o DARF gerado pela Receita é conferido com este valor.</div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancelar</button><button class="btn primary" id="radDarfGerar">Gerar DARF</button></div>
     <div id="radDarfOut" style="margin-top:10px;"></div>`);
+  const somaSel = ()=>[...document.querySelectorAll('.radChk:checked')].reduce((a,c)=>a+(Number(c.dataset.cbs)||0),0);
+  document.querySelectorAll('.radChk').forEach(c=>c.addEventListener('change', ()=>{ document.getElementById('radCbsSel').textContent = rtBRL(somaSel()); }));
   document.getElementById('radDarfGerar').addEventListener('click', async (ev)=>{
     const b=ev.currentTarget; const chks=[...document.querySelectorAll('.radChk:checked')];
+    const cbsEsperada = Math.round(somaSel()*100)/100;
     if(!chks.length){ toast('Marque ao menos uma nota.','err'); return; }
     const itens = chks.map(c=>({ chaveDFE: c.dataset.chave, opcaoPagamento:'PAGAMENTO_TOTAL' }));
     b.disabled=true; b.textContent='Gerando…';
@@ -11677,6 +11692,9 @@ async function radGerarDarfModal(empresaId, de, ate){
         const ip = res.informacoesPagamento||{};
         out.innerHTML = `<div class="tag ok">DARF gerado</div>
           <div style="margin-top:6px; font-size:13px;">Valor: <b>${rtBRL(ip.valorDarfTotal||0)}</b> · vencimento ${esc(ip.dataMaximaPagamento||'—')}</div>
+          <div style="margin-top:6px; font-size:12.5px;">${Math.abs((Number(ip.valorDarfTotal)||0) - cbsEsperada) <= 0.01
+            ? `<span style="color:#0ca30c;">✔ Confere com a CBS das notas marcadas (${rtBRL(cbsEsperada)}).</span>`
+            : `<span style="color:#d03b3b;">⚠ Diferente da CBS das notas marcadas: a Receita calculou ${rtBRL(ip.valorDarfTotal||0)} e os XMLs somam ${rtBRL(cbsEsperada)} (diferença ${rtBRL((Number(ip.valorDarfTotal)||0) - cbsEsperada)}). Pode haver juros/multa, pagamento anterior ou nota que a Receita enxerga diferente — confira antes de pagar.</span>`}</div>
           ${res.darf.linkDarfPDF?`<div style="margin-top:6px;"><a class="btn small" href="${esc(res.darf.linkDarfPDF)}" target="_blank" rel="noopener">⬇ Baixar DARF (PDF)</a></div>`:''}
           ${res.darf.codigoBarras?`<div style="margin-top:6px; font-size:11px; word-break:break-all;"><b>Código de barras:</b> ${esc(res.darf.codigoBarras)}</div>`:''}
           ${res.darf.chavePIX?`<div style="margin-top:4px; font-size:11px; word-break:break-all;"><b>PIX:</b> ${esc(res.darf.chavePIX)}</div>`:''}`;
@@ -11717,7 +11735,53 @@ function radRecolhimentosHtml(arq){
     <td>${esc(c.pa||'')}</td><td>${esc(fmtCnpjCpf(c.niFornecedor||''))}</td><td>${esc(p.numeroDARF||'')}</td>
     <td style="text-align:right;">${rtBRL(c.total||0)}</td></tr>`))).join('');
   if(!linhas) return `<div class="empty-state" style="color:#0ca30c;">✔ Nenhum recolhimento (RAD) no período consultado.</div>`;
-  return `<div class="tag ok">Recolhimentos (RAD)</div><table class="data-table" style="margin-top:6px;"><thead><tr><th>Período</th><th>Fornecedor</th><th>DARF</th><th style="text-align:right;">Total</th></tr></thead><tbody>${linhas}</tbody></table>`;
+  // Cruzamento com a auditoria: o que a RECEITA registra de RAD por fornecedor × a CBS das notas dele no período da tela.
+  const so = v=>String(v||'').replace(/\D/g,'');
+  const pago = new Map();
+  aps.forEach(a=>(a.pagamentos||[]).forEach(p=>(p.composicao||[]).forEach(c=>{ const k = so(c.niFornecedor); pago.set(k, (pago.get(k)||0) + (Number(c.total)||0)); })));
+  const aud = (window._radAuditoria && window._radAuditoria.fornecedores) || [];
+  const cruz = [...pago.entries()].map(([cnpj, total])=>{
+    const f = aud.find(x=>so(x.cnpj)===cnpj);
+    const cbs = f ? (f.cbsDestacada||0) + (f.cbsRisco||0) : null;
+    return `<tr><td>${f?`<b>${esc(f.nome)}</b><div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(cnpj))}</div>`:esc(fmtCnpjCpf(cnpj))}</td>
+      <td style="text-align:right;">${rtBRL(total)}</td><td style="text-align:right;">${cbs==null?'<span class="rt-mut">sem notas no período da tela</span>':rtBRL(cbs)}</td>
+      <td>${cbs==null?'—':Math.abs(total-cbs)<=0.01?'<span style="color:#0ca30c;">✔ RAD = CBS das notas</span>':total<cbs?`<span style="color:#d08a1b;">RAD cobre ${rtBRL(total)} de ${rtBRL(cbs)} — faltam ${rtBRL(cbs-total)}</span>`:`<span style="color:#d03b3b;">RAD maior que a CBS das notas em ${rtBRL(total-cbs)} (período diferente ou juros/multa)</span>`}</td></tr>`;
+  }).join('');
+  return `<div class="tag ok">Recolhimentos (RAD)</div><table class="data-table" style="margin-top:6px;"><thead><tr><th>Período</th><th>Fornecedor</th><th>DARF</th><th style="text-align:right;">Total</th></tr></thead><tbody>${linhas}</tbody></table>
+    <div class="rt-card-t" style="margin-top:14px;">🔗 Cruzamento: Receita (RAD recolhido) × CBS das notas</div>
+    <div class="rt-mut" style="font-size:11.5px; margin-bottom:4px;">CBS das notas = destacada + em risco, no período escolhido na tela. Se o período do recolhimento for outro, ajuste as datas para comparar.</div>
+    <table class="data-table"><thead><tr><th>Fornecedor</th><th style="text-align:right;">RAD na Receita</th><th style="text-align:right;">CBS das notas</th><th>Situação</th></tr></thead><tbody>${cruz}</tbody></table>`;
+}
+// Cruzamento automático (Auditoria × RAD × Calculadora da Receita): mostra as conferências que o servidor faz a
+// cada auditoria — somas por fornecedor × totais, memória de cálculo, regras e alíquotas oficiais — e o resultado
+// da conferência do NOSSO cálculo com o cálculo da Calculadora oficial. Aparece nas abas Auditoria e RAD.
+function rtCruzamentoHtml(d){
+  const c = d.cruzamento, co = d.calculoOficial, fo = d.fontes || {};
+  if(!c) return '';
+  const rg = fo.regras || {}, al = fo.aliquotas || {};
+  const ruins = (c.itens||[]).filter(i=>!i.ok);
+  const pct = v => v==null ? '—' : String(v).replace('.',',')+'%';
+  const anos = Object.keys(al).sort();
+  const aliqTxt = anos.map(a=>`<b>${a}</b>: CBS ${pct(al[a].pCBS==null && a==='2027' ? fo.cbs2027Estimada : al[a].pCBS)} · IBS ${pct((al[a].pIBSUF||0)+(al[a].pIBSMun||0))} ${al[a].oficial?'<span style="color:#0ca30c;">(oficial)</span>':'<span style="color:#d08a1b;">(estimada — a Receita ainda não publicou)</span>'}`).join(' &nbsp;·&nbsp; ');
+  const linhas = (c.itens||[]).map(i=>`<tr${i.ok?'':' style="background:rgba(214,69,69,.10);"'}><td style="white-space:normal;">${esc(i.nome)}</td><td style="text-align:right; white-space:nowrap;">${rtBRL(i.a)}<div class="rt-mut" style="font-size:10.5px;">${esc(i.rotuloA)}</div></td><td style="text-align:right; white-space:nowrap;">${rtBRL(i.b)}<div class="rt-mut" style="font-size:10.5px;">${esc(i.rotuloB)}</div></td><td style="white-space:nowrap;">${i.ok?'<span style="color:#0ca30c;">✔ bate</span>':`<span style="color:#d03b3b;">✖ diferença de ${rtBRL(i.a-i.b)}</span>`}</td></tr>`).join('');
+  let calc = '';
+  if(co && co.classificacoes){
+    const nd = (co.divergentes||[]).length, na = (co.ajustadas||[]).length, nn = (co.naoConferiveis||[]).length;
+    const totItens = (co.itensOficial||0) + (co.itensPendente||0);
+    calc = `${totItens?`<div style="margin-top:10px; font-size:13px; white-space:normal;"><b>Destaque dos fornecedores × cálculo oficial:</b> em <b>${rtNum(co.itensOficial||0)} de ${rtNum(totItens)}</b> itens com IBS/CBS destacado, o valor que o fornecedor <b>deveria</b> destacar é o do cálculo da Calculadora da Receita (base de cálculo pela fórmula oficial × alíquota e redução conferidas na Calculadora) — ${rtBRL(co.devidoOficial||0)} de ${rtBRL(co.devidoTotal||0)} devidos.${co.itensPendente?` Os outros ${rtNum(co.itensPendente)} usam classificação que a Calculadora ainda não calcula ou que está em conferência.`:''}</div>`:''}
+      <div style="margin-top:10px; font-size:13px;"><b>Cálculo conferido com a Calculadora oficial da Receita:</b> ${rtNum(co.classificacoes)} classificação(ões) nas notas — <span style="color:#0ca30c;">${rtNum(co.ok)} batem no centavo</span>${na?` · <span style="color:#d08a1b;">${na} ajustada(s) para a regra oficial</span>`:''}${nd?` · <span style="color:#d03b3b;">${nd} divergente(s)</span>`:''}${nn?` · ${nn} que a Calculadora ainda não calcula`:''}${co.pendentes?` · ${rtNum(co.pendentes)} em conferência agora`:''}.</div>
+      ${[...(co.divergentes||[]).map(x=>({...x, cor:'#d03b3b', t:'Divergente'})), ...(co.ajustadas||[]).map(x=>({...x, cor:'#d08a1b', t:'Ajustada'})), ...(co.naoConferiveis||[]).map(x=>({...x, cor:'#8a8f98', t:'Não conferível'}))].map(x=>`<div style="font-size:12px; margin-top:4px; white-space:normal;"><span class="rt-chip" style="--c:${x.cor};">${x.t} · cClassTrib ${esc(x.cClassTrib)}</span> ${esc(x.detalhe||'')}</div>`).join('')}`;
+  }
+  const log = (fo.regrasLog||[]).length ? `<details style="margin-top:8px;"><summary style="cursor:pointer; font-size:12.5px;">O que o robô de regras mudou sozinho (${fo.regrasLog.length})</summary>${fo.regrasLog.map(l=>`<div style="font-size:12px; margin-top:4px; white-space:normal;"><span class="rt-mut">${esc(String(l.quando||'').slice(0,16))}</span> — ${esc(l.texto)}</div>`).join('')}</details>` : '';
+  return `<div class="card rt-card" style="border-left:4px solid ${c.ok && !(co && (co.divergentes||[]).length) ? '#0ca30c' : '#d03b3b'};">
+    <div class="rt-card-t">🔗 Cruzamento automático — Auditoria × RAD × Calculadora da Receita</div>
+    <div class="rt-card-s">${c.ok ? `<b style="color:#0ca30c;">✔ As ${c.itens.length} conferências batem.</b> Os números da aba Auditoria, do ranking e da aba RAD saem do mesmo cálculo e fecham entre si.` : `<b style="color:#d03b3b;">✖ ${ruins.length} conferência(s) não bate(m)</b> — os totais abaixo deveriam ser iguais. Avise o suporte: é erro de cálculo do sistema, não das notas.`}</div>
+    <div style="font-size:12.5px; margin-bottom:8px; white-space:normal;"><b>Regras da Receita:</b> base ${esc(rg.versaoDb||'—')}${rg.dataVersao?` de ${fmtDateIso(rg.dataVersao)}`:''}${rg.conferidoEm?` · conferida em ${fmtDateIso(String(rg.conferidoEm).slice(0,10))}`:''}${rg.erro?` · <span style="color:#d08a1b;">última consulta falhou (${esc(rg.erro)}) — mantidas as regras anteriores</span>`:''}<br><b>Alíquotas:</b> ${aliqTxt || 'padrão da LC 214/2025 (robô ainda não consultou)'}</div>
+    <details${c.ok?'':' open'}><summary style="cursor:pointer; font-size:12.5px;">Ver as ${c.itens.length} conferências</summary>
+      <div style="overflow:auto; margin-top:6px;"><table class="data-table" style="font-size:12.5px;"><thead><tr><th>Conferência</th><th style="text-align:right;">Lado A</th><th style="text-align:right;">Lado B</th><th>Resultado</th></tr></thead><tbody>${linhas}</tbody></table></div>
+    </details>
+    ${calc}${log}
+  </div>`;
 }
 // Barra de progresso "efeito água" pro aguardo das consultas na Calculadora da RFB.
 function rtWaterBarHtml(pct, titulo, sub){
@@ -12006,6 +12070,7 @@ function rtPainelHtml(d, urlPdf){
     ${tile('NCM vencido', rtNum(k.ncmsVencidos), k.ncmsVencidos?'<span style="color:#d03b3b;">⛔ código(s) extinto(s) na data da emissão</span>':'todos os NCM vigentes na emissão')}
   </div>
 
+  ${rtCruzamentoHtml(d)}
   ${rtOperacoesHtml(k, S)}
   <div class="rt-grid2">
     <div class="card rt-card">

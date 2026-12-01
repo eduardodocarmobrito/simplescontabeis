@@ -13438,6 +13438,115 @@ async function reformaAtualizarTabelasOficiais(forcar = false) {
 setTimeout(() => void reformaAtualizarTabelasOficiais(), 90_000);
 setInterval(() => void reformaAtualizarTabelasOficiais(), 6 * 3_600_000);
 
+// ---- Robô de regras da Reforma (reavaliação do módulo, 2026-11-30) ----
+// Além das tabelas a cada 15 dias, a cada 6 h o robô:
+//  1) lê a VERSÃO da base de regras da Calculadora oficial — mudou, baixa as tabelas na hora (sem esperar os
+//     15 dias) e refaz a conferência do cálculo;
+//  2) lê as ALÍQUOTAS oficiais (CBS, IBS estadual e municipal) do ano corrente e de 2027 — quando a CBS de
+//     2027 for publicada, a estimativa de 11,2% é trocada pela oficial sozinha;
+//  3) confere o NOSSO cálculo contra o cálculo da Calculadora para cada classificação (cClassTrib) vista nas
+//     notas — divergência de redução é ajustada para a oficial e fica registrada.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_regras_versao (versao_db TEXT PRIMARY KEY, data_versao TEXT, descricao TEXT, visto_em TEXT DEFAULT (datetime('now')))`);
+sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_aliquotas (ano INTEGER PRIMARY KEY, p_cbs REAL, p_ibs_uf REAL, p_ibs_mun REAL, consultado_em TEXT)`);
+sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_regras_log (id INTEGER PRIMARY KEY AUTOINCREMENT, quando TEXT DEFAULT (datetime('now')), texto TEXT NOT NULL)`);
+sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_calc_conferencia (
+  ano INTEGER NOT NULL, cclasstrib TEXT NOT NULL, cst TEXT, ncm TEXT, situacao TEXT NOT NULL, -- ok | ajustada | divergente | nao_conferivel
+  detalhe TEXT, memoria TEXT, p_red_cbs REAL, p_red_ibs REAL, versao_db TEXT, consultado_em TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (ano, cclasstrib))`);
+const reformaRegras: { versaoDb: string | null; dataVersao: string | null; descricao: string | null; conferidoEm: string | null; erro: string | null } = { versaoDb: null, dataVersao: null, descricao: null, conferidoEm: null, erro: null };
+function reformaRegrasLog(texto: string) { try { sqlite.prepare(`INSERT INTO reforma_regras_log (texto) VALUES (?)`).run(texto); console.log(`[Reforma/regras] ${texto}`); } catch {} }
+{
+  // Boot: reaplica o que o robô já aprendeu (alíquotas oficiais, reduções ajustadas e a última versão vista).
+  const al = sqlite.prepare(`SELECT ano, p_cbs, p_ibs_uf, p_ibs_mun, consultado_em FROM reforma_aliquotas`).all() as any[];
+  if (al.length) reformaAuditoria.definirAliquotasOficiais(al.map((a) => ({ ano: a.ano, pCBS: a.p_cbs, pIBSUF: a.p_ibs_uf, pIBSMun: a.p_ibs_mun, conferidoEm: a.consultado_em })));
+  for (const c of sqlite.prepare(`SELECT cclasstrib, p_red_cbs, p_red_ibs FROM reforma_calc_conferencia WHERE situacao = 'ajustada'`).all() as any[]) reformaAuditoria.ajustarReducaoOficial(c.cclasstrib, Number(c.p_red_ibs) || 0, Number(c.p_red_cbs) || 0);
+  const v = sqlite.prepare(`SELECT versao_db, data_versao, descricao, visto_em FROM reforma_regras_versao ORDER BY visto_em DESC LIMIT 1`).get() as any;
+  if (v) Object.assign(reformaRegras, { versaoDb: v.versao_db, dataVersao: v.data_versao, descricao: v.descricao });
+}
+// Conferência do cálculo: classificações vistas nas notas que ainda não foram conferidas nesta versão das regras.
+const reformaCalcFila = new Map<string, { ano: number; cst: string; cClassTrib: string; ncm: string; uf: string; municipio: string }>();
+let reformaCalcRodando = false;
+function reformaConferirClassificacoes(combos: { ano: number; cst: string; cClassTrib: string; ncm: string; uf: string; municipio: string }[]): number {
+  const tem = sqlite.prepare(`SELECT 1 FROM reforma_calc_conferencia WHERE ano = ? AND cclasstrib = ?`);
+  let pend = 0;
+  for (const c of combos) {
+    if (tem.get(c.ano, c.cClassTrib)) continue;
+    pend++;
+    reformaCalcFila.set(`${c.ano}|${c.cClassTrib}`, c);
+  }
+  if (reformaCalcFila.size && !reformaCalcRodando) void reformaProcessarConferencia();
+  return pend;
+}
+async function reformaProcessarConferencia() {
+  reformaCalcRodando = true;
+  const grava = sqlite.prepare(`INSERT OR REPLACE INTO reforma_calc_conferencia (ano, cclasstrib, cst, ncm, situacao, detalhe, memoria, p_red_cbs, p_red_ibs, versao_db, consultado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`);
+  try {
+    while (reformaCalcFila.size) {
+      const [k, c] = reformaCalcFila.entries().next().value as [string, { ano: number; cst: string; cClassTrib: string; ncm: string; uf: string; municipio: string }];
+      reformaCalcFila.delete(k);
+      const hoje = new Date().toISOString().slice(0, 10);
+      const data = `${c.ano}-12-31` < hoje ? `${c.ano}-12-31` : hoje;
+      const BASE = 1000;
+      try {
+        const of = await reformaAuditoria.calcularOficialApi({ data, uf: c.uf, municipio: c.municipio, ncm: c.ncm, cst: c.cst, cClassTrib: c.cClassTrib, base: BASE });
+        const nosso = reformaAuditoria.calcularInterno(c.cClassTrib, c.ano, BASE);
+        if (!of.ok) { grava.run(c.ano, c.cClassTrib, c.cst, c.ncm, "nao_conferivel", `A Calculadora oficial não calcula esta classificação: ${of.erro}`.slice(0, 400), null, null, null, reformaRegras.versaoDb); continue; }
+        if (!nosso) { grava.run(c.ano, c.cClassTrib, c.cst, c.ncm, "nao_conferivel", "Classificação de regime próprio (sem regra de valor no motor).", of.calc.memoria.slice(0, 600), of.calc.pRedCBS, of.calc.pRedIBS, reformaRegras.versaoDb); continue; }
+        const bate = Math.abs(nosso.vCBS - of.calc.vCBS) < 0.005 && Math.abs(nosso.vIBSUF - of.calc.vIBSUF) < 0.005 && Math.abs(nosso.vIBSMun - of.calc.vIBSMun) < 0.005;
+        if (bate) { grava.run(c.ano, c.cClassTrib, c.cst, c.ncm, "ok", null, of.calc.memoria.slice(0, 600), of.calc.pRedCBS, of.calc.pRedIBS, reformaRegras.versaoDb); continue; }
+        const detalhe = `Sobre base de R$ 1.000,00: o sistema calculava CBS ${nosso.vCBS.toFixed(2)} + IBS ${(nosso.vIBSUF + nosso.vIBSMun).toFixed(2)} (redução ${nosso.pRedCBS}%); a Calculadora oficial calcula CBS ${of.calc.vCBS.toFixed(2)} + IBS ${(of.calc.vIBSUF + of.calc.vIBSMun).toFixed(2)} (redução ${of.calc.pRedCBS}%).`;
+        // Só a REDUÇÃO diferente é ajustável sozinha; outra causa (alíquota, regra da classificação) fica como divergência à vista.
+        const mud = of.calc.pRedCBS !== nosso.pRedCBS || of.calc.pRedIBS !== nosso.pRedIBS ? reformaAuditoria.ajustarReducaoOficial(c.cClassTrib, of.calc.pRedIBS, of.calc.pRedCBS) : null;
+        const depois = mud ? reformaAuditoria.calcularInterno(c.cClassTrib, c.ano, BASE) : null;
+        const resolveu = !!depois && Math.abs(depois.vCBS - of.calc.vCBS) < 0.005 && Math.abs(depois.vIBSUF - of.calc.vIBSUF) < 0.005;
+        grava.run(c.ano, c.cClassTrib, c.cst, c.ncm, resolveu ? "ajustada" : "divergente", detalhe, of.calc.memoria.slice(0, 600), of.calc.pRedCBS, of.calc.pRedIBS, reformaRegras.versaoDb);
+        reformaRegrasLog(resolveu ? `${mud} — ${detalhe}` : `DIVERGÊNCIA no cálculo do cClassTrib ${c.cClassTrib} (${c.ano}): ${detalhe}`);
+      } catch (e: any) {
+        reformaRegras.erro = e.message; // API fora do ar: para aqui; a próxima auditoria/rodada do robô recoloca na fila
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } finally {
+    reformaCalcRodando = false;
+  }
+}
+async function reformaRoboRegras() {
+  try {
+    // 1) Versão da base de regras.
+    const v = await reformaAuditoria.consultarVersaoRegrasApi();
+    const conhecida = sqlite.prepare(`SELECT 1 FROM reforma_regras_versao WHERE versao_db = ?`).get(v.versaoDb);
+    const primeira = !(sqlite.prepare(`SELECT COUNT(*) n FROM reforma_regras_versao`).get() as any).n;
+    if (!conhecida) {
+      sqlite.prepare(`INSERT INTO reforma_regras_versao (versao_db, data_versao, descricao) VALUES (?, ?, ?)`).run(v.versaoDb, v.dataVersaoDb, v.descricao);
+      if (!primeira) {
+        reformaRegrasLog(`Base de regras da Receita atualizada: ${reformaRegras.versaoDb || "?"} → ${v.versaoDb} (${v.dataVersaoDb}) — ${v.descricao}`);
+        sqlite.prepare(`DELETE FROM reforma_calc_conferencia`).run(); // reconferir o cálculo com as regras novas
+        await reformaAtualizarTabelasOficiais(true);
+      }
+    }
+    Object.assign(reformaRegras, { versaoDb: v.versaoDb, dataVersao: v.dataVersaoDb, descricao: v.descricao, conferidoEm: new Date().toISOString(), erro: null });
+    // 2) Alíquotas oficiais: ano corrente, o seguinte e 2027 (UF/município mais comum entre as empresas).
+    const mun = (sqlite.prepare(`SELECT codigo_municipio_ibge AS m, COUNT(*) n FROM empresas WHERE length(codigo_municipio_ibge) = 7 GROUP BY 1 ORDER BY n DESC LIMIT 1`).get() as any)?.m || null;
+    const uf = mun ? Number(String(mun).slice(0, 2)) : null;
+    const anoAtual = new Date().getFullYear(), hoje = new Date().toISOString().slice(0, 10);
+    const lidas: { ano: number; pCBS: number | null; pIBSUF: number | null; pIBSMun: number | null; conferidoEm: string }[] = [];
+    for (const ano of [...new Set([anoAtual, anoAtual + 1, 2027])]) {
+      const a = await reformaAuditoria.consultarAliquotasApi(ano === anoAtual ? hoje : `${ano}-01-01`, uf, mun);
+      lidas.push({ ano, ...a, conferidoEm: hoje });
+      if (a.pCBS != null || a.pIBSUF != null) sqlite.prepare(`INSERT OR REPLACE INTO reforma_aliquotas (ano, p_cbs, p_ibs_uf, p_ibs_mun, consultado_em) VALUES (?, ?, ?, ?, ?)`).run(ano, a.pCBS, a.pIBSUF, a.pIBSMun, hoje);
+    }
+    for (const m of reformaAuditoria.definirAliquotasOficiais(lidas)) reformaRegrasLog(m);
+    // 3) Conferência do cálculo: o que ficou na fila (as auditorias alimentam).
+    if (reformaCalcFila.size && !reformaCalcRodando) void reformaProcessarConferencia();
+  } catch (e: any) {
+    reformaRegras.erro = e.message;
+    console.error("[Reforma/regras] falha no robô (mantidas as regras atuais):", e.message);
+  }
+}
+setTimeout(() => void reformaRoboRegras(), 120_000);
+setInterval(() => void reformaRoboRegras(), 6 * 3_600_000);
+
 const REGIME_CLIENTE_LABEL: Record<string, string> = { simples_nacional: "Simples Nacional", mei: "MEI", lucro_presumido: "Lucro Presumido", lucro_real: "Lucro Real", produtor_rural: "Produtor Rural", terceirizados: "Terceirizados" };
 // Recomendação, na auditoria das notas de SAÍDA, pra empresa corrigir o próprio emissor/cadastro.
 const REFORMA_RECO_SAIDA: Record<string, string> = {
@@ -13602,7 +13711,12 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const deTerceiros = saida ? [] : notas.filter((nt) => !ehDestinataria(nt));
   if (deTerceiros.length) notas = notas.filter((nt) => ehDestinataria(nt));
   const pendentes = reformaEnfileirar(reformaAuditoria.paresParaValidar(notas), reformaAuditoria.ncmsParaConfirmarVigencia(notas));
-  const res = notas.map((nt) => reformaAuditoria.auditarNota(nt, reformaConsultaNcm, reformaConsultaVigencia));
+  // Conferência do NOSSO cálculo com a Calculadora oficial, por classificação vista nestas notas (robô de regras).
+  const combosCalc = reformaAuditoria.classificacoesParaConferir(notas);
+  const calcPendentes = reformaConferirClassificacoes(combosCalc);
+  const sitCalc = sqlite.prepare(`SELECT situacao FROM reforma_calc_conferencia WHERE ano = ? AND cclasstrib = ?`);
+  const reformaConsultaCalculo = (ano: number, cClassTrib: string) => (sitCalc.get(ano, cClassTrib) as any)?.situacao as string | undefined;
+  const res = notas.map((nt) => reformaAuditoria.auditarNota(nt, reformaConsultaNcm, reformaConsultaVigencia, reformaConsultaCalculo));
 
   // Meses do período pelos DIAS efetivamente cobertos (até hoje, se o filtro vai além) — antes contava mês
   // do filtro inteiro (mês corrente parcial = mês cheio; 15→14 = 2 meses) e distorcia a anualização.
@@ -13676,8 +13790,9 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       }
     }
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
-    if (saida) f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); // IBS/CBS destacado nas vendas
-    else { f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
+    if (saida) { f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); f.cbsDestacada = (f.cbsDestacada || 0) + nt.itens.reduce((a, i) => a + (i.cbs?.v || 0), 0); } // IBS/CBS destacado nas vendas (e só a CBS, pro resumo do RAD)
+    else { f.cbsDestacada = (f.cbsDestacada || 0) + r.credito.cbsAproveitavel; f.cbsRisco = (f.cbsRisco || 0) + r.credito.cbsRisco;
+      f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
       f.destacadoMenor = (f.destacadoMenor || 0) + r.credito.destacadoMenor; f.destacadoMenor2027 = (f.destacadoMenor2027 || 0) + r.credito.destacadoMenor2027;
       f.devido += r.credito.devido; f.destacadoConferido += r.credito.destacadoConferido; f.destacadoSemRegra += r.credito.destacadoSemRegra;
       f.devidoIndefinido += r.credito.devidoIndefinido; f.itensDivergentes += r.credito.itensDivergentes; f.itensArredondamento += r.credito.itensArredondamento;
@@ -13772,6 +13887,8 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
         : f.alta || f.media ? `${f.alta + f.media} erro(s) no preenchimento da nota${perda2027 > 0 ? " · crédito em jogo" : ""}`
         : perda2027 > 0 ? (f.regime === "mei" ? "Nota certa, mas MEI não gera crédito" : f.regime === "sn_dentro" ? "Nota certa, mas o Simples gera crédito menor" : f.regime === "sn_indefinido" ? "Nota certa, mas fornecedor do Simples: crédito não garantido" : "Nota certa, mas parte do crédito está em jogo")
         : "Nota certa e crédito garantido",
+      // Só a CBS do crédito (o RAD/DARF na Receita é da CBS) e o crédito de 2027 item a item (mesma conta do "em jogo").
+      cbsDestacada: r2(f.cbsDestacada || 0), cbsRisco: saida ? null : r2(f.cbsRisco || 0), credito2027: saida ? null : r2(f.aproveitavel2027 || 0), referencia2027: saida ? null : r2(f.referencia2027 || 0),
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
@@ -13812,8 +13929,50 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     naoVigente: nn.naoVigente, foraAnexo: nn.foraAnexo, reducaoEsquecida: nn.reducaoEsquecida, semGrupo: nn.semGrupo,
   })).sort((a, b) => b.valor - a.valor);
   const perda2027 = Math.max(0, r2(ref27 - aprov27));
+  // ---- Cruzamento automático: os totais das telas (Auditoria, ranking, RAD, relatório) saem todos daqui; estas
+  // conferências provam que as somas por fornecedor fecham com os totais e com a memória de cálculo. Qualquer
+  // diferença aparece na tela (pedido 2026-11-30: o "crédito em jogo" tem que bater com o RAD).
+  const somaF = (f: (x: any) => number) => r2(fornecedores.reduce((a: number, x: any) => a + (f(x) || 0), 0));
+  const cruz: { nome: string; a: number; b: number; rotuloA: string; rotuloB: string; ok: boolean }[] = [];
+  const confere = (nome: string, rotuloA: string, a: number, rotuloB: string, b: number, tol = 0.05) => cruz.push({ nome, rotuloA, a: r2(a), rotuloB, b: r2(b), ok: Math.abs(a - b) <= tol });
+  let calculoOficial: any = { classificacoes: 0, pendentes: 0, ok: 0, ajustadas: [], divergentes: [], naoConferiveis: [], itensOficial: 0, itensPendente: 0, devidoOficial: 0, devidoTotal: 0 };
+  try {
+  if (!saida) {
+    const tolF = Math.max(0.05, fornecedores.length * 0.006); // arredondamento de centavo por fornecedor
+    confere("Crédito destacado (aproveitável)", "soma dos fornecedores", somaF((x) => x.creditoDestacado), "total da auditoria", soma((r) => r.credito.aproveitavel), tolF);
+    confere("Crédito em risco de glosa", "soma dos fornecedores (aba RAD)", somaF((x) => x.risco), "total da auditoria", soma((r) => r.credito.risco), tolF);
+    confere("CBS destacada (base do RAD)", "soma dos fornecedores", somaF((x) => x.cbsDestacada), "total da auditoria", soma((r) => r.credito.cbsAproveitavel), tolF);
+    confere("CBS em risco (valor do DARF do RAD)", "soma dos fornecedores", somaF((x) => x.cbsRisco), "total da auditoria", soma((r) => r.credito.cbsRisco), tolF);
+    confere("Crédito em jogo (alíquotas de 2027)", "soma dos fornecedores (ranking e RAD)", somaF((x) => x.perda2027), "referência − aproveitável de 2027", perda2027, tolF);
+    confere("Crédito em jogo × memória de cálculo", "soma das memórias por fornecedor", r2(fornecedores.reduce((a: number, x: any) => a + ((x.memoria2027?.perdaPeriodo as number) || 0), 0)), "soma dos fornecedores", somaF((x) => x.perda2027), tolF);
+    confere("Deveria ser destacado − destacado", "devido − destacado (aba RAD)", somaF((x) => (x.devidoDestaque ?? 0) - (x.destacadoTotal ?? 0)), "a menos − a mais, item a item", r2(soma((r) => r.credito.devido) - soma((r) => r.credito.destacadoConferido)), tolF);
+  }
+  confere(saida ? "Vendas auditadas" : "Compras auditadas", "soma dos fornecedores", somaF((x) => x.valor), "total da auditoria", soma((r) => r.valorOneroso), Math.max(0.05, fornecedores.length * 0.006));
+  confere("Natureza das operações (CFOP)", "soma do quadro por natureza", r2([...opMap.values()].reduce((a, o) => a + o.valor, 0)), "valor das notas", soma((r) => r.nota.vNF), Math.max(0.05, res.length * 0.011));
+  // Conferência do cálculo com a Calculadora oficial, para as classificações destas notas.
+  const confRows = combosCalc.length
+    ? (sqlite.prepare(`SELECT ano, cclasstrib, situacao, detalhe FROM reforma_calc_conferencia WHERE (ano || '|' || cclasstrib) IN (${combosCalc.map(() => "?").join(",")})`).all(...combosCalc.map((c) => `${c.ano}|${c.cClassTrib}`)) as any[])
+    : [];
+  calculoOficial = {
+    // Itens com destaque de fornecedor do regime regular: em quantos o "deveria ser destacado" é o cálculo oficial.
+    itensOficial: res.reduce((a, r) => a + r.credito.itensCalculoOficial, 0), itensPendente: res.reduce((a, r) => a + r.credito.itensCalculoPendente, 0),
+    devidoOficial: soma((r) => r.credito.devidoOficial), devidoTotal: soma((r) => r.credito.devido),
+    classificacoes: combosCalc.length, pendentes: calcPendentes,
+    ok: confRows.filter((x) => x.situacao === "ok").length, ajustadas: confRows.filter((x) => x.situacao === "ajustada").map((x) => ({ cClassTrib: x.cclasstrib, detalhe: x.detalhe })),
+    divergentes: confRows.filter((x) => x.situacao === "divergente").map((x) => ({ cClassTrib: x.cclasstrib, detalhe: x.detalhe })),
+    naoConferiveis: confRows.filter((x) => x.situacao === "nao_conferivel").map((x) => ({ cClassTrib: x.cclasstrib, detalhe: x.detalhe })),
+  };
+  const ruins = cruz.filter((c) => !c.ok);
+  if (ruins.length) console.warn(`[Reforma/cruzamento] empresa ${empresaId} ${de}..${ate} (${direcao}): ${ruins.map((c) => `${c.nome}: ${c.a} x ${c.b}`).join(" | ")}`);
+  } catch (e: any) {
+    // A conferência nunca derruba a auditoria: sem ela, a tela só não mostra o quadro do cruzamento.
+    console.error("[Reforma/cruzamento] falhou:", e.message);
+    cruz.push({ nome: "Conferência automática indisponível", rotuloA: e.message, a: 0, rotuloB: "", b: 0, ok: false });
+  }
   return {
     direcao,
+    cruzamento: { ok: cruz.every((c) => c.ok), itens: cruz },
+    calculoOficial,
     empresa: {
       id: empresa.id, nome: empresa.nome, cnpj: empresa.cnpj, regime, regimeLabel: REGIME_CLIENTE_LABEL[regime] || regime,
       tomaCredito, tomaCreditoMotivo: produtor?.motivo || null, tomaCreditoEstimado: !!produtor?.estimado, nfseHabilitado: !!empresa.nfse_habilitado,
@@ -13827,10 +13986,13 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       versaoNcm: reformaAuditoria.VERSAO_TABELAS.ncm,
       atualizadoEm: reformaAuditoria.VERSAO_TABELAS.atualizadoEm,
       ultimasMudancas: reformaUltimasMudancas.slice(0, 30),
-      atualizacao: "Tabelas oficiais (NCM vigentes, cClassTrib e CST) atualizadas automaticamente a cada 15 dias pela API da Calculadora de Tributos (RFB/CGIBS).",
+      atualizacao: "A cada 6 horas o robô confere a versão da base de regras e as alíquotas na Calculadora de Tributos (RFB/CGIBS); quando a Receita publica versão nova, as tabelas (NCM vigentes, cClassTrib e CST) são baixadas na hora — no mínimo a cada 15 dias. O cálculo de cada classificação usada nas notas é conferido com o cálculo da própria Calculadora.",
       notasTecnicas: "NT 2025.002-RTC v1.53 (IBS/CBS/IS na NF-e) · NT 2026.005 v1.00 (Simples Nacional)",
       api: "Calculadora de Tributos RFB/CGIBS — consumo.tributos.gov.br (NCM × cClassTrib e vigência do NCM)",
-      cbs2027Estimada: reformaAuditoria.CBS_2027_ESTIMADA,
+      cbs2027Estimada: reformaAuditoria.CBS_2027_ESTIMADA, cbs2027Oficial: reformaAuditoria.CBS_2027_OFICIAL,
+      // Robô de regras: versão da base da Receita, alíquotas oficiais por ano e o que mudou.
+      regras: { ...reformaRegras }, aliquotas: reformaAuditoria.ALIQUOTAS_FONTE,
+      regrasLog: (sqlite.prepare(`SELECT quando, texto FROM reforma_regras_log ORDER BY id DESC LIMIT 12`).all() as any[]),
     },
     validacao: { pendentes, naFila: reformaFila.size, erroApi: Date.now() < reformaApiPausaAte ? reformaApiUltimoErro : null },
     kpis: {
@@ -13956,9 +14118,22 @@ app.get("/api/rad/notas", blockCliente, requirePermissao("reforma", "visualizar"
   const de = String(req.query.de || ""), ate = String(req.query.ate || "");
   const emp = sqlite.prepare(`SELECT cnpj FROM empresas WHERE id = ?`).get(empresaId) as any;
   const cnpjEmp = String(emp?.cnpj || "").replace(/\D/g, "");
-  const rows = sqlite.prepare(`SELECT chave_acesso, emitente_nome, emitente_cnpj, valor_total, data_emissao FROM nfe_documentos WHERE empresa_id = ? AND tipo = 'nfe' AND chave_acesso IS NOT NULL AND chave_acesso <> '' AND (? = '' OR substr(data_emissao,1,10) >= ?) AND (? = '' OR substr(data_emissao,1,10) <= ?) ORDER BY data_emissao DESC`).all(empresaId, de, de, ate, ate) as any[];
+  // Garante a leitura dos tributos/natureza (cache v6) das notas do período antes de listar.
+  const pendRad = sqlite.prepare(`SELECT id FROM nfe_documentos d WHERE d.empresa_id = ? AND d.tipo = 'nfe' AND (? = '' OR substr(d.data_emissao,1,10) >= ?) AND (? = '' OR substr(d.data_emissao,1,10) <= ?) AND (d.tributos_parseado IS NULL OR d.tributos_parseado < ?) LIMIT 5000`).all(empresaId, de, de, ate, ate, NFE_TRIB_VERSAO) as any[];
+  if (pendRad.length) parsearECachearTributos(pendRad.map((x) => x.id));
+  // Só entra o que pode ter RAD: COMPRA de verdade (operação onerosa pelo CFOP, não nota de entrada do emitente),
+  // com a empresa como DESTINATÁRIA (a Sefaz também entrega a nota a quem é só o transportador) e não cancelada.
+  // Antes vinha toda nota recebida, sem o valor da CBS (reavaliação do módulo, 2026-11-30).
+  const rows = sqlite.prepare(
+    `SELECT d.chave_acesso, d.emitente_nome, d.emitente_cnpj, d.valor_total, d.data_emissao, COALESCE(d.valor_cbs,0) AS cbs, COALESCE(d.valor_ibs,0) AS ibs
+       FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
+      WHERE d.empresa_id = ? AND d.tipo = 'nfe' AND d.chave_acesso IS NOT NULL AND d.chave_acesso <> '' AND (? = '' OR substr(d.data_emissao,1,10) >= ?) AND (? = '' OR substr(d.data_emissao,1,10) <= ?)
+        AND COALESCE(d.tp_nf,1) <> 0 AND ${DESTINO_EH_EMPRESA_SQL} AND COALESCE(d.valor_oneroso, d.valor_total, 0) > 0
+        AND COALESCE(d.cancelada_xml,0) = 0 AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')
+      ORDER BY d.data_emissao DESC`
+  ).all(empresaId, de, de, ate, ate) as any[];
   const notas = rows.filter((r) => String(r.emitente_cnpj || "").replace(/\D/g, "") !== cnpjEmp).slice(0, 500)
-    .map((r) => ({ chave: r.chave_acesso, fornecedor: r.emitente_nome, fornecedorCnpj: r.emitente_cnpj, valor: r.valor_total, data: r.data_emissao }));
+    .map((r) => ({ chave: r.chave_acesso, fornecedor: r.emitente_nome, fornecedorCnpj: r.emitente_cnpj, valor: r.valor_total, data: r.data_emissao, cbs: Math.round(Number(r.cbs) * 100) / 100, ibs: Math.round(Number(r.ibs) * 100) / 100 }));
   res.json({ cnpjMatriz: cnpjEmp.slice(0, 8), items: notas });
 });
 app.post("/api/rad/gerar-darf", blockCliente, requirePermissao("reforma", "editar"), async (req, res) => {
