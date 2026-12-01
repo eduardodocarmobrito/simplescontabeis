@@ -17488,6 +17488,10 @@ async function renderMinhaAssinatura(moduloFiltro){
     const resultado = document.getElementById('assinaturaPagamentoResultado');
     resultado.innerHTML = `<div class="empty-state">Gerando cobrança…</div>`;
     try{
+      // Validade de cada módulo ANTES de pagar: na renovação antecipada o módulo já está "ativo", então
+      // o pagamento só conta como confirmado quando a validade avançar (antes o QR sumia em 5 segundos).
+      const antes = {};
+      try{ (await api('/financeiro/minha-empresa/modulos')).items.forEach(i=>{ antes[i.chave] = { status:i.status, ate:i.assinaturaAtivaAte||'' }; }); }catch(e){}
       const r = await api('/financeiro/minha-empresa/modulos/pagar', { method:'POST', body:{ modulos: chaves } });
       resultado.innerHTML = `
         <div class="card" style="background:var(--paper);">
@@ -17522,7 +17526,7 @@ async function renderMinhaAssinatura(moduloFiltro){
       ASSINATURA_POLL = setInterval(async ()=>{
         try{
           const { items: atualizados } = await api('/financeiro/minha-empresa/modulos');
-          const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); return m && m.status==='ativo'; });
+          const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); if(!m || m.status!=='ativo') return false; const a0=antes[ch]; return !a0 || a0.status!=='ativo' || String(m.assinaturaAtivaAte||'') > a0.ate; });
           if(todosLiberados){
             clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null;
             toast('Pagamento confirmado!','ok');
@@ -27419,6 +27423,8 @@ async function renderCfgAssinaturaPlataforma(box){
     const resultado = document.getElementById('cfgAssinaturaPagamentoResultado');
     resultado.innerHTML = `<div class="empty-state">Gerando cobrança…</div>`;
     try{
+      const antes = {}; // validade antes de pagar — na renovação antecipada só confirma quando ela avançar
+      try{ (await api('/escritorio/modulos')).items.forEach(i=>{ antes[i.chave] = { status:i.status, ate:i.assinaturaAtivaAte||'' }; }); }catch(e){}
       const r = await api('/escritorio/modulos/pagar', { method:'POST', body:{ modulos: chaves } });
       resultado.innerHTML = `
         <div class="card" style="background:var(--paper);">
@@ -27436,7 +27442,7 @@ async function renderCfgAssinaturaPlataforma(box){
       CFG_ASSINATURA_POLL = setInterval(async ()=>{
         try{
           const { items: atualizados } = await api('/escritorio/modulos');
-          const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); return m && m.status==='ativo'; });
+          const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); if(!m || m.status!=='ativo') return false; const a0=antes[ch]; return !a0 || a0.status!=='ativo' || String(m.assinaturaAtivaAte||'') > a0.ate; });
           if(todosLiberados){
             clearInterval(CFG_ASSINATURA_POLL); CFG_ASSINATURA_POLL=null;
             toast('Pagamento confirmado!','ok');
