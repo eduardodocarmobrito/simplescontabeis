@@ -9394,13 +9394,26 @@ function nfseCancelarModal(n){
     const justificativa = document.getElementById('ncJustificativa').value.trim();
     if(justificativa.length<15){ toast('A justificativa precisa ter pelo menos 15 caracteres.','err'); return; }
     if(!confirm('Confirma o cancelamento desta NFS-e? Essa ação não pode ser desfeita.')) return;
+    const desfazer = nfseCancelandoUi(document.getElementById('btnConfirmarCancelar'));
     try{
       const r = await api('/nfse/emissoes/'+n.id+'/cancelar', { method:'POST', body:{ motivo, justificativa } });
       closeModal();
       toast(r.avisoErro ? `NFS-e cancelada — mas o aviso ao cliente falhou: ${r.avisoErro}` : 'NFS-e cancelada.', r.avisoErro?'err':'ok');
       renderNfseNotas();
-    }catch(e){ toast(e.message,'err'); }
+    }catch(e){ desfazer(); toast(e.message,'err'); }
   });
+}
+// Cancelamento demora (o Sistema Nacional responde devagar): trava o modal e mostra a barra de progresso
+// até a resposta chegar. Devolve a função que desfaz (usada quando dá erro).
+function nfseCancelandoUi(btn){
+  const campos = [...btn.parentElement.querySelectorAll('select,textarea,button')];
+  campos.forEach(c=>c.disabled=true);
+  const rotulo = btn.textContent; btn.textContent = 'Cancelando…';
+  const barra = document.createElement('div');
+  barra.style.cssText = 'margin-top:14px;';
+  barra.innerHTML = `<div style="font-size:12.5px; margin-bottom:8px; color:var(--ink-soft);">Cancelando a NFS-e no Sistema Nacional — pode levar até um minuto. Não feche esta janela.</div><div class="waterbar waterbar-indet" style="height:22px; max-width:none;"><div class="waterbar-fill"></div></div>`;
+  btn.insertAdjacentElement('afterend', barra);
+  return ()=>{ barra.remove(); campos.forEach(c=>c.disabled=false); btn.textContent = rotulo; };
 }
 let NFSE_NOTAS_SELECIONADAS = new Set();
 let NFSE_NOTAS_FILTRO = { dataDe:'', dataAte:'', busca:'' };
@@ -15503,12 +15516,13 @@ function minhaNfseCancelarModal(n){
     const justificativa = document.getElementById('mncJustificativa').value.trim();
     if(justificativa.length<15){ toast('A justificativa precisa ter pelo menos 15 caracteres.','err'); return; }
     if(!confirm('Confirma o cancelamento desta NFS-e? Essa ação não pode ser desfeita.')) return;
+    const desfazer = nfseCancelandoUi(document.getElementById('btnConfirmarCancelarMinhaNfse'));
     try{
       await api('/nfse/minha-empresa/emissoes/'+n.id+'/cancelar', { method:'POST', body:{ motivo, justificativa } });
       closeModal();
       toast('NFS-e cancelada.','ok');
       renderMinhaNfseNotas();
-    }catch(e){ toast(e.message,'err'); }
+    }catch(e){ desfazer(); toast(e.message,'err'); }
   });
 }
 
