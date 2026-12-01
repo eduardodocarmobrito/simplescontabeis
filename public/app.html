@@ -11136,13 +11136,13 @@ async function pageOpenFinance(){
       <div class="card" style="margin-bottom:14px;">
         <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <b>Conexões bancárias</b>
-          ${podeEditar?`<button class="btn" id="ofConectar">+ Conectar conta ${OF_STATUS.modo==='sandbox'?'(sandbox)':''}</button>`:''}
+          ${podeEditar?`<div class="row" style="gap:8px; flex-wrap:wrap;"><button class="btn primary" id="ofImportarOfx" title="Extrato real: baixe o arquivo OFX no internet banking do banco e importe aqui. Não duplica lançamento já importado.">⬆️ Importar extrato (OFX)</button><input type="file" id="ofImportarOfxInput" accept=".ofx,.OFX,.qfx,.txt" multiple style="display:none;"><button class="btn" id="ofConectar">+ Conectar conta ${OF_STATUS.modo==='sandbox'?'(sandbox)':''}</button></div>`:''}
         </div>
         ${conexoes.length? `<div style="overflow-x:auto;"><table class="data-table" style="margin-top:10px;"><thead><tr><th>Banco</th><th>Conta</th><th>Conta contábil (banco)</th><th>Status</th><th>Validade do consentimento</th>${podeEditar?'<th></th>':''}</tr></thead><tbody>
           ${conexoes.flatMap(c=> (c.contas.length?c.contas:[{banco:'—',numero:'—'}]).map(a=>`<tr>
             <td>${ofBancoChip(a.banco, null)}</td><td style="white-space:nowrap;">${esc(a.numero||'—')}</td>
             <td style="white-space:nowrap;">${a.conta_contabil||a.contaContabil?`<span style="font-variant-numeric:tabular-nums;">${esc(a.contaContabil||a.conta_contabil)}</span>`:'<span class="mut">— definir</span>'}${podeEditar&&a.id?` <button class="btn" ${OF_BTN_SM} data-conta-cont="${a.id}" data-conta-val="${esc(a.contaContabil||'')}" data-conta-nome="${esc((a.banco||'')+' '+(a.numero||''))}" title="Definir conta contábil do banco">✎</button>`:''}</td>
-            <td><span class="tag ${c.status==='ativo'?'ok':''}">${c.status==='ativo'?'Ativo':(c.status==='revogado'?'Revogado':'Expirado')}</span></td>
+            <td><span class="tag ${c.status==='ativo'?'ok':''}">${c.status==='ativo'?'Ativo':(c.status==='revogado'?'Revogado':'Expirado')}</span> <span class="mut" style="font-size:11.5px;">${c.modo==='arquivo'?'extrato importado (OFX)':c.modo==='sandbox'?'dados de teste':''}</span></td>
             <td style="white-space:nowrap;">${c.validadeAte?ofDataBr(c.validadeAte):'—'}</td>
             ${podeEditar?`<td>${c.status==='ativo'?`<button class="btn" ${OF_BTN_SM} data-revogar="${c.id}">Revogar</button>`:''}</td>`:''}
           </tr>`)).join('')}
@@ -11196,7 +11196,31 @@ async function pageOpenFinance(){
     if($('ofContaLimpar')) $('ofContaLimpar').addEventListener('click', ()=>{ OF_CONTA='todas'; ofCarregar(); });
     if($('ofContaLimpar2')) $('ofContaLimpar2').addEventListener('click', e=>{ e.preventDefault(); OF_CONTA='todas'; ofCarregar(); });
     if($('ofConectar')) $('ofConectar').addEventListener('click', ()=> ofConectarModal());
-    painel.querySelectorAll('[data-revogar]').forEach(b=>b.addEventListener('click', async ()=>{ if(!confirm('Revogar o consentimento desta conexão?')) return; try{ await api('/open-finance/conexoes/'+b.dataset.revogar+'/revogar',{method:'POST'}); toast('Consentimento revogado.','ok'); ofCarregar(); }catch(e){ toast(e.message,'err'); } }));
+    if($('ofImportarOfx')){
+      const btn = $('ofImportarOfx'), inp = $('ofImportarOfxInput');
+      btn.addEventListener('click', ()=>inp.click());
+      inp.addEventListener('change', async ()=>{
+        const arqs = [...inp.files]; if(!arqs.length) return;
+        const orig = btn.textContent; btn.disabled = true; btn.textContent = 'Importando…';
+        const fd = new FormData(); fd.append('empresaId', OF_EMPRESA_ID); arqs.forEach(f=>fd.append('arquivos', f, f.name));
+        try{
+          const r = await api('/open-finance/importar-ofx', { method:'POST', body: fd });
+          const ok = r.resultados.filter(x=>x.ok), err = r.resultados.filter(x=>!x.ok);
+          const novas = ok.reduce((a,x)=>a+x.novas,0), total = ok.reduce((a,x)=>a+x.total,0);
+          const comps = [...new Set(ok.flatMap(x=>x.competencias))].sort();
+          const partes = [];
+          if(ok.length) partes.push(`${novas} lançamento(s) novo(s) de ${total} no arquivo${total-novas?` (${total-novas} já estavam importados)`:''} · ${ok.map(x=>x.banco+' '+x.conta).filter((v,i,a)=>a.indexOf(v)===i).join(', ')}`);
+          if(comps.length) partes.push('meses: '+comps.map(c=>c.slice(5,7)+'/'+c.slice(0,4)).join(', '));
+          if(err.length) partes.push(`${err.length} com erro: ${err.map(x=>x.erro).join(' · ')}`);
+          toast(partes.join(' — ') || 'Nada importado.', err.length && !ok.length ? 'err' : 'ok');
+          // Vai pro mês mais recente do extrato, se a competência aberta não estiver no arquivo.
+          if(comps.length && !comps.includes(OF_COMP)){ OF_COMP = comps[comps.length-1]; pageOpenFinance(); }
+          else ofCarregar();
+        }catch(e){ toast(e.message,'err'); }
+        finally{ inp.value=''; btn.disabled=false; btn.textContent=orig; }
+      });
+    }
+    painel.querySelectorAll('[data-revogar]').forEach(b=>b.addEventListener('click', async ()=>{ if(!confirm('Desativar esta conexão? Os lançamentos já importados continuam guardados.')) return; try{ await api('/open-finance/conexoes/'+b.dataset.revogar+'/revogar',{method:'POST'}); toast('Consentimento revogado.','ok'); ofCarregar(); }catch(e){ toast(e.message,'err'); } }));
     if($('ofSync')) $('ofSync').addEventListener('click', async ev=>{ ev.target.disabled=true; const o=ev.target.textContent; ev.target.textContent='Sincronizando…'; try{ const r = await api('/open-finance/sincronizar',{method:'POST',body:{empresaId:OF_EMPRESA_ID,competencia:OF_COMP}}); toast(r.novas+' novas transações (de '+r.total+' lidas · dedup por fitid).','ok'); ofCarregar(); }catch(e){ toast(e.message,'err'); ev.target.disabled=false; ev.target.textContent=o; } });
     if($('ofConciliar')) $('ofConciliar').addEventListener('click', async ()=>{ try{ const r = await api('/open-finance/conciliar',{method:'POST',body:{empresaId:OF_EMPRESA_ID,competencia:OF_COMP}}); toast(r.conciliadas+' conciliadas, '+r.sugeridas+' com sugestão (revise e confirme).','ok'); ofCarregar(); }catch(e){ toast(e.message,'err'); } });
     const ofContaQS = OF_CONTA!=='todas' ? '&contaId='+OF_CONTA : '';

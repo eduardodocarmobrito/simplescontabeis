@@ -9054,7 +9054,7 @@ async function ofConectarEmpresa(empresaId: number, escritorioId: number, bancoI
 async function ofSincronizar(empresaId: number, competencia: string) {
   const provider = openFinance.getProvider();
   const dataDe = competencia + "-01", dataAte = ofUltimoDiaMes(competencia);
-  const contas = sqlite.prepare(`SELECT c.* FROM of_contas c JOIN of_conexoes x ON x.id = c.conexao_id WHERE c.empresa_id = ? AND c.ativo = 1 AND x.status = 'ativo'`).all(empresaId) as any[];
+  const contas = sqlite.prepare(`SELECT c.* FROM of_contas c JOIN of_conexoes x ON x.id = c.conexao_id WHERE c.empresa_id = ? AND c.ativo = 1 AND x.status = 'ativo' AND x.modo != 'arquivo'`).all(empresaId) as any[];
   let novas = 0, total = 0;
   const ins = sqlite.prepare(`INSERT OR IGNORE INTO of_transacoes (conta_id, empresa_id, fitid, data, competencia, valor, descricao, tipo_ofx, tipo_mov, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente')`);
   for (const conta of contas) {
@@ -9194,6 +9194,53 @@ app.post("/api/open-finance/conectar", blockCliente, requirePermissao("open_fina
   if (!empresaId || !podeAcessarEmpresa(user, empresaId)) return res.status(400).json({ error: "Empresa inválida." });
   try { res.json(await ofConectarEmpresa(empresaId, user.escritorioId, req.body?.banco ? String(req.body.banco) : undefined)); }
   catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+// ---- Importar extrato OFX (arquivo baixado do internet banking) ----
+// Caminho de PRODUÇÃO sem agregador (pedido 2026-11-30: conta do escritório na Cresol): o extrato real entra por
+// arquivo. Vira uma conexão modo='arquivo' (sem consentimento/validade) + a conta do OFX (banco/agência/número) +
+// os lançamentos, sem duplicar (UNIQUE conta+FITID). O resto da tela (conciliar, aprender, Financeiro, exportar
+// pro Domínio) funciona igual. O "Sincronizar" não mexe em conta de arquivo.
+function ofImportarOfx(empresaId: number, escritorioId: number, conteudo: string, nomeArquivo: string) {
+  const ext = ofx.parseOfx(conteudo);
+  if (!ext.transacoes.length) throw new Error(`${nomeArquivo}: não achei lançamentos — confira se é um extrato no formato OFX.`);
+  const tagOfx = (t: string) => (conteudo.match(new RegExp(`<${t}>\\s*([^<\\r\\n]*)`, "i"))?.[1] || "").trim();
+  const bankId = tagOfx("BANKID").replace(/\D/g, "").replace(/^0+(?=\d{3})/, "").padStart(3, "0");
+  const agencia = tagOfx("BRANCHID").replace(/[^0-9Xx-]/g, ""), acct = tagOfx("ACCTID").replace(/[^0-9Xx-]/g, "") || String(ext.contaBanco || "").replace(/[^0-9Xx-]/g, "");
+  if (!acct) throw new Error(`${nomeArquivo}: o arquivo não informa o número da conta (ACCTID).`);
+  const banco = openFinance.BANCOS_OPEN_FINANCE.find((b) => b.bankId === bankId)?.banco || tagOfx("ORG") || (bankId !== "000" ? `Banco ${bankId}` : "Banco");
+  const numero = agencia ? `${agencia}/${acct}` : acct;
+  const idExterno = `ofx:${bankId}:${acct.replace(/\D/g, "")}`;
+  let conta = sqlite.prepare(`SELECT c.* FROM of_contas c JOIN of_conexoes x ON x.id = c.conexao_id WHERE c.empresa_id = ? AND c.id_externo = ? AND x.modo = 'arquivo' AND x.status = 'ativo'`).get(empresaId, idExterno) as any;
+  if (!conta) {
+    const cx = sqlite.prepare(`INSERT INTO of_conexoes (empresa_id, escritorio_id, provedor, modo, consent_id, status, validade_ate) VALUES (?, ?, 'Extrato importado (OFX)', 'arquivo', NULL, 'ativo', NULL)`).run(empresaId, escritorioId);
+    const r = sqlite.prepare(`INSERT INTO of_contas (conexao_id, empresa_id, id_externo, banco, bank_id, numero, tipo) VALUES (?, ?, ?, ?, ?, ?, 'conta_corrente')`).run(Number(cx.lastInsertRowid), empresaId, idExterno, banco, bankId, numero);
+    conta = sqlite.prepare(`SELECT * FROM of_contas WHERE id = ?`).get(Number(r.lastInsertRowid));
+  }
+  const ins = sqlite.prepare(`INSERT OR IGNORE INTO of_transacoes (conta_id, empresa_id, fitid, data, competencia, valor, descricao, tipo_ofx, tipo_mov, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente')`);
+  let novas = 0; const comps = new Set<string>();
+  for (const t of ext.transacoes) {
+    const r = ins.run(conta.id, empresaId, t.fitid, t.data, t.data.slice(0, 7), t.valor, t.descricao, t.tipoOfx, openFinance.classificarMovimento(t.descricao, t.tipoOfx));
+    if (r.changes) novas++;
+    comps.add(t.data.slice(0, 7));
+  }
+  return { arquivo: nomeArquivo, banco, conta: numero, total: ext.transacoes.length, novas, competencias: [...comps].sort() };
+}
+app.post("/api/open-finance/importar-ofx", blockCliente, requirePermissao("open_finance", "editar"), uploadLicencasBulk.array("arquivos", 24), (req, res) => {
+  const user = (req as any).user;
+  const empresaId = Number(req.body?.empresaId);
+  if (!empresaId || !podeAcessarEmpresa(user, empresaId)) return res.status(400).json({ error: "Empresa inválida." });
+  const arquivos = (req.files as Express.Multer.File[]) || [];
+  if (!arquivos.length) return res.status(400).json({ error: "Selecione o arquivo OFX do extrato." });
+  const resultados: any[] = [];
+  for (const f of arquivos) {
+    const nome = corrigirNomeArquivo(f.originalname);
+    try {
+      // OFX de banco brasileiro costuma vir em Windows-1252; se o UTF-8 trouxer caractere inválido, relê em latin1.
+      let txt = f.buffer.toString("utf8"); if (txt.includes("\uFFFD")) txt = f.buffer.toString("latin1");
+      resultados.push({ ok: true, ...ofImportarOfx(empresaId, user.escritorioId, txt, nome) });
+    } catch (e: any) { resultados.push({ ok: false, arquivo: nome, erro: e.message }); }
+  }
+  res.json({ resultados });
 });
 app.post("/api/open-finance/conexoes/:id/revogar", blockCliente, requirePermissao("open_finance", "editar"), (req, res) => {
   const user = (req as any).user;
