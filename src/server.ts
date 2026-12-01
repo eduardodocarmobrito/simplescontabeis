@@ -12795,17 +12795,17 @@ function nfeListarDocumentosQuery(
       condicoes.push(`d.integrado_financeiro = 1`);
     } else if (flag === "falta_integrar") {
       // Integrável (NF-e/NFC-e/NFS-e) ainda não integrada e não cancelada — o que precisa de atenção.
-      condicoes.push(`d.integrado_financeiro = 0 AND d.tipo IN ('nfe','nfce','nfse') AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`);
+      condicoes.push(`d.integrado_financeiro = 0 AND d.tipo IN ('nfe','nfce','nfse') AND (COALESCE(d.cancelada_xml,0) = 0 AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`);
     }
   }
   // "Cancelada de verdade" (pra riscar/destacar em vermelho na tela) é só o evento de cancelamento
   // da PRÓPRIA NF-e/NFC-e — exclui explicitamente "Cancelamento de CT-e"/"Cancelamento de MDF-e"
   // (ambos têm "Cancelamento" na descrição mas são sobre o transporte, não sobre a nota em si).
-  const notaCanceladaExpr = `EXISTS (
+  const notaCanceladaExpr = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (
     SELECT 1 FROM nfe_documentos ev
     WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso
       AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'
-  )`;
+  ))`;
   // Filtro por situação: só canceladas, ou só autorizadas (não canceladas e não evento).
   if (situacao === "canceladas") condicoes.push(`d.tipo != 'evento' AND ${notaCanceladaExpr}`);
   else if (situacao === "autorizadas") condicoes.push(`d.tipo != 'evento' AND NOT ${notaCanceladaExpr}`);
@@ -12934,7 +12934,7 @@ function nfeCalcularDashboard(user: any, empresaId: number, dataDe: string | nul
   // Entrada" e "Notas de Saída" mostrariam o mesmo resumo (misturando as duas), só a tabela embaixo
   // mudaria. direcao=null/undefined (telas do escritório) mantém o total combinado, como sempre foi.
   const whereDir = direcao === "emitida" ? `${where} AND ${emitExpr}` : direcao === "recebida" ? `${where} AND NOT (${emitExpr})` : where;
-  const canceladaExpr = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  const canceladaExpr = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`;
   const whereKpi = whereDir.replace(`d.tipo IN ('nfe','nfce')`, `(d.tipo IN ('nfe','nfce') OR (d.tipo = 'cte' AND ${emitExpr}))`);
   const r = sqlite
     .prepare(
@@ -12990,7 +12990,7 @@ function nfeCalcularDashboard(user: any, empresaId: number, dataDe: string | nul
   const integRow = sqlite
     .prepare(
       `SELECT SUM(CASE WHEN d.integrado_financeiro=1 THEN 1 ELSE 0 END) as integradas,
-         SUM(CASE WHEN d.integrado_financeiro=0 AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%') THEN 1 ELSE 0 END) as faltaIntegrar
+         SUM(CASE WHEN d.integrado_financeiro=0 AND (COALESCE(d.cancelada_xml,0) = 0 AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')) THEN 1 ELSE 0 END) as faltaIntegrar
        FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id WHERE ${whereDir} AND d.tipo IN ('nfe','nfce','nfse')`
     )
     .get(...params) as any;
@@ -13058,7 +13058,7 @@ app.get("/api/nfe/documentos/:id/detalhe", blockCliente, requirePermissao("nfe-b
   if (!row || row.escritorio_id !== user.escritorioId || !podeAcessarEmpresa(user, row.empresa_id)) {
     return res.status(404).json({ error: "Documento não encontrado." });
   }
-  const notaCancelada = !!(
+  const notaCancelada = nfeDocCancelado(row) || !!(
     sqlite
       .prepare(`SELECT 1 FROM nfe_documentos WHERE escritorio_id = ? AND tipo = 'evento' AND chave_acesso = ? AND evento_descricao LIKE '%ancela%' AND evento_descricao NOT LIKE '%CT-e%' AND evento_descricao NOT LIKE '%MDF-e%' LIMIT 1`)
       .get(row.escritorio_id, row.chave_acesso) as any
@@ -13097,6 +13097,7 @@ function nfeDocNomeArquivo(row: any, extensao: string): string {
 // Nota cancelada (evento de cancelamento da PRÓPRIA nota — mesma regra que risca a linha na Busca de XML):
 // o PDF sai com o carimbo CANCELADA em cada página (pedido 2026-11-25). O cache guarda o PDF limpo.
 function nfeDocCancelado(row: any): boolean {
+  if (row?.tipo !== "evento" && (row?.cancelada_xml === 1 || (row?.cancelada_xml == null && xmlIndicaCancelada(row?.xml)))) return true;
   if (!row?.chave_acesso || row.tipo === "evento") return false;
   return !!sqlite.prepare(`SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = ? AND ev.tipo = 'evento' AND ev.chave_acesso = ?
       AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%' LIMIT 1`).get(row.escritorio_id, row.chave_acesso);
@@ -13500,7 +13501,7 @@ function produtorRuralContribuinte(escritorioId: number, empresaId: number): { c
       ? { contribuinte: true, origem: "receita_dominio", estimado: false, motivo: `contribuinte do IBS/CBS: receita de ${brl(receita)}/ano (Domínio) acima de R$ 3,6 mi (LC 214, art. 164)` }
       : { contribuinte: false, origem: "receita_dominio", estimado: false, motivo: `não contribuinte: receita de ${brl(receita)}/ano (Domínio) abaixo de R$ 3,6 mi — pode optar pelo regime regular (LC 214, art. 164)` };
   }
-  const canc = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%')`;
+  const canc = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%'))`;
   const emp = sqlite.prepare(`SELECT REPLACE(REPLACE(REPLACE(cnpj,'.',''),'/',''),'-','') AS doc FROM empresas WHERE id = ?`).get(empresaId) as any;
   const doc = emp?.doc || "";
   const grupoIds = reformaEmpresasGrupoCpf(escritorioId, empresaId);
@@ -13554,7 +13555,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const produtor = regime === "produtor_rural" ? produtorRuralContribuinte(escritorioId, empresaId) : null;
   const tomaCredito = regime === "lucro_real" || regime === "lucro_presumido" || !!produtor?.contribuinte;
   const emitExpr = `d.emitente_cnpj = REPLACE(REPLACE(REPLACE(e.cnpj,'.',''),'/',''),'-','')`;
-  const canceladaExpr = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  const canceladaExpr = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`;
   // Produtor rural com várias "fazendas" do mesmo CPF (ver reformaEmpresasGrupoCpf): a auditoria junta
   // as notas do grupo inteiro, não só do empresa_id escolhido — senão perde o que foi baixado só sob
   // uma fazenda irmã. Dedup por chave_acesso (preferindo o XML mais completo entre duplicatas) evita
@@ -14347,7 +14348,7 @@ function reformaDadosDiagnostico(escritorioId: number, empresaId: number) {
   const ate = new Date(), de = new Date(ate.getFullYear() - 1, ate.getMonth(), ate.getDate() + 1);
   const iso = (x: Date) => x.toISOString().slice(0, 10);
   const emitExpr = `d.emitente_cnpj = REPLACE(REPLACE(REPLACE(e.cnpj,'.',''),'/',''),'-','')`;
-  const canceladaExpr = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  const canceladaExpr = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`;
   const base = `FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
     WHERE d.escritorio_id = ? AND d.empresa_id = ? AND substr(d.data_emissao,1,10) >= ? AND substr(d.data_emissao,1,10) <= ? AND NOT ${canceladaExpr}`;
   const args = [escritorioId, empresaId, iso(de), iso(ate)];
@@ -14390,7 +14391,7 @@ function reformaDadosDiagnostico(escritorioId: number, empresaId: number) {
      FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
      WHERE d.escritorio_id = ? AND d.empresa_id = ? AND substr(d.data_emissao,1,10) >= ? AND substr(d.data_emissao,1,10) <= ?
        AND d.tipo IN ('cte','mdfe') AND ${emitExpr}
-       AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%')`
+       AND COALESCE(d.cancelada_xml,0) = 0 AND NOT EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo='evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%')`
   ).get(...args) as any;
   const frete = Number(ct?.frete) || 0;
   const dom = sqlite.prepare(`SELECT SUM(saidas) AS saidas, SUM(servicos) AS servicos, COUNT(*) AS meses FROM entradas_saidas_dados WHERE empresa_id = ? AND (ano * 100 + mes) >= ? AND (ano * 100 + mes) <= ?`)
@@ -14610,7 +14611,7 @@ app.get("/api/nfe/minha-empresa/documentos/:id/detalhe", requireCliente, require
   if (!row || row.escritorio_id !== user.escritorioId || row.empresa_id !== user.empresaId) {
     return res.status(404).json({ error: "Documento não encontrado." });
   }
-  const notaCancelada = !!(
+  const notaCancelada = nfeDocCancelado(row) || !!(
     sqlite
       .prepare(`SELECT 1 FROM nfe_documentos WHERE escritorio_id = ? AND tipo = 'evento' AND chave_acesso = ? AND evento_descricao LIKE '%ancela%' AND evento_descricao NOT LIKE '%CT-e%' AND evento_descricao NOT LIKE '%MDF-e%' LIMIT 1`)
       .get(row.escritorio_id, row.chave_acesso) as any
@@ -14801,6 +14802,28 @@ function cteTomadorDoc(xml: string): string | null {
   const cols = sqlite.prepare(`PRAGMA table_info(nfe_documentos)`).all() as any[];
   if (!cols.some((c) => c.name === "cte_tomador")) sqlite.exec(`ALTER TABLE nfe_documentos ADD COLUMN cte_tomador TEXT`);
 }
+// Nota CANCELADA pelo próprio XML (cancelada_xml): alguns XML já chegam com o cancelamento embutido (protocolo
+// cStat 101/151, ou o evento 110111 homologado junto) e SEM evento separado na base — escapavam de toda regra de
+// "cancelada" (achado 2026-11-30: 6 NF-e da MSM, R$ 555 mil, entravam nas auditorias). Regra do usuário: nota
+// cancelada NUNCA entra em análise. 1 = cancelada, 0 = não; NULL = ainda não verificada (preenche em 2º plano).
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(nfe_documentos)`).all() as any[];
+  if (!cols.some((c) => c.name === "cancelada_xml")) sqlite.exec(`ALTER TABLE nfe_documentos ADD COLUMN cancelada_xml INTEGER`);
+}
+function xmlIndicaCancelada(xml: string): boolean {
+  const x = String(xml || "");
+  if (/<cStat>(101|151)<\/cStat>/.test(x)) return true; // cancelamento homologado (no prazo / fora do prazo)
+  if (/<cSitNFe>3<\/cSitNFe>/.test(x) || /<cSitCTe>3<\/cSitCTe>/.test(x)) return true; // resumo: situação cancelada
+  return /<tpEvento>11011[12]<\/tpEvento>/.test(x) && /<cStat>(135|155)<\/cStat>/.test(x); // evento de cancelamento registrado junto
+}
+function canceladaXmlPreencher(limite = 3000): number {
+  const rows = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE tipo IN ('nfe','nfce','cte','nf3e') AND cancelada_xml IS NULL LIMIT ?`).all(limite) as any[];
+  const upd = sqlite.prepare(`UPDATE nfe_documentos SET cancelada_xml = ? WHERE id = ?`);
+  for (const r of rows) upd.run(xmlIndicaCancelada(r.xml) ? 1 : 0, r.id);
+  return rows.length;
+}
+setTimeout(() => { try { let n = 0, lote = 0; do { lote = canceladaXmlPreencher(); n += lote; } while (lote > 0 && n < 400000); if (n) console.log(`[cancelada_xml] verificado em ${n} documento(s).`); } catch (e: any) { console.error("[cancelada_xml]", e.message); } }, 25_000);
+setInterval(() => { try { canceladaXmlPreencher(1000); } catch {} }, 60_000);
 function cteTomadorPreencher(limite = 2000): number {
   const rows = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE tipo = 'cte' AND cte_tomador IS NULL LIMIT ?`).all(limite) as any[];
   const upd = sqlite.prepare(`UPDATE nfe_documentos SET cte_tomador = ? WHERE id = ?`);
@@ -14842,7 +14865,7 @@ async function nfeGerarAnaliticoPdf(user: any, empresaId: number, query: any, re
   // dentro de um dos dois grupos.
   const ufFiltro = typeof query.uf === "string" && ["dentro", "fora"].includes(query.uf) ? query.uf : null;
   const empresaUf = (empresa.uf || "").toUpperCase().trim();
-  const notaCanceladaExpr = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  const notaCanceladaExpr = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`;
   const rows = sqlite
     .prepare(
       `SELECT d.id, d.xml, d.tipo, d.chave_acesso as chaveAcesso, d.emitente_cnpj as emitenteCnpj, d.emitente_nome as emitenteNome,
@@ -15078,7 +15101,7 @@ app.post("/api/nfe/comparativo-dominio", blockCliente, requirePermissao("nfe-bus
   // Janela de ±3 meses além do período só pra reconhecer nota emitida em outro mês e lançada neste.
   const somaDias = (iso: string, d: number) => new Date(Date.parse(iso + "T12:00:00Z") + d * 86400000).toISOString().slice(0, 10);
   const comp = competenciaSql("d");
-  const canc = `EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')`;
+  const canc = `(COALESCE(d.cancelada_xml,0) = 1 OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%'))`;
   const rows = sqlite
     .prepare(
       `SELECT d.id, d.tipo, d.chave_acesso as chave, d.emitente_cnpj as emitenteCnpj, d.emitente_nome as emitenteNome, d.data_emissao as dataEmissao,
