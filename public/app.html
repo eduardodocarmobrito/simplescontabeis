@@ -22906,13 +22906,32 @@ function atdFotoHtml(contatoId){
   return `<img class="dprh-foto" loading="lazy" alt="" src="/api/atendimento/contatos/${encodeURIComponent(contatoId)}/foto" onerror="this.remove()">`;
 }
 // Tique da mensagem que enviamos: ✓ enviada · ✓✓ entregue · ✓✓ azul lida · relógio aguardando · ! falhou.
-function atdTiqueHtml(m){
+// O status gravado sozinho não é confiável (achado 2026-12-01, 16% das enviadas ficavam com o tique parado):
+//  1) o aviso "recebida pelo servidor" do WhatsApp chega DEPOIS do "entregue" e o status volta pra "enviada",
+//     embora a hora de entrega (delivered_at) fique gravada;
+//  2) quando o cliente lê várias mensagens de uma vez, a confirmação de leitura vem só pra última.
+// Por isso o tique usa toda a evidência: horas de entrega/leitura, nível do aviso (ack) e o fato de que quem
+// leu uma mensagem mais nova da conversa já viu as anteriores (tq = até quando há leitura/entrega confirmada).
+function atdTiqueContexto(msgs){
+  const ts = m => new Date(m.sent_at || m.created_at).getTime() || 0;
+  const tq = { lidoAte: 0, entregueAte: 0, ts };
+  (msgs||[]).forEach(m=>{
+    if(m.direction!=='outbound' || m.revoked_at || m.status==='failed') return;
+    if(m.status==='read' || m.read_at) tq.lidoAte = Math.max(tq.lidoAte, ts(m));
+    if(m.status==='read' || m.status==='delivered' || m.read_at || m.delivered_at || Number(m.ack)>=2) tq.entregueAte = Math.max(tq.entregueAte, ts(m));
+  });
+  return tq;
+}
+function atdTiqueHtml(m, tq){
   if(m.direction!=='outbound' || m.revoked_at) return '';
   const st = m.status;
-  if(st==='read') return '<span class="atd-tique lida" title="Lida pelo cliente">✓✓</span>';
-  if(st==='delivered') return '<span class="atd-tique" title="Entregue">✓✓</span>';
-  if(st==='sent') return '<span class="atd-tique" title="Enviada">✓</span>';
   if(st==='failed') return '';
+  const t = tq ? tq.ts(m) : 0;
+  if(st==='read' || m.read_at) return '<span class="atd-tique lida" title="Lida pelo cliente">✓✓</span>';
+  if(tq && t && t <= tq.lidoAte) return '<span class="atd-tique lida" title="Lida — o cliente leu uma mensagem enviada depois desta (o WhatsApp confirma a leitura só da última quando várias são lidas de uma vez)">✓✓</span>';
+  if(st==='delivered' || m.delivered_at || Number(m.ack)>=2) return '<span class="atd-tique" title="Entregue">✓✓</span>';
+  if(tq && t && t <= tq.entregueAte) return '<span class="atd-tique" title="Entregue — uma mensagem enviada depois desta já foi entregue">✓✓</span>';
+  if(st==='sent') return '<span class="atd-tique" title="Enviada">✓</span>';
   return '<span class="atd-tique" title="Enviando…">🕓</span>';
 }
 // Conversa que tem mensagens mas veio vazia = quase sempre o deskcomm enxergando o navegador como OUTRA pessoa
@@ -22966,6 +22985,7 @@ async function atdCarregarMensagens(S, primeira){
   const pertoDoFim = lista.scrollHeight - lista.scrollTop - lista.clientHeight < 80;
   let diaAnterior = '';
   const podePostarMsg = can(S.cfg.modulo,'postar');
+  const tq = atdTiqueContexto(msgs);
   lista.innerHTML = msgs.length ? msgs.map(m=>{
     const quando = m.sent_at || m.created_at;
     const dia = new Date(quando).toLocaleDateString('pt-BR');
@@ -22975,7 +22995,7 @@ async function atdCarregarMensagens(S, primeira){
     const apagada = m.revoked_at ? '<i>Mensagem apagada</i>' : '';
     const editada = m.metadata && m.metadata.editada_em ? ' · editada' : '';
     const menuBtn = (podePostarMsg && !apagada) || (podePostarMsg && m.revoked_at) ? `<button class="atd-msg-menu" data-msg="${esc(m.id)}" title="Editar / excluir">⋯</button>` : '';
-    return `${sep}<div data-mid="${esc(m.id)}" class="chat-msg atd-msg ${m.direction==='inbound'?'theirs':'mine'} ${m.direction!=='inbound' && !m.sent_by_user_id && m.sent_via!=='external_device'?'dprh-bot':''}">${menuBtn}${atdCitaHtml(S, m)}${apagada || atdConteudoHtml(m)}<span class="hora">${esc(atdAutorMsg(S,m,c))} · ${esc(new Date(quando).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}))}${editada}${falhou}${atdTiqueHtml(m)}</span></div>`;
+    return `${sep}<div data-mid="${esc(m.id)}" class="chat-msg atd-msg ${m.direction==='inbound'?'theirs':'mine'} ${m.direction!=='inbound' && !m.sent_by_user_id && m.sent_via!=='external_device'?'dprh-bot':''}">${menuBtn}${atdCitaHtml(S, m)}${apagada || atdConteudoHtml(m)}<span class="hora">${esc(atdAutorMsg(S,m,c))} · ${esc(new Date(quando).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}))}${editada}${falhou}${atdTiqueHtml(m, tq)}</span></div>`;
   }).join('') : `<div class="empty-state" id="atdVazio">Nenhuma mensagem ainda.</div>`;
   if(!msgs.length && primeira) atdExplicarVazio(S, id);
   atdVerificarCitacoes(S, id, msgs);
