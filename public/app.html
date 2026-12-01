@@ -11954,7 +11954,7 @@ function rtSimplesNaoInformouHtml(f){
   return `<div style="font-size:11px; line-height:1.35; white-space:normal; max-width:250px; margin:4px 0 0 auto; text-align:right;">
     <span style="display:inline-block; padding:1px 7px; border-radius:999px; border:1px solid rgba(208,138,27,.6); background:rgba(208,138,27,.14); color:#d08a1b; font-weight:600; white-space:nowrap;">⚠ regime não informado</span>
     <div class="rt-mut" style="margin-top:3px;"><b>Nota:</b> o Simples é obrigado a informar e destacar o IBS/CBS a partir de 01/01/2027 (em 2026 é facultativo).</div>
-    <div class="rt-mut"><b>Recolhimento:</b> CBS a partir de 01/01/2027, dentro do DAS ou por fora para quem optou pelo regime regular; IBS dentro do DAS de 2029 a 2033, de forma gradual.</div>
+    <div class="rt-mut"><b>Recolhimento:</b> CBS a partir de 01/01/2027, dentro do DAS ou por fora para quem optou pelo regime regular${new Date().getFullYear()>=2029 ? '; IBS dentro do DAS de 2029 a 2033, de forma gradual' : ''}.</div>
   </div>`;
 }
 // Fornecedor que destaca o IBS/CBS a MENOR que o devido (base de cálculo ou alíquota menor): mostra, na coluna
