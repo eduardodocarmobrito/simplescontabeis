@@ -199,9 +199,13 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
     const vPIS = n(primeiroFilho(imp.PIS).vPIS), vCOFINS = n(primeiroFilho(imp.COFINS).vCOFINS);
     // Base de cálculo oficial (NT 2025.002, regra UB16-10): vProd + vServ + vFrete + vSeg + vOutro + vII
     // − vDesc − vPIS − vCOFINS − vICMS − vICMSUFDest − vFCP − vFCPUFDest − vICMSMono − vISSQN + vIS.
+    // ICMS desonerado abatido do preço (indDeduzDeson = 1): o vNF já sai menor, o comprador paga o valor sem esse
+    // ICMS — funciona como desconto incondicional (LC 214/2025, art. 12, § 2º), então sai da base também. Sem isso
+    // a auditoria acusava "base fora da fórmula" e "destaque a menor" em nota certa (insumo agro isento de ICMS).
+    const vDesonDeduzido = Number(icms.indDeduzDeson) === 1 ? n(icms.vICMSDeson) : 0;
     const baseFormula = r2(
       n(prod.vProd) + n(prod.vFrete) + n(prod.vSeg) + n(prod.vOutro) + n(imp.II?.vII)
-      - n(prod.vDesc) - vPIS - vCOFINS - n(icms.vICMS) - n(ufDest.vICMSUFDest) - n(icms.vFCP) - n(ufDest.vFCPUFDest)
+      - n(prod.vDesc) - vDesonDeduzido - vPIS - vCOFINS - n(icms.vICMS) - n(ufDest.vICMSUFDest) - n(icms.vFCP) - n(ufDest.vFCPUFDest)
       - n(icms.vICMSMono) - n(imp.ISSQN?.vISSQN) + n(imp.IS?.vIS)
     );
     const ib = imp.IBSCBS;
