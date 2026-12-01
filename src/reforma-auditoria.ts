@@ -386,7 +386,7 @@ export interface ResultadoNota {
   regimeAConfirmar: boolean; // Simples que destacou por fora sem informar o regime (tpRegimeIBSCBS)
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number; destacadoMenor: number; destacadoMenor2027: number; cbsAproveitavel: number; cbsRisco: number; itensCalculoOficial: number; itensCalculoPendente: number; devidoOficial: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; perdaErro2027: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number; destacadoMenor: number; destacadoMenor2027: number; cbsAproveitavel: number; cbsRisco: number; itensCalculoOficial: number; itensCalculoPendente: number; devidoOficial: number };
   // Natureza da operação pelo CFOP (cfop-operacao.ts): quanto da nota é compra/venda de verdade (onerosa)
   // e quanto é remessa, transferência, parceria, devolução, bonificação… (não entra em compras nem em crédito).
   valorOneroso: number; natureza: Natureza; naturezas: Partial<Record<Natureza, number>>; icmsDiferido: boolean;
@@ -447,7 +447,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0, destacadoMenor: 0, destacadoMenor2027: 0, cbsAproveitavel: 0, cbsRisco: 0, itensCalculoOficial: 0, itensCalculoPendente: 0, devidoOficial: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, perdaErro2027: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0, destacadoMenor: 0, destacadoMenor2027: 0, cbsAproveitavel: 0, cbsRisco: 0, itensCalculoOficial: 0, itensCalculoPendente: 0, devidoOficial: 0 };
   const resumoOp = resumirOperacaoNota(nota.itens.map((i) => ({ cfop: i.cfop, valor: i.valorItem, cstIcms: i.cstIcms })), nota.natOp, nota.finNFe, nota.vNF, nota.visao);
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
@@ -814,7 +814,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // SEM o grupo IBS/CBS. Antes entrava também nota com o grupo certo e imposto zero por lei (CST 410 não
     // incidência, 515 diferimento…) e operação que nem é compra (retorno de comodato, transferência,
     // remessa).
-    if (regime === "regular" || regime === "sn_regular") { if (!it.temIBSCBS && !foraCredito27) cred.perdaErro += perda; }
+    if (regime === "regular" || regime === "sn_regular") { if (!it.temIBSCBS && !foraCredito27) { cred.perdaErro += perda; cred.perdaErro2027 += Math.max(0, ref27 - aprov27); } }
     else cred.perdaEstrutural += perda;
     const novos = achados.slice(antes).filter((a) => a.severidade === "alta" || a.severidade === "media");
     if (!novos.length) itensConformes++;

@@ -14150,7 +14150,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       destacadoMenor: soma((r) => r.credito.destacadoMenor), destacadoMenor2027: soma((r) => r.credito.destacadoMenor2027),
       baseDiferidaAgro: soma((r) => r.credito.baseDiferidaAgro), notasIcmsDiferido: res.filter((r) => r.icmsDiferido).length,
       creditoAproveitavel: soma((r) => r.credito.aproveitavel), creditoRisco: soma((r) => r.credito.risco),
-      creditoReferencia: soma((r) => r.credito.referencia), perdaEstrutural: soma((r) => r.credito.perdaEstrutural), perdaErro: soma((r) => r.credito.perdaErro),
+      creditoReferencia: soma((r) => r.credito.referencia), perdaEstrutural: soma((r) => r.credito.perdaEstrutural), perdaErro: soma((r) => r.credito.perdaErro), perdaErro2027: soma((r) => r.credito.perdaErro2027),
       referencia2027: ref27, aproveitavel2027: aprov27, perda2027, perda2027Anual: r2(perda2027 * (12 / meses)),
       fornecedores: fornecedores.length, fornecedoresComPendencia: fornecedores.filter((f) => f.status !== "conforme" || f.regime !== "regular").length,
       ncmsVencidos: ncms.filter((x) => x.status === "ncm_vencido").length,
