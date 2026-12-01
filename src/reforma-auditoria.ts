@@ -648,7 +648,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         titulo: tributou ? "Insumo agropecuário tributado sem o diferimento" : "Insumo agropecuário com diferimento — sem crédito a tomar",
         detalhe: tributou
           ? `${ident}: insumo do Anexo IX vendido por fornecedor do regime regular foi tributado (redução de 60%) em vez de sair com diferimento (cClassTrib 515001 — LC 214, art. 138, §2º). O imposto cobrado vira crédito, mas pesa no caixa sem necessidade.`
-          : `${ident}: insumo agropecuário do Anexo IX comprado de fornecedor do regime regular — o IBS/CBS é diferido (LC 214, art. 138, §2º) e a operação diferida não gera crédito ao adquirente (art. 49). Não entra no crédito em jogo.`,
+          : `${ident}: insumo agropecuário do Anexo IX comprado de fornecedor do regime regular — o IBS/CBS fica diferido (LC 214, art. 138, §2º, I, "a": vale para comprador do regime regular, inclusive indústria, e não só para produtor rural). O fornecedor não cobra o imposto nessa venda, então não há crédito a tomar nem a perder. Não entra no crédito em jogo.`,
         evidencia: `<NCM>${it.ncm}</NCM> · ${it.cClassTrib ? `<cClassTrib>${it.cClassTrib}</cClassTrib>` : "sem o grupo IBSCBS (NCM do Anexo IX confirmado na Calculadora RFB)"}`,
         recomendacao: tributou ? "Pedir ao fornecedor a emissão com diferimento (CST 515 / cClassTrib 515001) nas próximas notas." : "Nada a cobrar do fornecedor quanto ao crédito; conferir apenas se o grupo com CST 515 / cClassTrib 515001 vem informado.", valor: vBCref });
     }
