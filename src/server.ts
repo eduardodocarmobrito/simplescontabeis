@@ -13677,6 +13677,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
     if (saida) f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); // IBS/CBS destacado nas vendas
     else { f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
+      f.destacadoMenor = (f.destacadoMenor || 0) + r.credito.destacadoMenor; f.destacadoMenor2027 = (f.destacadoMenor2027 || 0) + r.credito.destacadoMenor2027;
       f.devido += r.credito.devido; f.destacadoConferido += r.credito.destacadoConferido; f.destacadoSemRegra += r.credito.destacadoSemRegra;
       f.devidoIndefinido += r.credito.devidoIndefinido; f.itensDivergentes += r.credito.itensDivergentes; f.itensArredondamento += r.credito.itensArredondamento;
       for (const l of r.memoria2027) {
@@ -13765,6 +13766,8 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
       // lados, pra coluna ficar comparável com o total destacado; a conferência é item a item (itensDivergentes).
+      // Destaque A MENOR que o devido (base/alíquota menor): crédito que deixa de ser tomado, hoje e em 2027.
+      destacadoMenor: saida ? 0 : r2(f.destacadoMenor || 0), destacadoMenor2027: saida ? 0 : r2(f.destacadoMenor2027 || 0),
       devidoDestaque: saida ? null : r2(f.devido + f.destacadoSemRegra), destacadoTotal: saida ? null : r2(f.destacadoConferido + f.destacadoSemRegra),
       itensSemRegraDevido: saida ? 0 : f.devidoIndefinido, itensDivergentes: saida ? 0 : f.itensDivergentes, itensArredondamento: saida ? 0 : f.itensArredondamento,
       // percentual da base que fica em jogo: a alíquota cheia de 2027 quando nada é aproveitado; "média" quando mistura alíquotas ou crédito parcial (Simples no DAS)
@@ -13835,6 +13838,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       // Notas em que a empresa não é a destinatária (ex.: transportadora da carga) — fora da auditoria.
       deTerceiros: { notas: deTerceiros.length, valor: r2(deTerceiros.reduce((a, nt) => a + nt.vNF, 0)) },
       // Insumos agropecuários (Anexo IX) com diferimento: sem crédito a tomar (LC 214, art. 138 §2º e art. 49).
+      destacadoMenor: soma((r) => r.credito.destacadoMenor), destacadoMenor2027: soma((r) => r.credito.destacadoMenor2027),
       baseDiferidaAgro: soma((r) => r.credito.baseDiferidaAgro), notasIcmsDiferido: res.filter((r) => r.icmsDiferido).length,
       creditoAproveitavel: soma((r) => r.credito.aproveitavel), creditoRisco: soma((r) => r.credito.risco),
       creditoReferencia: soma((r) => r.credito.referencia), perdaEstrutural: soma((r) => r.credito.perdaEstrutural), perdaErro: soma((r) => r.credito.perdaErro),

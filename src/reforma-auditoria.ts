@@ -346,7 +346,7 @@ export interface ResultadoNota {
   regimeAConfirmar: boolean; // Simples que destacou por fora sem informar o regime (tpRegimeIBSCBS)
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number; destacadoMenor: number; destacadoMenor2027: number };
   // Natureza da operação pelo CFOP (cfop-operacao.ts): quanto da nota é compra/venda de verdade (onerosa)
   // e quanto é remessa, transferência, parceria, devolução, bonificação… (não entra em compras nem em crédito).
   valorOneroso: number; natureza: Natureza; naturezas: Partial<Record<Natureza, number>>; icmsDiferido: boolean;
@@ -398,7 +398,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0, destacadoMenor: 0, destacadoMenor2027: 0 };
   const resumoOp = resumirOperacaoNota(nota.itens.map((i) => ({ cfop: i.cfop, valor: i.valorItem, cstIcms: i.cstIcms })), nota.natOp, nota.finNFe, nota.vNF, nota.visao);
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
@@ -720,7 +720,18 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
       cred.destacadoConferido += destacadoItem;
       if (devidoTrib.some((d, k) => Math.abs(d - destTrib[k]) > 0.005)) {
         cred.itensDivergentes++;
-        if (mesmaBase && exatoTrib.every((e, k) => Math.abs(destTrib[k] - e) < 0.01 - 1e-6)) cred.itensArredondamento++;
+        const soArredondamento = mesmaBase && exatoTrib.every((e, k) => Math.abs(destTrib[k] - e) < 0.01 - 1e-6);
+        if (soArredondamento) cred.itensArredondamento++;
+        // Fornecedor que DESTACA, mas MENOS do que a regra manda (base de cálculo menor, alíquota a menor…): o
+        // adquirente toma menos crédito do que teria direito. Não é "crédito em jogo" por regime nem "em risco"
+        // (pedido 2026-11-30: esse valor não aparecia em coluna nenhuma). Valor no ano da nota e, na mesma
+        // proporção, com as alíquotas de 2027 sobre a base certa do item.
+        const devidoItem = devidoTrib[0] + devidoTrib[1] + devidoTrib[2];
+        if (!soArredondamento && it.temIBSCBS && devidoItem - destacadoItem > 0.005 && !foraCredito27) {
+          cred.destacadoMenor += devidoItem - destacadoItem;
+          const base27 = it.baseFormula > 0 ? it.baseFormula : vBCref;
+          cred.destacadoMenor2027 += ((base27 * (CBS_2027_ESTIMADA * (1 - pRedCBS / 100) + 0.1 * (1 - pRedIBS / 100))) / 100) * ((devidoItem - destacadoItem) / devidoItem);
+        }
       }
     }
     // "Crédito não aproveitado (falta de destaque)": só a COMPRA de fornecedor do regime regular que veio
