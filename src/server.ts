@@ -13757,7 +13757,10 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       semCompra: [...(f.semCompra || new Map<string, number>()).entries()].map(([nat, v]: [string, number]) => ({ natureza: nat, rotulo: cfopOperacao.ROTULO_NATUREZA[nat as cfopOperacao.Natureza], valor: r2(v) })).sort((a, b) => b.valor - a.valor),
       adequado: [...(f.adequado || new Map<string, any>()).values()].map((e: any) => ({ ...e, notas: e.notas.size, valor: r2(e.valor) })).sort((a: any, b: any) => b.valor - a.valor).slice(0, 40),
       pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
-      alta: f.alta, media: f.media, baixa: f.baixa, score, status: score >= 90 && !f.alta ? "conforme" : score >= 70 ? "atencao" : "critico",
+      alta: f.alta, media: f.media, baixa: f.baixa, score,
+      // "Conforme" só sem nenhum achado alto OU médio: com advertência (⚠) o fornecedor fica em "Atenção", mesmo
+      // com score alto — antes 1 item com erro em 34 dava score 99 "Conforme" ao lado do ⚠ (achado 2026-11-30).
+      status: score >= 90 && !f.alta && !f.media ? "conforme" : score >= 70 ? "atencao" : "critico",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
