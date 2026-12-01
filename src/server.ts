@@ -25668,8 +25668,9 @@ function empresaEhClienteDireto(empresaId: number): boolean {
 function moduloVisivelProCliente(m: any): boolean {
   return !m.oculto && (m.status !== "nao_contratado" || !!m.semTeste);
 }
-app.get("/api/financeiro/minha-empresa/modulos", requireCliente, (req, res) => {
+app.get("/api/financeiro/minha-empresa/modulos", requireCliente, async (req, res) => {
   const empresaId = (req as any).user.empresaId;
+  await asaasConferirCobrancasPendentes({ empresaId }).catch(() => 0);
   res.json({ items: nfseModulosDaEmpresa(empresaId).filter(moduloVisivelProCliente), semTesteGratis: empresaEhClienteDireto(empresaId) });
 });
 app.post("/api/financeiro/minha-empresa/modulos/:chave/iniciar-teste", requireCliente, (req, res) => {
@@ -26256,7 +26257,8 @@ app.put("/api/escritorio/dados-faturamento", blockCliente, requirePermissao("con
     .run(String(nome).trim(), cnpjLimpo, email ? String(email).trim() : null, telefone ? String(telefone).replace(/\D/g, "") : null, (req as any).user.escritorioId);
   res.json({ ok: true });
 });
-app.get("/api/escritorio/modulos", blockCliente, requirePermissao("configuracoes", "visualizar"), (req, res) => {
+app.get("/api/escritorio/modulos", blockCliente, requirePermissao("configuracoes", "visualizar"), async (req, res) => {
+  await asaasConferirCobrancasPendentes({ escritorioId: (req as any).user.escritorioId }).catch(() => 0);
   res.json({ items: modulosDoEscritorio((req as any).user.escritorioId) });
 });
 // Status individual do Colaborador logado — quem paga de verdade é o escritório (cobrança agregada
@@ -26501,17 +26503,9 @@ app.put("/api/super/revendas/regras", requireSuperAdmin, (req, res) => {
 // Webhook público do Asaas — validado por um token simples configurado no painel deles (query
 // string ?token=... apontando pro mesmo valor de ASAAS_WEBHOOK_TOKEN no .env), já que não tem
 // sessão de usuário nessa chamada (o Asaas quem chama, não o navegador de ninguém).
-app.post("/api/asaas/webhook", (req, res) => {
-  const tokenEsperado = process.env.ASAAS_WEBHOOK_TOKEN;
-  // Achado em auditoria (2026-10-12): sem a env var configurada, a checagem inteira era pulada
-  // (falha aberta) — qualquer POST externo com um payment.id válido liberava módulo de assinatura
-  // sem pagar. Hoje está configurada em produção, mas um .env incompleto (staging, redeploy,
-  // variável limpa por engano) removeria a proteção silenciosamente. Falha fechada: sem token
-  // configurado no servidor, recusa tudo, em vez de aceitar tudo.
-  if (!tokenEsperado) return res.status(503).json({ error: "Webhook não configurado no servidor." });
-  if (req.query.token !== tokenEsperado) return res.status(403).json({ error: "Token inválido." });
-  const { event, payment } = req.body || {};
-  if (!payment?.id) return res.status(400).json({ error: "Corpo inválido." });
+// Aplica um evento de cobrança do Asaas (pago/vencido/cancelado) — usado pelo webhook e pela conferência
+// direta no Asaas (asaasConferirCobrancasPendentes), que cobre o aviso que não chega.
+function asaasAplicarEvento(event: string, paymentId: string): void {
   const statusMap: Record<string, string> = {
     PAYMENT_CONFIRMED: "confirmado",
     PAYMENT_RECEIVED: "recebido",
@@ -26519,7 +26513,7 @@ app.post("/api/asaas/webhook", (req, res) => {
     PAYMENT_DELETED: "cancelado",
   };
   const novoStatus = statusMap[event];
-  if (!novoStatus) return res.json({ ok: true });
+  if (!novoStatus) return;
   const agora = new Date().toISOString().replace("T", " ").slice(0, 19);
   const PAGOS = ["confirmado", "recebido"];
 
@@ -26588,15 +26582,56 @@ app.post("/api/asaas/webhook", (req, res) => {
       .run(novoStatus, cobranca.id);
   };
 
-  const cobrancaEmpresa = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE asaas_payment_id = ?`).get(payment.id) as any;
+  const cobrancaEmpresa = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE asaas_payment_id = ?`).get(paymentId) as any;
   if (cobrancaEmpresa) {
     processar("financeiro_licenca_cobrancas", "financeiro_licenca_cobranca_itens", "empresa_modulos", "empresa_id", cobrancaEmpresa);
-    return res.json({ ok: true });
+    return;
   }
-  const cobrancaEscritorio = sqlite.prepare(`SELECT * FROM escritorio_licenca_cobrancas WHERE asaas_payment_id = ?`).get(payment.id) as any;
+  const cobrancaEscritorio = sqlite.prepare(`SELECT * FROM escritorio_licenca_cobrancas WHERE asaas_payment_id = ?`).get(paymentId) as any;
   if (cobrancaEscritorio) {
     processar("escritorio_licenca_cobrancas", "escritorio_licenca_cobranca_itens", "escritorio_modulos", "escritorio_id", cobrancaEscritorio);
   }
+}
+// Rede de segurança do webhook: pergunta ao Asaas a situação das cobranças que ainda constam pendentes
+// aqui. Achado real (2026-12-01): cliente pagou o Pix, o Asaas marcou RECEIVED e o aviso não chegou — o
+// módulo não renovava. Roda a cada 10 min e quando o cliente está com a tela de Assinatura aberta.
+const ASAAS_STATUS_EVENTO: Record<string, string> = { RECEIVED: "PAYMENT_RECEIVED", CONFIRMED: "PAYMENT_CONFIRMED", RECEIVED_IN_CASH: "PAYMENT_RECEIVED" };
+const asaasConferenciaRecente = new Map<string, number>();
+async function asaasConferirCobrancasPendentes(filtro: { empresaId?: number; escritorioId?: number } = {}): Promise<number> {
+  if (!process.env.ASAAS_API_KEY) return 0;
+  const pendentes: { id: string }[] = [];
+  if (!filtro.escritorioId)
+    pendentes.push(...(sqlite.prepare(`SELECT asaas_payment_id id FROM financeiro_licenca_cobrancas WHERE status = 'pendente' AND asaas_payment_id IS NOT NULL AND criado_em >= datetime('now','-45 days') ${filtro.empresaId ? "AND empresa_id = ?" : ""}`).all(...(filtro.empresaId ? [filtro.empresaId] : [])) as any[]));
+  if (!filtro.empresaId)
+    pendentes.push(...(sqlite.prepare(`SELECT asaas_payment_id id FROM escritorio_licenca_cobrancas WHERE status = 'pendente' AND asaas_payment_id IS NOT NULL AND criado_em >= datetime('now','-45 days') ${filtro.escritorioId ? "AND escritorio_id = ?" : ""}`).all(...(filtro.escritorioId ? [filtro.escritorioId] : [])) as any[]));
+  let liberadas = 0;
+  for (const c of pendentes) {
+    // No máximo uma consulta por cobrança a cada 20 segundos (a tela do cliente confere de 5 em 5).
+    if (Date.now() - (asaasConferenciaRecente.get(c.id) || 0) < 20_000) continue;
+    asaasConferenciaRecente.set(c.id, Date.now());
+    try {
+      const evento = ASAAS_STATUS_EVENTO[(await asaas.consultarCobranca(c.id)).status];
+      if (evento) { asaasAplicarEvento(evento, c.id); liberadas++; console.log(`[asaas] cobrança ${c.id} paga — liberada pela conferência direta (aviso do Asaas não chegou)`); }
+    } catch (e: any) {
+      console.error(`[asaas] conferência da cobrança ${c.id} falhou: ${e.message}`);
+    }
+  }
+  return liberadas;
+}
+setInterval(() => { asaasConferirCobrancasPendentes().catch((e) => console.error("[asaas] conferência:", e.message)); }, 10 * 60_000);
+setTimeout(() => { asaasConferirCobrancasPendentes().catch((e) => console.error("[asaas] conferência:", e.message)); }, 60_000);
+app.post("/api/asaas/webhook", (req, res) => {
+  const tokenEsperado = process.env.ASAAS_WEBHOOK_TOKEN;
+  // Achado em auditoria (2026-10-12): sem a env var configurada, a checagem inteira era pulada
+  // (falha aberta) — qualquer POST externo com um payment.id válido liberava módulo de assinatura
+  // sem pagar. Hoje está configurada em produção, mas um .env incompleto (staging, redeploy,
+  // variável limpa por engano) removeria a proteção silenciosamente. Falha fechada: sem token
+  // configurado no servidor, recusa tudo, em vez de aceitar tudo.
+  if (!tokenEsperado) return res.status(503).json({ error: "Webhook não configurado no servidor." });
+  if (req.query.token !== tokenEsperado) return res.status(403).json({ error: "Token inválido." });
+  const { event, payment } = req.body || {};
+  if (!payment?.id) return res.status(400).json({ error: "Corpo inválido." });
+  asaasAplicarEvento(String(event), String(payment.id));
   res.json({ ok: true });
 });
 
