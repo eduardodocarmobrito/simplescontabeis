@@ -13655,6 +13655,10 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     mesMap.set(mk, ms);
     const f = fornMap.get(parte.cnpj) || { cnpj: parte.cnpj, nome: parte.nome, uf: parte.uf, regime: regimeParte, notas: 0, notasComGrupo: 0, itens: 0, itensConformes: 0, valor: 0, alta: 0, media: 0, baixa: 0, creditoDestacado: 0, risco: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, memoria: new Map<string, any>(), regras: new Set<string>(), ultimaEmissao: "", ultimaNotaDocId: null as number | null, ultimaNotaNumero: "", ultimaNotaSerie: "", ultimaNotaValor: 0 };
     f.notas++; f.itens += nt.itens.length; f.itensConformes += r.itensConformes; f.valor += valor;
+    // Operações que NÃO são compra/venda (remessa, comodato, transferência, parceria, devolução…) deste
+    // fornecedor, por natureza — o painel mostra à parte, em vez de somar em "Compras".
+    f.semCompra = f.semCompra || new Map<string, number>();
+    for (const [nat, v] of Object.entries(r.naturezas) as [cfopOperacao.Natureza, number][]) if (!cfopOperacao.NATUREZA_ONEROSA[nat] && v) f.semCompra.set(nat, (f.semCompra.get(nat) || 0) + v);
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
     if (saida) f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); // IBS/CBS destacado nas vendas
     else { f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
@@ -13734,7 +13738,9 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     return {
       cnpj: f.cnpj, nome: f.nome, uf: f.uf, regime: f.regime, regimeLabel: saida ? (f.regime === "b2b" ? "Empresa (CNPJ)" : "Consumidor final") : (f as any).regimeAConfirmar && f.regime === "sn_regular" ? "Simples — por fora (regime a confirmar)" : reformaAuditoria.REGIME_FORNECEDOR_LABEL[f.regime as reformaAuditoria.RegimeFornecedor],
       regimeAConfirmar: !!(f as any).regimeAConfirmar && f.regime === "sn_regular",
-      notas: f.notas, itens: f.itens, valor: r2(f.valor), pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
+      notas: f.notas, itens: f.itens, valor: r2(f.valor),
+      semCompra: [...(f.semCompra || new Map<string, number>()).entries()].map(([nat, v]: [string, number]) => ({ natureza: nat, rotulo: cfopOperacao.ROTULO_NATUREZA[nat as cfopOperacao.Natureza], valor: r2(v) })).sort((a, b) => b.valor - a.valor),
+      pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
       alta: f.alta, media: f.media, baixa: f.baixa, score, status: score >= 90 && !f.alta ? "conforme" : score >= 70 ? "atencao" : "critico",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
