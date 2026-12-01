@@ -13761,7 +13761,16 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       alta: f.alta, media: f.media, baixa: f.baixa, score,
       // "Conforme" só sem nenhum achado alto OU médio: com advertência (⚠) o fornecedor fica em "Atenção", mesmo
       // com score alto — antes 1 item com erro em 34 dava score 99 "Conforme" ao lado do ⚠ (achado 2026-11-30).
-      status: score >= 90 && !f.alta && !f.media && !(f as any).regimeAConfirmar ? "conforme" : score >= 70 ? "atencao" : "critico",
+      // "Conforme" = nota certa E crédito garantido (decisão do usuário 2026-11-30: a tela tem que se explicar
+      // sozinha pro cliente). Crédito em jogo — mesmo com a nota certa — deixa o fornecedor em "Atenção".
+      status: !saida && score >= 90 && !f.alta && !f.media && (perda2027 > 0 || (f as any).regimeAConfirmar) ? "atencao"
+        : score >= 90 && !f.alta && !f.media ? "conforme" : score >= 70 ? "atencao" : "critico",
+      // Frase curta, em linguagem simples, do PORQUÊ da situação (aparece embaixo do score).
+      statusMotivo: saida ? null
+        : (f as any).regimeAConfirmar && f.regime === "sn_regular" ? "Destacou o imposto, mas não informou o regime: crédito a confirmar"
+        : f.alta || f.media ? `${f.alta + f.media} erro(s) no preenchimento da nota${perda2027 > 0 ? " · crédito em jogo" : ""}`
+        : perda2027 > 0 ? (f.regime === "mei" ? "Nota certa, mas MEI não gera crédito" : f.regime === "sn_dentro" ? "Nota certa, mas o Simples gera crédito menor" : f.regime === "sn_indefinido" ? "Nota certa, mas fornecedor do Simples: crédito não garantido" : "Nota certa, mas parte do crédito está em jogo")
+        : "Nota certa e crédito garantido",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
       // IBS/CBS que o fornecedor deveria ter destacado (regra de cada operação, ano da emissão) × o que destacou. Item em
       // que não dá para afirmar a regra (devolução, monofásico, Simples sem regime) entra pelo valor destacado nos dois
