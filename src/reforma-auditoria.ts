@@ -427,7 +427,13 @@ function grupoDispensado(nota: NotaRT, it: ItemRT) {
 // Situação da conferência do cálculo de uma classificação na Calculadora oficial (robô de regras):
 // "ok"/"ajustada" = o valor devido calculado aqui é o mesmo que a Calculadora da Receita calcula.
 export type ConsultaCalculo = (ano: number, cClassTrib: string) => string | undefined;
-export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVigencia: ConsultaVigenciaNcm = () => undefined, consultaCalculo: ConsultaCalculo = () => undefined): ResultadoNota {
+// Quem é o COMPRADOR (a empresa auditada), pra regra do diferimento dos insumos agropecuários (LC 214, art. 138, §2º):
+//  - "regular": contribuinte do regime regular (Lucro Real/Presumido, produtor rural contribuinte) — alínea "a";
+//  - "produtor_nao_contribuinte": produtor rural não contribuinte — alínea "b" (parcela usada em bem vendido a
+//    adquirente com crédito presumido do art. 168);
+//  - "outro": Simples Nacional, MEI etc. — o diferimento NÃO se aplica: o fornecedor tributa com a redução de 60%.
+export type AdquirenteRT = "regular" | "produtor_nao_contribuinte" | "outro";
+export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVigencia: ConsultaVigenciaNcm = () => undefined, consultaCalculo: ConsultaCalculo = () => undefined, adquirente: AdquirenteRT = "regular"): ResultadoNota {
   const regime = regimeFornecedor(nota);
   const regimeAConfirmar = simplesPorForaAConfirmar(nota);
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
@@ -675,7 +681,18 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // regime regular: o IBS/CBS é DIFERIDO (LC 214, art. 138, §2º — cClassTrib 515001) e operação diferida não dá
     // crédito ao adquirente (art. 49). Não há crédito a tomar nem "crédito em jogo" — pedido do usuário 2026-11-30.
     const insumoAgro = cls?.cClassTrib === "515001" || cls?.cClassTrib === "200038" || agroSemGrupo;
-    const diferidoAgro = insumoAgro && !semCompra && (regime === "regular" || regime === "sn_regular");
+    const agroForRegular = insumoAgro && !semCompra && (regime === "regular" || regime === "sn_regular");
+    // O diferimento depende também do COMPRADOR (art. 138, §2º, I): só regime regular ("a") ou produtor rural não
+    // contribuinte ("b"). Comprador do Simples/MEI: não há diferimento — a venda é tributada (redução de 60%).
+    const diferidoAgro = agroForRegular && adquirente !== "outro";
+    if (agroForRegular && adquirente === "outro" && it.cClassTrib === "515001") {
+      add({ regra: "INSUMO_AGRO_DIFERIMENTO_INDEVIDO", severidade: "media", nItem: it.nItem, produto: it.xProd, ncm: it.ncm, cfop: it.cfop,
+        titulo: "Diferimento de insumo agropecuário aplicado a comprador fora do regime regular",
+        detalhe: `${ident}: o fornecedor emitiu com diferimento (cClassTrib 515001), mas o diferimento do art. 138, §2º, da LC 214 só vale quando o comprador é contribuinte do regime regular ou produtor rural não contribuinte. Para comprador do Simples Nacional ou MEI, a venda é tributada com a redução de 60% (cClassTrib 200038).`,
+        evidencia: `<cClassTrib>515001</cClassTrib> em venda para comprador fora do regime regular`,
+        esperado: "<CST>200</CST><cClassTrib>200038</cClassTrib> com a redução de 60% (LC 214, art. 138, caput)",
+        recomendacao: "Avisar o fornecedor para emitir com a tributação reduzida (200038) em vez do diferimento.", valor: vBCref });
+    }
     if (diferidoAgro) {
       cred.baseDiferidaAgro += vBCref;
       const tributou = (it.uf?.v || 0) + (it.mun?.v || 0) + (it.cbs?.v || 0) > 0;
@@ -683,6 +700,8 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         titulo: tributou ? "Insumo agropecuário tributado sem o diferimento" : "Insumo agropecuário com diferimento — sem crédito a tomar",
         detalhe: tributou
           ? `${ident}: insumo do Anexo IX vendido por fornecedor do regime regular foi tributado (redução de 60%) em vez de sair com diferimento (cClassTrib 515001 — LC 214, art. 138, §2º). O imposto cobrado vira crédito, mas pesa no caixa sem necessidade.`
+          : adquirente === "produtor_nao_contribuinte"
+          ? `${ident}: insumo agropecuário do Anexo IX comprado de fornecedor do regime regular por produtor rural não contribuinte — o IBS/CBS fica diferido (LC 214, art. 138, §2º, I, "b"), na parcela usada na produção vendida a quem tem direito ao crédito presumido (art. 168). O fornecedor não cobra o imposto nessa venda. Não entra no crédito em jogo.`
           : `${ident}: insumo agropecuário do Anexo IX comprado de fornecedor do regime regular — o IBS/CBS fica diferido (LC 214, art. 138, §2º, I, "a": vale para comprador do regime regular, inclusive indústria, e não só para produtor rural). O fornecedor não cobra o imposto nessa venda, então não há crédito a tomar nem a perder. Não entra no crédito em jogo.`,
         evidencia: `<NCM>${it.ncm}</NCM> · ${it.cClassTrib ? `<cClassTrib>${it.cClassTrib}</cClassTrib>` : "sem o grupo IBSCBS (NCM do Anexo IX confirmado na Calculadora RFB)"}`,
         recomendacao: tributou ? "Pedir ao fornecedor a emissão com diferimento (CST 515 / cClassTrib 515001) nas próximas notas." : "Nada a cobrar do fornecedor quanto ao crédito; conferir apenas se o grupo com CST 515 / cClassTrib 515001 vem informado.", valor: vBCref });

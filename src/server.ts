@@ -13716,7 +13716,10 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const calcPendentes = reformaConferirClassificacoes(combosCalc);
   const sitCalc = sqlite.prepare(`SELECT situacao FROM reforma_calc_conferencia WHERE ano = ? AND cclasstrib = ?`);
   const reformaConsultaCalculo = (ano: number, cClassTrib: string) => (sitCalc.get(ano, cClassTrib) as any)?.situacao as string | undefined;
-  const res = notas.map((nt) => reformaAuditoria.auditarNota(nt, reformaConsultaNcm, reformaConsultaVigencia, reformaConsultaCalculo));
+  // Comprador pra regra do diferimento dos insumos agropecuários (art. 138, §2º): regime regular, produtor rural
+  // não contribuinte, ou outro (Simples/MEI — sem diferimento). Na auditoria de SAÍDAS a empresa é a vendedora.
+  const adquirenteRT: reformaAuditoria.AdquirenteRT = saida ? "regular" : tomaCredito ? "regular" : regime === "produtor_rural" ? "produtor_nao_contribuinte" : "outro";
+  const res = notas.map((nt) => reformaAuditoria.auditarNota(nt, reformaConsultaNcm, reformaConsultaVigencia, reformaConsultaCalculo, adquirenteRT));
 
   // Meses do período pelos DIAS efetivamente cobertos (até hoje, se o filtro vai além) — antes contava mês
   // do filtro inteiro (mês corrente parcial = mês cheio; 15→14 = 2 meses) e distorcia a anualização.
