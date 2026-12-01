@@ -13738,6 +13738,9 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
 
   const mixMap = new Map<string, { regime: string; label: string; valor: number; notas: number }>();
   const fornMap = new Map<string, any>();
+  // Uma linha por NOTA com os valores que compõem os cards (CBS, IBS, risco, não aproveitado, em jogo) — os
+  // cards da aba RAD abrem a lista das notas de onde saiu cada valor (pedido 2026-11-30).
+  const notasResumo: any[] = [];
   const mesMap = new Map<string, { mes: string; valor: number; valorConforme: number; notas: number; ibs: number; cbs: number }>();
   const ncmMap = new Map<string, any>();
   const regraMap = new Map<string, { regra: string; titulo: string; severidade: string; qtd: number }>();
@@ -13791,6 +13794,16 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
         e.itens++; e.valor += it.valorItem; e.notas.add(`${nt.numero}/${nt.serie}`);
         f.adequado.set(k, e);
       }
+    }
+    {
+      const cbsXml = nt.itens.reduce((a, i) => a + (i.cbs?.v || 0), 0), ibsXml = nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0), 0);
+      const cbsOk = saida ? cbsXml : r.credito.cbsAproveitavel, ibsOk = saida ? ibsXml : r.credito.aproveitavel - r.credito.cbsAproveitavel;
+      notasResumo.push({
+        docId: nt.docId, numero: nt.numero, serie: nt.serie, dhEmi: nt.dhEmi, nome: parte.nome, cnpj: parte.cnpj, regimeLabel: saida ? null : reformaAuditoria.REGIME_FORNECEDOR_LABEL[r.regime], valor: r2(valor),
+        cbs: r2(cbsOk), ibs: r2(ibsOk), cbsRisco: saida ? 0 : r2(r.credito.cbsRisco), risco: saida ? 0 : r2(r.credito.risco),
+        perdaErro: saida ? 0 : r2(r.credito.perdaErro), emJogo: saida ? 0 : r2(Math.max(0, r.credito.referencia2027 - r.credito.aproveitavel2027)),
+        achados: r.achados.filter((a) => a.severidade === "alta" || a.severidade === "media").map((a) => a.titulo).filter((t, i, arr) => arr.indexOf(t) === i).slice(0, 3),
+      });
     }
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
     if (saida) { f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); f.cbsDestacada = (f.cbsDestacada || 0) + nt.itens.reduce((a, i) => a + (i.cbs?.v || 0), 0); } // IBS/CBS destacado nas vendas (e só a CBS, pro resumo do RAD)
@@ -13974,6 +13987,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   }
   return {
     direcao,
+    notasResumo,
     cruzamento: { ok: cruz.every((c) => c.ok), itens: cruz },
     calculoOficial,
     empresa: {

@@ -11447,6 +11447,46 @@ function rtLigarFiltroPeriodo(onChange){
 // Aba RAD (Recolhimento pelo Adquirente): monitora, pelas notas de ENTRADA, os créditos de CBS em
 // risco por falha do fornecedor — as compras em que o adquirente pode recolher a CBS via RAD e
 // assegurar o crédito. Reaproveita o motor da auditoria de entradas (/reforma/auditoria).
+// Janela "de onde veio este valor": lista as notas que compõem um card da aba RAD (pedido 2026-11-30).
+// colunas: [{k:'cbs', t:'CBS'}…] — campos numéricos de notasResumo; a soma da 1ª coluna é o valor do card.
+function radNotasModal(titulo, explicacao, notas, colunas){
+  const cliente = STATE.user.perfil==='Cliente';
+  const lista = notas.slice().sort((a,b)=>(b[colunas[0].k]||0)-(a[colunas[0].k]||0));
+  const tot = k=>lista.reduce((x,n)=>x+(n[k]||0),0);
+  let busca = '';
+  const linhas = ()=>{
+    const t = normalizaTxt(busca);
+    const vis = lista.filter(n=>!t || normalizaTxt(`${n.nome} ${n.cnpj} ${n.numero}`).includes(t));
+    return vis.length ? vis.map(n=>`<tr>
+      <td style="white-space:nowrap;"><b>${esc(n.numero)}</b>${n.serie?'/'+esc(n.serie):''}${!cliente && n.docId?` <a href="/api/nfe/documentos/${n.docId}/pdf" target="_blank" rel="noopener noreferrer" title="Abrir a nota (PDF)">📄</a>`:''}<div class="rt-mut" style="font-size:11px;">${fmtDateIso(String(n.dhEmi).slice(0,10))}</div></td>
+      <td>${esc(n.nome||'')}<div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(n.cnpj||''))}${n.regimeLabel?' · '+esc(n.regimeLabel):''}</div>${(n.achados||[]).length?`<div style="font-size:11px; color:#a5730a;">⚠ ${n.achados.map(esc).join(' · ')}</div>`:''}</td>
+      <td class="num" style="white-space:nowrap;">${rtBRL(n.valor)}</td>
+      ${colunas.map(c=>`<td class="num" style="white-space:nowrap;"><b>${rtBRL(n[c.k]||0)}</b></td>`).join('')}
+    </tr>`).join('') : `<tr><td colspan="${3+colunas.length}"><div class="empty-state">Nenhuma nota encontrada.</div></td></tr>`;
+  };
+  openModal(`
+    <h3>${esc(titulo)}</h3>
+    <p style="font-size:13px; color:var(--ink-soft); margin:-4px 0 10px; text-align:justify;">${explicacao}</p>
+    <div class="row" style="justify-content:space-between; align-items:flex-end; gap:10px; flex-wrap:wrap;">
+      <div class="field" style="max-width:340px; margin:0;"><input type="text" id="radNmBusca" placeholder="Buscar fornecedor, CNPJ ou nº da nota…"></div>
+      <div style="font-size:13px;"><b>${rtNum(lista.length)}</b> nota(s) · ${colunas.map(c=>`${esc(c.t)}: <b>${rtBRL(tot(c.k))}</b>`).join(' · ')}</div>
+    </div>
+    <div style="max-height:56vh; overflow:auto; margin-top:10px;">
+      <table class="data-table"><thead><tr><th>NF-e</th><th>${notas._parte||'Fornecedor'}</th><th class="num">Valor da nota</th>${colunas.map(c=>`<th class="num">${esc(c.t)}</th>`).join('')}</tr></thead>
+      <tbody id="radNmBody">${linhas()}</tbody></table>
+    </div>
+    <div class="modal-actions"><button class="btn primary" onclick="closeModal()">Fechar</button></div>`, 'min(1100px, 95vw)');
+  const b = document.getElementById('radNmBusca');
+  b.addEventListener('input', ()=>{ busca = b.value; document.getElementById('radNmBody').innerHTML = linhas(); });
+}
+// Liga o clique dos cards (data-rad) às listas de notas. defs: { chave: ()=>[titulo, explicacao, notas, colunas] }
+function radLigarCards(raiz, defs){
+  raiz.querySelectorAll('[data-rad]').forEach(el=>{
+    const def = defs[el.dataset.rad]; if(!def) return;
+    el.style.cursor = 'pointer'; el.title = 'Clique para ver as notas que formam este valor';
+    el.addEventListener('click', ()=>{ const [t, e, n, c] = def(); radNotasModal(t, e, n, c); });
+  });
+}
 async function reformaRadMontar(painel, urlApi){
   const seq = ++RT_SEQ; const paginaAtual = STATE.page;
   painel.innerHTML = rtWaterBarIndetHtml(`🧾 Levantando os créditos de CBS que o RAD garante ao adquirente…`, 'Lendo as notas de entrada…');
@@ -11480,12 +11520,13 @@ async function reformaRadMontar(painel, urlApi){
   // O RAD (DARF na Receita) recolhe só a CBS — os cards separam a CBS do IBS (antes somavam os dois com rótulo de CBS).
   const totCbsRisco = forn.reduce((s,f)=>s+(f.cbsRisco||0),0), totCbs = forn.reduce((s,f)=>s+(f.cbsDestacada||0),0);
   window._radAuditoria = d; // usado no cruzamento com os recolhimentos e com o DARF devolvidos pela Receita
-  const tile = (t,v,s,dest)=>`<div class="rt-kpi${dest?' rt-kpi-destaque':''}"><div class="rt-kpi-t">${t}</div><div class="rt-kpi-v">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
+  const tile = (t,v,s,dest,chave)=>`<div class="rt-kpi${dest?' rt-kpi-destaque':''}"${chave?` data-rad="${chave}"`:''}><div class="rt-kpi-t">${t}${chave?' <span class="rt-mut" style="font-weight:400;">· ver notas ›</span>':''}</div><div class="rt-kpi-v">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
+  const nrE = d.notasResumo || [];
   painel.innerHTML = intro + `
     <div class="rt-kpis">
-      ${tile('CBS em risco (valor do RAD)', rtBRL(totCbsRisco), `só a CBS — é o que o DARF do RAD recolhe${totRisco-totCbsRisco>0.005?` · mais ${rtBRL(totRisco-totCbsRisco)} de IBS em risco`:''}`, true)}
-      ${tile('Crédito em jogo', rtBRL(k.perda2027||0), 'nas notas do período, com as alíquotas de 2027 — igual à aba Auditoria')}
-      ${tile('Crédito destacado nas compras', rtBRL(totCredito), `CBS ${rtBRL(totCbs)} · IBS ${rtBRL(totCredito-totCbs)} · ${rtNum(forn.length)} fornecedor(es) · ${rtNum(k.notas)} nota(s)`)}
+      ${tile('CBS em risco (valor do RAD)', rtBRL(totCbsRisco), `só a CBS — é o que o DARF do RAD recolhe${totRisco-totCbsRisco>0.005?` · mais ${rtBRL(totRisco-totCbsRisco)} de IBS em risco`:''}`, true, 'cbsRisco')}
+      ${tile('Crédito em jogo', rtBRL(k.perda2027||0), 'nas notas do período, com as alíquotas de 2027 — igual à aba Auditoria', false, 'emJogo')}
+      ${tile('Crédito destacado nas compras', rtBRL(totCredito), `CBS ${rtBRL(totCbs)} · IBS ${rtBRL(totCredito-totCbs)} · ${rtNum(forn.length)} fornecedor(es) · ${rtNum(k.notas)} nota(s)`, false, 'destacado')}
       ${tile('Fornecedores a monitorar (RAD)', rtNum(elegiveis.length), 'com risco ou inconsistência no destaque')}
     </div>
     <div id="radResumoBox" style="margin-bottom:14px;"></div>
@@ -11507,6 +11548,11 @@ async function reformaRadMontar(painel, urlApi){
       <div class="rt-mut" style="font-size:11.5px; margin-top:10px;">A emissão do DARF do RAD é feita pela integração oficial com a Receita Federal (painel acima) — depende das credenciais do Receita Integra do escritório. Emissão plena do RAD a partir de jan/2027.</div>
     </div>${rtCruzamentoHtml(d)}${radPerspectivaHtml(d)}`;
   radRfbMontar(radEmpresaId, radDe, radAte);
+  radLigarCards(painel, {
+    cbsRisco: ()=>['CBS em risco (valor do RAD)', 'Notas em que a CBS foi destacada com erro do fornecedor. O crédito pode ser negado (glosa); recolhendo essa CBS pelo RAD, o crédito fica garantido.', nrE.filter(n=>n.cbsRisco>0), [{k:'cbsRisco', t:'CBS em risco'}]],
+    emJogo: ()=>['Crédito em jogo', 'Notas em que o crédito não está garantido: fornecedor do Simples ou MEI, nota sem o IBS/CBS destacado ou com erro. Valor calculado com as alíquotas de 2027.', nrE.filter(n=>n.emJogo>0), [{k:'emJogo', t:'Crédito em jogo'}]],
+    destacado: ()=>['Crédito destacado nas compras', 'Notas de compra com IBS/CBS destacado e sem risco. A CBS é o crédito que abate o débito da CBS; o IBS é outro imposto e fica em conta separada.', nrE.filter(n=>(n.cbs||0)+(n.ibs||0)>0), [{k:'cbs', t:'CBS'}, {k:'ibs', t:'IBS'}]],
+  });
   radResumoApuracao(document.getElementById('radResumoBox'), urlApi, d);
 }
 // Coluna "Deveria ser destacado" da tabela de RAD: valor pela regra de cada operação × o que o fornecedor destacou.
@@ -11546,27 +11592,39 @@ async function radResumoApuracao(box, urlApi, dEntradas){
   const perdaErro = kE.perdaErro || 0;              // crédito perdido por falta de destaque / erro na nota
   const resumosSemItens = kE.resumosSemItens || 0;  // notas que chegaram incompletas (sem itens)
   box.innerHTML = `<div class="card"><div class="empty-state">🧮 Montando o resumo da CBS (débitos × créditos)…</div></div>`;
-  let debito = 0, notasSaida = 0, erroSaida = null;
+  let debito = 0, notasSaida = 0, erroSaida = null, nrS = [];
+  const nrEnt = (dEntradas && dEntradas.notasResumo) || [];
+  // Diferença entre "Crédito destacado nas compras" (CBS + IBS) e "Créditos saudáveis" (só CBS) = o IBS destacado.
+  const ibsEntradas = fe.reduce((s,f)=>s+(f.creditoDestacado||0),0) - creditoEntradas;
   try{
     const ds = await api(urlApi + '&direcao=saida');
+    nrS = (ds && ds.notasResumo) || []; nrS._parte = 'Cliente (destinatário)';
     const fs = (ds && ds.fornecedores) || [];
     debito = fs.reduce((s,f)=>s+cbsDe(f),0);
     notasSaida = (ds.kpis && ds.kpis.notas) || 0;
   }catch(e){ erroSaida = e.message; }
   const saldo = debito - saudaveis;
-  const tile=(t,v,s,cor)=>`<div class="rt-kpi"><div class="rt-kpi-t">${t}</div><div class="rt-kpi-v" style="${cor?`color:${cor};`:''}">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
+  const tile=(t,v,s,cor,chave)=>`<div class="rt-kpi"${chave?` data-rad="${chave}"`:''}><div class="rt-kpi-t">${t}${chave?' <span class="rt-mut" style="font-weight:400;">· ver notas ›</span>':''}</div><div class="rt-kpi-v" style="${cor?`color:${cor};`:''}">${v}</div>${s?`<div class="rt-kpi-s">${s}</div>`:''}</div>`;
   box.innerHTML = `<div class="card">
     <h3 style="margin:0 0 4px;">🧮 Resumo da CBS no período (simulação)</h3>
     <p class="subtitle" style="margin:0 0 10px;">O que você <b>deve</b> pelas vendas (saídas), menos o <b>crédito saudável</b> das compras (entradas), dá o <b>saldo a pagar</b>. Valores no padrão de <b>2026 (CBS em teste, 0,9%)</b> — em 2027, na alíquota cheia, esses números ficam bem maiores. Não é apuração oficial.</p>
     <div class="rt-kpis">
-      ${tile('Débitos por saídas (vendas)', rtBRL(debito), notasSaida?`${rtNum(notasSaida)} nota(s) de venda`:(erroSaida?'sem auditoria de saídas':'sem notas de venda'), '#d03b3b')}
-      ${tile('(−) Créditos saudáveis (entradas)', rtBRL(saudaveis), 'crédito seguro das compras — abate do débito', '#1f6e43')}
+      ${tile('Débitos por saídas (vendas)', rtBRL(debito), notasSaida?`${rtNum(notasSaida)} nota(s) de venda`:(erroSaida?'sem auditoria de saídas':'sem notas de venda'), '#d03b3b', 'debitos')}
+      ${tile('(−) Créditos saudáveis (entradas)', rtBRL(saudaveis), 'crédito seguro das compras — abate do débito', '#1f6e43', 'saudaveis')}
       ${tile(saldo>=0?'(=) Saldo a pagar (estimado)':'(=) Saldo credor (estimado)', rtBRL(Math.abs(saldo)), saldo>=0?'CBS a recolher no período':'crédito a aproveitar depois', saldo>=0?'var(--accent-deep)':'#1f6e43')}
-      ${riscoEntradas>0?tile('Crédito em risco — RAD recupera', rtBRL(riscoEntradas), 'recolhendo a CBS via RAD você garante', '#c9a227'):''}
-      ${(perdaErro>0||resumosSemItens>0)?tile('Crédito não aproveitado (falta de destaque)', rtBRL(perdaErro), (resumosSemItens>0?`${rtNum(resumosSemItens)} nota(s) incompleta(s) · `:'')+'notas sem IBS/CBS destacado ou com erro — corrigível pelo fornecedor', '#d08a1b'):''}
+      ${ibsEntradas>0.005?tile('IBS destacado — fora da conta da CBS', rtBRL(ibsEntradas), 'diferença entre o "Crédito destacado nas compras" e os "Créditos saudáveis": é IBS, outro imposto, que não abate a CBS', '#2a78d6', 'ibs'):''}
+      ${riscoEntradas>0?tile('Crédito em risco — RAD recupera', rtBRL(riscoEntradas), 'recolhendo a CBS via RAD você garante', '#c9a227', 'risco'):''}
+      ${(perdaErro>0||resumosSemItens>0)?tile('Crédito não aproveitado (falta de destaque)', rtBRL(perdaErro), (resumosSemItens>0?`${rtNum(resumosSemItens)} nota(s) incompleta(s) · `:'')+'notas sem IBS/CBS destacado ou com erro — corrigível pelo fornecedor', '#d08a1b', 'naoAproveitado'):''}
     </div>
     <div class="rt-mut" style="font-size:11.5px; margin-top:6px;"><b>Débitos (saídas) − Créditos saudáveis (entradas) = Saldo.</b> O crédito em <b>risco de glosa</b> não entra como "saudável"; pelo <b>RAD</b> você recolhe a CBS dele e recupera o crédito, reduzindo o saldo. Já o <b>crédito não aproveitado</b> é o que se perde por <b>notas sem destaque de IBS/CBS ou incompletas</b> — esse só se recupera corrigindo a nota com o fornecedor (o RAD não resolve falta de destaque).${erroSaida?` <span style="color:var(--debit);">(não consegui a auditoria de saídas: ${esc(erroSaida)})</span>`:''}</div>
   </div>`;
+  radLigarCards(box, {
+    debitos: ()=>['Débitos por saídas (vendas)', 'Notas de venda da empresa com CBS destacada: é a CBS que ela deve no período.', nrS.filter(n=>n.cbs>0), [{k:'cbs', t:'CBS devida'}]],
+    saudaveis: ()=>['Créditos saudáveis (entradas)', 'Notas de compra com CBS destacada e sem risco: é o crédito que abate o débito da CBS.', nrEnt.filter(n=>n.cbs>0), [{k:'cbs', t:'CBS (crédito)'}]],
+    ibs: ()=>['IBS destacado — fora da conta da CBS', 'Esta é a diferença entre o "Crédito destacado nas compras" (CBS + IBS) e os "Créditos saudáveis" (só CBS). O IBS é outro imposto, dos estados e municípios, apurado em conta separada: o crédito de IBS só abate débito de IBS, não abate a CBS e não entra no DARF do RAD.', nrEnt.filter(n=>n.ibs>0), [{k:'ibs', t:'IBS destacado'}, {k:'cbs', t:'CBS da mesma nota'}]],
+    risco: ()=>['Crédito em risco — RAD recupera', 'Notas com CBS destacada com erro do fornecedor: o crédito pode ser negado. Recolhendo essa CBS pelo RAD, o crédito fica garantido.', nrEnt.filter(n=>n.cbsRisco>0), [{k:'cbsRisco', t:'CBS em risco'}]],
+    naoAproveitado: ()=>['Crédito não aproveitado (falta de destaque)', 'Notas de fornecedor do regime normal sem o IBS/CBS destacado ou com erro: o crédito não existe no documento. Só se recupera se o fornecedor corrigir a nota.', nrEnt.filter(n=>n.perdaErro>0), [{k:'perdaErro', t:'Crédito não aproveitado'}]],
+  });
 }
 // Tabela "perspectiva" (demonstração pro cliente): as compras REAIS dos XMLs dele, a CBS destacada em
 // cada fornecedor e o que o RAD faz. Valores estimados — não é emissão. Aparece pro escritório e pro cliente.
