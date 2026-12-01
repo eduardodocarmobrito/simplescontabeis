@@ -11733,6 +11733,23 @@ function rtPctValidacao(painel, pend){
   const total = painel._rtTotalConsultas || pend || 1;
   return (total - pend) / total * 100;
 }
+// "O que está adequado" no painel do fornecedor: explicação, classificação (CST/cClassTrib) e base legal de
+// cada grupo de itens sem pendência — pra não ficar só o "nenhum achado" sem dizer por que está certo.
+function rtAdequadoHtml(f){
+  const lst = f.adequado || [];
+  if(!lst.length) return '';
+  return `<div class="rt-card-t" style="margin-top:16px;">✔ O que está adequado — explicação e base legal (${lst.length})</div>
+    <div class="rt-mut" style="font-size:12px; margin-bottom:6px;">Itens sem pendência, agrupados por operação e classificação tributária.</div>
+    ${lst.map(c=>`<div style="border:1px solid var(--rule,#e5eae7); border-left:4px solid #0ca30c; border-radius:8px; padding:10px 12px; margin-top:8px;">
+      <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:baseline;">
+        <b>CFOP ${esc(c.cfop||'—')} · ${esc(String(c.operacao||'').split(' (')[0])}</b>
+        <span class="rt-mut" style="font-size:12px; white-space:nowrap;">${rtNum(c.itens)} ${c.itens===1?'item':'itens'} · ${rtNum(c.notas)} NF · ${rtBRL(c.valor)}</span>
+      </div>
+      ${c.cClassTrib?`<div style="margin-top:4px;"><span class="rt-chip" style="--c:#0ca30c;">CST ${esc(c.cst||'—')}</span> <span class="rt-chip" style="--c:#0ca30c;">cClassTrib ${esc(c.cClassTrib)}</span> <span style="font-size:12.5px;">${esc(c.classificacao||'')}</span></div>`:''}
+      <div style="margin-top:6px; font-size:13px; white-space:normal;">${esc(c.explicacao)}</div>
+      ${(c.baseLegal||[]).length?`<div style="margin-top:6px; font-size:12px;"><b>Base legal:</b><ul style="margin:3px 0 0 18px; padding:0;">${c.baseLegal.map(b=>`<li>${esc(b)}</li>`).join('')}</ul></div>`:''}
+    </div>`).join('')}`;
+}
 // Quadro "Natureza das operações (pelo CFOP)" da auditoria: o que é compra/venda de verdade e o que não é
 // (remessa, transferência, parceria, devolução, bonificação, ajuste) — regra única em src/cfop-operacao.ts.
 // Também avisa das notas em que a empresa não é a destinatária e dos insumos agropecuários com diferimento.
@@ -12406,6 +12423,7 @@ function rtFornecedorDrawer(d, cnpj, urlPdf){
         <div class="rt-mut" style="font-size:11.5px; margin-top:3px;">Fica amarrado ao CNPJ ${esc(fmtCnpjCpf(f.cnpj))}. Com o envio automático ligado, toda nota nova deste fornecedor que cair na auditoria com inconsistência é enviada para estes e-mails (separe por vírgula, até 5).</div></div>
       <div class="rt-card-t" style="margin-top:6px;">Evidências (${ach.length})</div>
       ${ach.length ? [...porNota.entries()].map(([k, lst])=>`<div style="margin-top:10px;"><div class="rt-mut" style="font-size:12px; margin-bottom:4px;">NF ${esc(lst[0].numero)}${lst[0].serie?'/'+esc(lst[0].serie):''} · ${fmtDateIso(lst[0].dhEmi)} · chave ${esc(lst[0].chave)}</div>${lst.map(a=>rtAchadoHtml(a, false)).join('')}</div>`).join('') : '<div class="empty-state">✔ Nenhum achado para este fornecedor no período.</div>'}
+      ${rtAdequadoHtml(f)}
     </div>`);
   document.getElementById('rtFornFechar').addEventListener('click', closeDrawer);
   document.getElementById('rtFornEmailsSalvar').addEventListener('click', async ()=>{

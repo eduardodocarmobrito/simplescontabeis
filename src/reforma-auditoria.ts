@@ -782,3 +782,48 @@ export async function consultarNcmAplicavelApi(cClassTrib: string, ncm: string, 
   if (typeof j?.valido !== "boolean") throw new Error("Resposta inesperada da Calculadora RFB");
   return j.valido;
 }
+
+// ---- "Por que está adequado" ----
+// Explicação, classificação e base legal de um item SEM pendência (pedido do usuário 2026-11-30: quando
+// estiver adequado, mostrar a explicação, o embasamento legal e a classificação, se houver). A base legal
+// da classificação vem do campo artigoLC da tabela oficial (IT 2025.002); o resto são as mesmas normas já
+// usadas nas regras da auditoria (nada citado aqui que a auditoria não aplique).
+export interface ConformidadeItem { operacao: string; cfop: string; onerosa: boolean; cst: string | null; cClassTrib: string | null; classificacao: string | null; explicacao: string; baseLegal: string[] }
+export function conformidadeItem(nota: NotaRT, it: ItemRT, regime: RegimeFornecedor): ConformidadeItem {
+  const op = classificarOperacao(it.cfop, nota.natOp, nota.finNFe, nota.visao);
+  const cls = it.cClassTrib ? CLASS.get(it.cClassTrib) || null : null;
+  const base: string[] = [];
+  const partes: string[] = [];
+  const lado = nota.visao === "emitente" ? "venda" : "compra";
+  // 1) A operação, pelo CFOP.
+  if (op.onerosa) partes.push(`Operação onerosa (${op.rotulo.toLowerCase()}, CFOP ${it.cfop}): entra no valor de ${lado}s.`);
+  else {
+    partes.push(`Operação sem contraprestação (${op.rotulo.split(" (")[0].toLowerCase()}, CFOP ${it.cfop}${nota.natOp ? ` — "${nota.natOp}"` : ""}): não é ${lado}, por isso não entra no valor de ${lado}s nem no crédito.`);
+    if (op.natureza === "transferencia") base.push("LC 214/2025, art. 6º, II — não incidência na transferência entre estabelecimentos do mesmo contribuinte");
+    else if (op.natureza === "devolucao") base.push("NF-e de devolução (finNFe 4 / CFOP de devolução): anula a operação original, não é nova compra");
+    else base.push("LC 214/2025, art. 4º — o IBS e a CBS incidem sobre operações onerosas com bens ou serviços");
+  }
+  // 2) A classificação tributária informada (ou por que não precisa informar).
+  if (it.temIBSCBS && cls) {
+    const red = !cls.indTribRegular && (cls.pRedIBS || cls.pRedCBS) ? ` com redução de ${fmt(cls.pRedCBS, 0)}% na alíquota` : it.cst === "000" ? " pela alíquota padrão, sem redução" : "";
+    const destacado = (it.uf?.v || 0) + (it.mun?.v || 0) + (it.cbs?.v || 0) + (it.sn ? it.sn.vIBSSN + it.sn.vCBSSN : 0);
+    const confere = destacado > 0 ? "A base de cálculo, a alíquota e o valor destacado conferem com a regra oficial" : "Não há IBS/CBS a destacar nesta classificação, e a nota foi emitida assim";
+    partes.push(`Classificação informada: CST ${it.cst} / cClassTrib ${it.cClassTrib} — ${String(cls.nome).replace(/\.\s*$/, "")}${red}. ${confere}${/^\d{8}$/.test(it.ncm) && it.ncm !== "00000000" ? `; o NCM ${it.ncm} está vigente` : ""}.`);
+    if (cls.artigoLC) {
+      // A base legal da própria classificação substitui a genérica do art. 4º (evita repetir o mesmo artigo).
+      const gen = base.findIndex((b) => b.startsWith("LC 214/2025, art. 4º"));
+      if (gen >= 0 && /^Art\. 4º/.test(cls.artigoLC)) base.splice(gen, 1);
+      base.push(`LC 214/2025, ${cls.artigoLC} (base legal do cClassTrib ${it.cClassTrib} na tabela oficial)`);
+    } else base.push("LC 214/2025, art. 4º — tributação integral das operações onerosas");
+    base.push("IT 2025.002 — Tabela de Classificação Tributária do IBS e da CBS (CST × cClassTrib)");
+    base.push("NT 2025.002-RTC — grupo IBSCBS: base de cálculo (UB16-10), alíquotas e valores");
+    if (it.cClassTrib === "515001") base.push("LC 214/2025, art. 49 — operação com diferimento não gera crédito ao adquirente");
+  } else if (!it.temIBSCBS) {
+    if (regime === "mei") { partes.push("Fornecedor MEI: não informa o grupo IBS/CBS e a compra não gera crédito."); base.push("NT 2026.005 — Simples Nacional e MEI no documento fiscal"); }
+    else if (regime === "pf") { partes.push("Fornecedor produtor rural pessoa física não contribuinte: não destaca IBS/CBS. O adquirente do regime regular tem direito a crédito presumido."); base.push("LC 214/2025, art. 164 (produtor rural não contribuinte) e art. 168 (crédito presumido do adquirente)"); }
+    else if (regime === "sn_dentro" || regime === "sn_indefinido") { partes.push("Fornecedor do Simples Nacional com IBS/CBS recolhidos dentro do DAS: não há destaque por fora, e o crédito fica limitado ao valor pago no Simples."); base.push("LC 214/2025, art. 47, § 9º"); base.push("NT 2026.005 — Simples Nacional no documento fiscal (tpRegimeIBSCBS / gTribSN)"); }
+    else if (grupoDispensado(nota, it)) { partes.push(`Grupo IBS/CBS dispensado neste documento (${nota.finNFe === 4 ? "nota de devolução" : nota.finNFe === 2 ? "nota complementar" : "combustível em regime monofásico"}).`); base.push("NT 2025.002-RTC, regra UB12-10 — exceções à obrigatoriedade do grupo IBSCBS"); }
+    else if (nota.dhEmi < INICIO_OBRIGACAO_REGULAR) { partes.push("Nota emitida antes de 03/08/2026, quando o grupo IBS/CBS ainda não era obrigatório para o regime regular."); base.push("Ato Conjunto RFB/CGIBS nº 4/2026 — obrigatoriedade do grupo IBSCBS a partir de 03/08/2026"); }
+  }
+  return { operacao: op.rotulo, cfop: it.cfop, onerosa: op.onerosa, cst: it.cst, cClassTrib: it.cClassTrib, classificacao: cls ? cls.nome : null, explicacao: partes.join(" "), baseLegal: [...new Set(base)] };
+}

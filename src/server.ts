@@ -13659,6 +13659,21 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     // fornecedor, por natureza — o painel mostra à parte, em vez de somar em "Compras".
     f.semCompra = f.semCompra || new Map<string, number>();
     for (const [nat, v] of Object.entries(r.naturezas) as [cfopOperacao.Natureza, number][]) if (!cfopOperacao.NATUREZA_ONEROSA[nat] && v) f.semCompra.set(nat, (f.semCompra.get(nat) || 0) + v);
+    // "Por que está adequado": itens SEM falha alta/média, agrupados por operação + classificação, com a
+    // explicação e a base legal (pedido 2026-11-30 — o painel só dizia "nenhum achado", sem dizer por quê).
+    f.adequado = f.adequado || new Map<string, any>();
+    const falhas = r.achados.filter((a) => a.severidade === "alta" || a.severidade === "media");
+    if (!falhas.some((a) => a.nItem == null)) {
+      const itensComFalha = new Set(falhas.map((a) => a.nItem));
+      for (const it of nt.itens) {
+        if (itensComFalha.has(it.nItem)) continue;
+        const c = reformaAuditoria.conformidadeItem(nt, it, r.regime);
+        const k = `${c.cfop}|${c.cst}|${c.cClassTrib}|${c.explicacao}`;
+        const e = f.adequado.get(k) || { ...c, itens: 0, valor: 0, notas: new Set<string>() };
+        e.itens++; e.valor += it.valorItem; e.notas.add(`${nt.numero}/${nt.serie}`);
+        f.adequado.set(k, e);
+      }
+    }
     if (nt.itens.some((i) => i.temIBSCBS)) f.notasComGrupo++;
     if (saida) f.creditoDestacado += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0) + (i.cbs?.v || 0), 0); // IBS/CBS destacado nas vendas
     else { f.creditoDestacado += r.credito.aproveitavel; f.risco += r.credito.risco; f.referencia2027 += r.credito.referencia2027; f.aproveitavel2027 += r.credito.aproveitavel2027;
@@ -13740,6 +13755,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       regimeAConfirmar: !!(f as any).regimeAConfirmar && f.regime === "sn_regular",
       notas: f.notas, itens: f.itens, valor: r2(f.valor),
       semCompra: [...(f.semCompra || new Map<string, number>()).entries()].map(([nat, v]: [string, number]) => ({ natureza: nat, rotulo: cfopOperacao.ROTULO_NATUREZA[nat as cfopOperacao.Natureza], valor: r2(v) })).sort((a, b) => b.valor - a.valor),
+      adequado: [...(f.adequado || new Map<string, any>()).values()].map((e: any) => ({ ...e, notas: e.notas.size, valor: r2(e.valor) })).sort((a: any, b: any) => b.valor - a.valor).slice(0, 40),
       pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
       alta: f.alta, media: f.media, baixa: f.baixa, score, status: score >= 90 && !f.alta ? "conforme" : score >= 70 ? "atencao" : "critico",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
