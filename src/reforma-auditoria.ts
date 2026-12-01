@@ -270,6 +270,17 @@ export const REGIME_FORNECEDOR_LABEL: Record<RegimeFornecedor, string> = {
   pf: "Produtor rural / pessoa física",
   desconhecido: "Não identificado",
 };
+// Simples que DESTACOU IBS/CBS por fora (grupo gIBSCBS com CBS em todos os itens) sem informar o regime
+// (sem tpRegimeIBSCBS e sem gTribSN). O XML prova o destaque, não a opção formal — decisão do usuário
+// (2026-11-30): tratar como "Simples: por fora (regime a confirmar)", contar o crédito destacado e pedir a
+// confirmação na notificação. Exige TODOS os itens com o grupo (nota mista continua "não informado").
+export function simplesPorForaAConfirmar(nota: NotaRT): boolean {
+  if (nota.emitCnpj.replace(/\D/g, "").length === 11) return false;
+  if (nota.crt !== 1 && nota.crt !== 2) return false;
+  if (nota.tpRegimeIBSCBS === "1") return false;
+  if (nota.itens.some((i) => i.sn) || nota.tot.vIBSSN > 0 || nota.tot.vCBSSN > 0) return false;
+  return nota.itens.length > 0 && nota.itens.every((i) => i.temIBSCBS && !!i.cbs) && nota.itens.some((i) => (i.cbs?.v || 0) + (i.uf?.v || 0) + (i.mun?.v || 0) > 0);
+}
 export function regimeFornecedor(nota: NotaRT): RegimeFornecedor {
   // Emitente com CPF (NF-e de produtor rural pessoa física): não contribuinte, não destaca IBS/CBS —
   // não é "regime normal" mesmo com CRT 3 na nota.
@@ -279,6 +290,7 @@ export function regimeFornecedor(nota: NotaRT): RegimeFornecedor {
   if (nota.crt === 1 || nota.crt === 2) {
     if (nota.tpRegimeIBSCBS === "1") return "sn_regular";
     if (nota.itens.some((i) => i.sn) || nota.tot.vIBSSN > 0 || nota.tot.vCBSSN > 0) return "sn_dentro";
+    if (simplesPorForaAConfirmar(nota)) return "sn_regular"; // por fora, regime a confirmar (ver regimeAConfirmar)
     return "sn_indefinido";
   }
   return "desconhecido";
@@ -331,6 +343,7 @@ function xmlEsperado(cst: string, cClassTrib: string, vBC: number, a: { pCBS: nu
 
 export interface ResultadoNota {
   nota: NotaRT; regime: RegimeFornecedor; achados: Achado[];
+  regimeAConfirmar: boolean; // Simples que destacou por fora sem informar o regime (tpRegimeIBSCBS)
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
   credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number };
@@ -380,6 +393,7 @@ function grupoDispensado(nota: NotaRT, it: ItemRT) {
 
 export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVigencia: ConsultaVigenciaNcm = () => undefined): ResultadoNota {
   const regime = regimeFornecedor(nota);
+  const regimeAConfirmar = simplesPorForaAConfirmar(nota);
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
@@ -388,6 +402,15 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
   const add = (a: Achado) => achados.push(a);
+  // Simples que destacou por fora sem informar o regime: pede a confirmação (vai na notificação ao fornecedor).
+  // Até 15/11/2026 o campo ainda não era obrigatório (baixa); de 16/11 em diante a nota está incompleta (média).
+  if (regimeAConfirmar) {
+    add({ regra: "SN_REGIME_A_CONFIRMAR", severidade: nota.dhEmi >= INICIO_CAMPOS_SN ? "media" : "baixa", titulo: "Simples Nacional destacou IBS/CBS por fora sem informar o regime",
+      detalhe: "Fornecedor do Simples (CRT " + nota.crt + ") destacou IBS/CBS no grupo próprio da nota (por fora do DAS), mas não informou o regime de IBS/CBS (tpRegimeIBSCBS). O destaque está no XML; a opção formal pelo regime regular, não" + (nota.dhEmi >= INICIO_CAMPOS_SN ? " — campo obrigatório desde 16/11/2026 (NT 2026.005)." : " (o campo passou a ser obrigatório em 16/11/2026, NT 2026.005)."),
+      evidencia: `<emit><CRT>${nota.crt}</CRT></emit> com <gIBSCBS> destacado e sem <tpRegimeIBSCBS>`,
+      esperado: "Se optou pelo regime regular de IBS/CBS: <tpRegimeIBSCBS>1</tpRegimeIBSCBS> junto do destaque. Se recolhe no DAS: informar <gTribSN> no lugar do destaque por fora.",
+      recomendacao: "Solicitar ao fornecedor que confirme se optou pelo regime regular de IBS/CBS (recolhimento por fora do DAS) e passe a informar o regime na NF-e. Sem a opção formal, o crédito do adquirente fica limitado ao valor pago no Simples." });
+  }
 
   // ---- Regras do regime do fornecedor (por nota) ----
   if (regime === "sn_indefinido" && nota.dhEmi >= INICIO_CAMPOS_SN) {
@@ -707,7 +730,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     if (!novos.length) itensConformes++;
   }
   for (const k of Object.keys(cred) as (keyof typeof cred)[]) cred[k] = r2(cred[k]);
-  return { nota, regime, achados, credito: cred, memoria2027, itensConformes, valorOneroso: resumoOp.valorOneroso, natureza: resumoOp.natureza, naturezas: resumoOp.naturezas, icmsDiferido: resumoOp.diferido };
+  return { nota, regime, regimeAConfirmar, achados, credito: cred, memoria2027, itensConformes, valorOneroso: resumoOp.valorOneroso, natureza: resumoOp.natureza, naturezas: resumoOp.naturezas, icmsDiferido: resumoOp.diferido };
 }
 
 // Pares (cClassTrib, NCM) que a auditoria precisa validar na API oficial.

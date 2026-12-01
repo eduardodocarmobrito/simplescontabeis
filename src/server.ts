@@ -13671,6 +13671,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     // pela ficha de conferência pré-preenchida como referência, quando não há nenhum achado específico
     // pra puxar o número/data/valor (achado ao vivo 2026-11-05: fornecedor MEI sem nenhuma regra violada
     // — a maioria dos itens do checklist é N/A pra MEI — ficava com NF-e/Emissão/Valor em branco).
+    if (!saida && r.regimeAConfirmar) (f as any).regimeAConfirmar = true;
     if (nt.dhEmi > f.ultimaEmissao) { f.ultimaEmissao = nt.dhEmi; f.regime = regimeParte; f.ultimaNotaDocId = nt.docId; f.ultimaNotaNumero = nt.numero; f.ultimaNotaSerie = nt.serie; f.ultimaNotaValor = valor; }
     for (const a of r.achados) {
       if (a.severidade === "alta") f.alta++; else if (a.severidade === "media") f.media++; else if (a.severidade === "baixa") f.baixa++;
@@ -13731,7 +13732,8 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     const linhasEmJogo = [...f.memoria.values()].filter((m: any) => m.ref - m.aprov > 0.005);
     const baseEmJogo2027 = r2(linhasEmJogo.reduce((s: number, m: any) => s + m.base, 0));
     return {
-      cnpj: f.cnpj, nome: f.nome, uf: f.uf, regime: f.regime, regimeLabel: saida ? (f.regime === "b2b" ? "Empresa (CNPJ)" : "Consumidor final") : reformaAuditoria.REGIME_FORNECEDOR_LABEL[f.regime as reformaAuditoria.RegimeFornecedor],
+      cnpj: f.cnpj, nome: f.nome, uf: f.uf, regime: f.regime, regimeLabel: saida ? (f.regime === "b2b" ? "Empresa (CNPJ)" : "Consumidor final") : (f as any).regimeAConfirmar && f.regime === "sn_regular" ? "Simples — por fora (regime a confirmar)" : reformaAuditoria.REGIME_FORNECEDOR_LABEL[f.regime as reformaAuditoria.RegimeFornecedor],
+      regimeAConfirmar: !!(f as any).regimeAConfirmar && f.regime === "sn_regular",
       notas: f.notas, itens: f.itens, valor: r2(f.valor), pctComGrupo: f.notas ? Math.round((f.notasComGrupo / f.notas) * 100) : 0,
       alta: f.alta, media: f.media, baixa: f.baixa, score, status: score >= 90 && !f.alta ? "conforme" : score >= 70 ? "atencao" : "critico",
       creditoDestacado: r2(f.creditoDestacado), risco: r2(f.risco), perda2027Anual, perda2027, baseEmJogo2027,
@@ -13747,7 +13749,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       // Tipo do crédito destacado: "por dentro" = Simples recolhendo IBS/CBS no DAS (gTribSN, crédito limitado
       // ao pago no Simples); "por fora" = regime regular (gIBSCBS, crédito integral).
       // Só pra fornecedor do SIMPLES que destacou no XML (regime normal sempre é "por fora" — não precisa dizer).
-      tipoCredito: saida || !(f.creditoDestacado > 0) ? null : f.regime === "sn_dentro" ? "por_dentro" : f.regime === "sn_regular" ? "por_fora" : null,
+      tipoCredito: saida || !(f.creditoDestacado > 0) ? null : f.regime === "sn_dentro" ? "por_dentro" : f.regime === "sn_regular" ? ((f as any).regimeAConfirmar ? "por_fora_confirmar" : "por_fora") : null,
       emailsNotificacao: saida ? [] : reformaEmailsFornecedor(empresa.id, f.cnpj),
       // Simples sem regime informado e MEI: o crédito limitado ao DAS não vem na nota — fica como zero (advertência).
       advertencia2027: !saida && perda2027 > 0 && (f.regime === "sn_indefinido" || f.regime === "mei")
