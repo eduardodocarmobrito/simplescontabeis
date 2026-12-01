@@ -14325,6 +14325,9 @@ async function moduloDaChave(chave){
   return item ? { ...item, semTesteGratis } : item;
 }
 function moduloPaywallHtml(item){
+  // Módulo que não foi contratado nem oferecido a esta empresa não vem na lista — sem isso a página
+  // quebrava com "undefined is not an object (evaluating 'item.acesso')".
+  if(!item) return `<div class="card"><div class="empty-state">🔒 Este módulo não faz parte do seu plano.<br><span class="mut">Fale com o escritório para contratar.</span></div></div>`;
   const preco = fmtMoney(item.valorMensal);
   let titulo, texto, botaoHtml;
   // Cliente direto não tem teste grátis (decisão confirmada com o Eduardo) — achado ao vivo: esse
@@ -14384,7 +14387,7 @@ async function nfseProximoPassoOnboarding(){
 }
 async function pageMinhaNfse(){
   const item = await moduloDaChave('nfse');
-  if(!item.acesso){
+  if(!item || !item.acesso){
     main().innerHTML = `<h1>NFS-e</h1>` + moduloPaywallHtml(item);
     ligarModuloPaywall(main(), pageMinhaNfse);
     return;
@@ -14723,7 +14726,7 @@ function clienteRecorrenteServicosModal(cliente, modelosAtivos, aoSalvar){
 // cadastrado" da aba Emitir — aqui é só o cadastro completo (dados de contato/endereço).
 async function pageMinhaClientes(){
   const item = await moduloDaChave('nfse');
-  if(!item.acesso){
+  if(!item || !item.acesso){
     main().innerHTML = `<h1>Clientes</h1>` + moduloPaywallHtml(item);
     ligarModuloPaywall(main(), pageMinhaClientes);
     return;
@@ -15513,7 +15516,7 @@ function minhaNfseCancelarModal(n){
 let MINHA_FIN_TAB='receber';
 async function pageMinhaFinanceiro(){
   const item = await moduloDaChave('financeiro');
-  if(!item.acesso){
+  if(!item || !item.acesso){
     main().innerHTML = `<h1>Financeiro</h1>` + moduloPaywallHtml(item);
     ligarModuloPaywall(main(), pageMinhaFinanceiro);
     return;

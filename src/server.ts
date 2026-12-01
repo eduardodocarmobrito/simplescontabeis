@@ -4524,7 +4524,14 @@ app.get("/api/auth/me", (req, res) => {
     // cliente (inclusive Cliente Direto isento), precisa da mesma fonte que a tela de Assinatura já
     // usa — achado em auditoria (2026-11-09): item de menu sumia mesmo com acesso liberado.
     modulosAtivos = user.empresaId ? nfseModulosDaEmpresa(user.empresaId).filter((m) => m.acesso).map((m) => m.chave) : [];
-    modulosOcultos = user.empresaId ? empresaModulosOcultos(user.empresaId) : [];
+    // Além dos marcados "Ocultar do cliente": módulo do catálogo que não foi contratado nem oferecido
+    // também some do menu (mesma regra da tela de Assinatura) — antes o item aparecia e a página quebrava.
+    if (user.empresaId) {
+      const visiveis = new Set(nfseModulosDaEmpresa(user.empresaId).filter(moduloVisivelProCliente).map((m) => m.chave));
+      // Só Financeiro e NFS-e: Reforma e Notas de Entradas/Saídas têm aviso próprio de "módulo não contratado".
+      const doCatalogo = ["financeiro", "nfse"];
+      modulosOcultos = [...new Set([...empresaModulosOcultos(user.empresaId), ...doCatalogo.filter((c) => !visiveis.has(c))])];
+    }
     // Áreas vendidas por revenda: aparecem só se o escritório liberou (pagou) pra esta empresa.
     revendaVendidas = funcionalidadesVendidasPorRevenda();
     const empresaIdRevenda = user.empresaId as number | null;
