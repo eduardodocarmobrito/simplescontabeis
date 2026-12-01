@@ -13888,7 +13888,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       statusMotivo: saida ? null
         : (f as any).regimeAConfirmar && f.regime === "sn_regular" ? "Destacou o imposto, mas não informou o regime: crédito a confirmar"
         : f.alta || f.media ? `${f.alta + f.media} erro(s) no preenchimento da nota${perda2027 > 0 ? " · crédito em jogo" : ""}`
-        : perda2027 > 0 ? (f.regime === "mei" ? "Nota certa, mas MEI não gera crédito" : f.regime === "sn_dentro" ? "Nota certa, mas o Simples gera crédito menor" : f.regime === "sn_indefinido" ? "Nota certa, mas fornecedor do Simples: crédito não garantido" : "Nota certa, mas parte do crédito está em jogo")
+        : perda2027 > 0 ? (f.regime === "mei" ? "Nota certa, mas MEI não gera crédito" : f.regime === "sn_dentro" ? "Nota certa, mas o Simples gera crédito menor" : f.regime === "sn_indefinido" ? "Nota certa, mas é do Simples e não informou o regime: crédito menor, limitado ao que ele paga no DAS" : "Nota certa, mas parte do crédito está em jogo")
         : "Nota certa e crédito garantido",
       // Só a CBS do crédito (o RAD/DARF na Receita é da CBS) e o crédito de 2027 item a item (mesma conta do "em jogo").
       cbsDestacada: r2(f.cbsDestacada || 0), cbsRisco: saida ? null : r2(f.cbsRisco || 0), credito2027: saida ? null : r2(f.aproveitavel2027 || 0), referencia2027: saida ? null : r2(f.referencia2027 || 0),
