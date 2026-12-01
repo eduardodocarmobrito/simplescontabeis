@@ -3,6 +3,7 @@ import zlib from "zlib";
 import { XMLParser } from "fast-xml-parser";
 import { SignedXml } from "xml-crypto";
 import * as nfse from "./nfse";
+import { resumirOperacaoNota } from "./cfop-operacao";
 
 /**
  * Busca automática de NF-e/NFC-e destinadas a uma empresa (webservice nacional de Distribuição de
@@ -675,7 +676,11 @@ export function identificarDocumento(xml: string, schema: string): DocumentoIden
 // (ex.: resumo/resNFe, evento, CT-e) — aí não dá pra saber e fica "não parseado" pra não travar.
 export function extrairIbsCbs(
   xml: string
-): { vIBS: number; vCBS: number; vBC: number; vICMS: number; vPIS: number; vCOFINS: number; vIPI: number; flags: string[]; qtdItens: number; crt: number | null; finNFe: number | null; natOp: string | null } | null {
+): { vIBS: number; vCBS: number; vBC: number; vICMS: number; vPIS: number; vCOFINS: number; vIPI: number; flags: string[]; qtdItens: number; crt: number | null; finNFe: number | null; natOp: string | null;
+  // Natureza da operação pelo CFOP (cfop-operacao.ts): tpNF, quanto da nota é compra/venda de verdade visto
+  // por quem RECEBE (valorOneroso) e por quem EMITE (valorOnerosoEmit — difere só no CFOP x929), a natureza
+  // predominante e se há ICMS diferido (CST 51).
+  tpNF: number; valorOneroso: number; valorOnerosoEmit: number; natureza: string; icmsDiferido: boolean } | null {
   let json: any;
   try {
     json = xmlParser.parse(xml);
@@ -737,7 +742,20 @@ export function extrairIbsCbs(
   // livre: "VENDA...", "DEVOLUÇÃO..." etc.) — pra mostrar o "tipo de operação" da nota na listagem.
   const finNFe = infNFe.ide?.finNFe != null ? Number(infNFe.ide.finNFe) : null;
   const natOp = infNFe.ide?.natOp != null ? String(infNFe.ide.natOp).trim() : null;
-  return { vIBS, vCBS, vBC, vICMS, vPIS, vCOFINS, vIPI, flags, qtdItens, crt, finNFe, natOp };
+  const tpNF = infNFe.ide?.tpNF != null && String(infNFe.ide.tpNF) !== "" ? Number(infNFe.ide.tpNF) : 1;
+  const itensOp = dets.map((d: any) => {
+    const prod = d?.prod || {};
+    const ic = (d?.imposto?.ICMS ? (Object.values(d.imposto.ICMS)[0] as any) : null) || {};
+    return {
+      cfop: String(prod.CFOP || ""),
+      valor: num(prod.vProd) - num(prod.vDesc) + num(prod.vFrete) + num(prod.vSeg) + num(prod.vOutro) + num(ic.vICMSST) + num(ic.vFCPST) + num(d?.imposto?.IPI?.IPITrib?.vIPI),
+      cstIcms: ic.CST != null ? String(ic.CST) : ic.CSOSN != null ? String(ic.CSOSN) : null,
+    };
+  });
+  const vNF = num(icms.vNF);
+  const opDest = resumirOperacaoNota(itensOp, natOp, finNFe, vNF, "destinatario");
+  const opEmit = resumirOperacaoNota(itensOp, natOp, finNFe, vNF, "emitente");
+  return { vIBS, vCBS, vBC, vICMS, vPIS, vCOFINS, vIPI, flags, qtdItens, crt, finNFe, natOp, tpNF, valorOneroso: opDest.valorOneroso, valorOnerosoEmit: opEmit.valorOneroso, natureza: opDest.natureza, icmsDiferido: opDest.diferido };
 }
 
 // Resumo de um MDF-e completo (pro popup "Transportadora" — flag 🚚 estilo Espião, clicada a partir de

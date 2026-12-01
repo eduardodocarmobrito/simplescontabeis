@@ -55,7 +55,7 @@ export function htmlRelatorioReforma(d: any, escritorioNome: string, timbrado: s
   <p class="txt">${resumo}</p>
   <div class="kpis">
     ${kpi("Conformidade das notas", String(k.conformidade).replace(".", ",") + "%", `${numBR(k.notasConformes)} de ${numBR(k.notas)} notas sem falha alta/média`)}
-    ${kpi(saida ? "Vendas auditadas" : "Compras auditadas", brl(k.valorCompras), `${numBR(k.fornecedores)} ${saida ? "destinatários" : "fornecedores"}`)}
+    ${kpi(saida ? "Vendas auditadas" : "Compras auditadas", brl(k.valorCompras), `${numBR(k.fornecedores)} ${saida ? "destinatários" : "fornecedores"}${k.valorSemCompra > 0.009 ? ` · ${brl(k.valorSemCompra)} em remessas, transferências e outras operações que não são ${saida ? "venda" : "compra"} (pelo CFOP) ficaram fora` : ""}${k.deTerceiros?.notas ? ` · ${numBR(k.deTerceiros.notas)} nota(s) em que a empresa não é a destinatária (ex.: transportadora) fora da auditoria` : ""}`)}
     ${kpi("IBS/CBS destacado", brl(k.ibs + k.cbs), `CBS ${brl(k.cbs)} · IBS ${brl(k.ibs)}`)}
     ${saida ? kpi("Notas sem IBS/CBS", numBR(k.notas - k.notasComGrupo), "grupo obrigatório não informado", true) : kpi("Crédito aproveitável", brl(k.creditoAproveitavel), k.creditoRisco ? `${brl(k.creditoRisco)} em risco de glosa` : "sem risco de glosa")}
     ${saida ? kpi("Itens a corrigir", numBR(k.itens - k.itensConformes), `de ${numBR(k.itens)} itens`) : kpi(d.empresa.tomaCredito ? "Crédito em jogo" : "Crédito em jogo (se tomasse crédito)", brl(k.perda2027), `nas notas do período · alíquotas de 2027 (CBS de ${String(d.fontes.cbs2027Estimada).replace(".", ",")}%)`, true)}

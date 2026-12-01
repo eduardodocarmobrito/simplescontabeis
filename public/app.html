@@ -11733,6 +11733,27 @@ function rtPctValidacao(painel, pend){
   const total = painel._rtTotalConsultas || pend || 1;
   return (total - pend) / total * 100;
 }
+// Quadro "Natureza das operações (pelo CFOP)" da auditoria: o que é compra/venda de verdade e o que não é
+// (remessa, transferência, parceria, devolução, bonificação, ajuste) — regra única em src/cfop-operacao.ts.
+// Também avisa das notas em que a empresa não é a destinatária e dos insumos agropecuários com diferimento.
+function rtOperacoesHtml(k, S){
+  const ops = k.operacoes || [];
+  const terc = k.deTerceiros && k.deTerceiros.notas ? k.deTerceiros : null;
+  const soCompra = ops.length <= 1 && ops.every(o=>o.onerosa);
+  if(soCompra && !terc && !(k.baseDiferidaAgro>0) && !(k.notasIcmsDiferido>0)) return '';
+  const o2 = S ? 'venda' : 'compra';
+  const linhas = ops.map(o=>`<tr><td style="white-space:normal;">${esc(o.rotulo)}</td><td style="text-align:right;">${rtNum(o.notas)}</td><td style="text-align:right; white-space:nowrap;"><b>${rtBRL(o.valor)}</b></td><td><span class="rt-chip" style="--c:${o.onerosa?'#0ca30c':'#8a8f98'};">${o.onerosa?'✔ entra nas '+o2+'s':'fora das '+o2+'s'}</span></td></tr>`).join('');
+  const avisos = [];
+  if(terc) avisos.push(`🚚 <b>${rtNum(terc.notas)} nota(s) — ${rtBRL(terc.valor)}</b> — em que a empresa <b>não é a destinatária</b> (a Sefaz também entrega a NF-e a quem consta como transportadora ou autorizada da carga). Não são compras dela e ficaram <b>fora da auditoria</b>.`);
+  if(k.baseDiferidaAgro>0) avisos.push(`🌱 <b>${rtBRL(k.baseDiferidaAgro)}</b> em insumos agropecuários do Anexo IX (fertilizante, semente, defensivo, ração…) de fornecedor do regime regular: o IBS/CBS é <b>diferido</b> e a operação <b>não gera crédito</b> ao adquirente (LC 214, art. 138 §2º e art. 49) — por isso não entram no crédito em jogo.`);
+  if(k.notasIcmsDiferido>0) avisos.push(`⏳ ${rtNum(k.notasIcmsDiferido)} nota(s) com <b>ICMS diferido</b> (CST 51) — o imposto não sai destacado na nota.`);
+  return `<div class="card rt-card">
+    <div class="rt-card-t">Natureza das operações (pelo CFOP)</div>
+    <div class="rt-card-s">Cada item é classificado pelo CFOP (e pela natureza da operação, no CFOP genérico 949). Só o que é ${o2} de verdade entra em "${S?'Vendas':'Compras'} auditadas", no valor por ${S?'destinatário':'fornecedor'} e no crédito.</div>
+    ${linhas?`<div style="overflow:auto;"><table class="data-table" style="font-size:13px;"><thead><tr><th>Operação</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Valor</th><th></th></tr></thead><tbody>${linhas}</tbody></table></div>`:''}
+    ${avisos.length?`<div style="margin-top:10px; display:flex; flex-direction:column; gap:6px; font-size:12.5px;">${avisos.map(a=>`<div>${a}</div>`).join('')}</div>`:''}
+  </div>`;
+}
 // Barra de água INDETERMINADA (carregamento sem % — a onda desliza).
 function rtWaterBarIndetHtml(titulo, sub){
   return `<div class="card" style="padding:24px 20px;">
@@ -11954,13 +11975,14 @@ function rtPainelHtml(d, urlPdf){
 
   <div class="rt-kpis">
     <div class="rt-kpi rt-kpi-anel">${anel(conf, corConf.cor)}<div><div class="rt-kpi-t">Conformidade das notas</div><div class="rt-kpi-s">${rtNum(k.notasConformes)} de ${rtNum(k.notas)} notas sem falha alta/média · ${rtChip(corConf)}</div></div></div>
-    ${S ? tile('Vendas auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} destinatário(s)`) : tile('Compras auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} fornecedores · ${rtNum(k.fornecedoresComPendencia)} com ponto de atenção`)}
+    ${S ? tile('Vendas auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} destinatário(s)`) : tile('Compras auditadas', rtBRL(k.valorCompras), `${rtNum(k.fornecedores)} fornecedores · ${rtNum(k.fornecedoresComPendencia)} com ponto de atenção${k.valorSemCompra>0.009?` · <span title="Remessa, transferência, parceria, devolução, bonificação… — ver o quadro Natureza das operações">${rtBRL(k.valorSemCompra)} em operações que não são compra</span>`:''}`)}
     ${tile('IBS/CBS destacado', rtBRL(k.ibs + k.cbs), `CBS ${rtBRL(k.cbs)} · IBS ${rtBRL(k.ibs)} · ${rtNum(k.notasComGrupo)} de ${rtNum(k.notas)} notas com o grupo`)}
     ${S ? tile('Notas sem IBS/CBS', rtNum(k.notas - k.notasComGrupo), (k.notas - k.notasComGrupo) ? '<span style="color:#d03b3b;">⛔ grupo obrigatório não informado</span>' : 'todas com o grupo IBS/CBS', true) : tile(e.tomaCredito?'Crédito aproveitável':'Crédito (se optasse)', rtBRL(k.creditoAproveitavel), k.creditoRisco>0?`<span style="color:#d03b3b;">⛔ ${rtBRL(k.creditoRisco)} em risco de glosa</span>`:'nenhum valor em risco de glosa')}
     ${S ? tile('Itens a corrigir', rtNum(k.itens - k.itensConformes), `de ${rtNum(k.itens)} itens emitidos`) : tile(d.empresa.tomaCredito ? 'Crédito em jogo' : 'Crédito em jogo (se tomasse crédito)', rtBRL(k.perda2027), `nas notas do período, com as alíquotas de 2027 (CBS de ${String(d.fontes.cbs2027Estimada).replace('.',',')}%) — Simples por dentro, MEI e fornecedores sem destaque`, true)}
     ${tile('NCM vencido', rtNum(k.ncmsVencidos), k.ncmsVencidos?'<span style="color:#d03b3b;">⛔ código(s) extinto(s) na data da emissão</span>':'todos os NCM vigentes na emissão')}
   </div>
 
+  ${rtOperacoesHtml(k, S)}
   <div class="rt-grid2">
     <div class="card rt-card">
       <div class="rt-card-t">${S?'Vendas por tipo de destinatário':'Compras por regime do fornecedor'}</div>

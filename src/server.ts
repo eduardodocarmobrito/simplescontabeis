@@ -41,6 +41,7 @@ import * as onedrive from "./onedrive";
 import * as gdrive from "./gdrive";
 import * as radRfb from "./rad-rfb";
 import * as dominioComparativo from "./dominio-comparativo";
+import * as cfopOperacao from "./cfop-operacao";
 import * as nf3e from "./nf3e";
 import * as integracontador from "./integracontador";
 import * as ocr from "./ocr";
@@ -2916,6 +2917,11 @@ try {
   // operação (texto). Cacheado no mesmo parse dos tributos (bump da versão força re-parse uma vez).
   if (!colsNfeDoc.some((c) => c.name === "fin_nfe")) sqlite.exec(`ALTER TABLE nfe_documentos ADD COLUMN fin_nfe INTEGER`);
   if (!colsNfeDoc.some((c) => c.name === "nat_op")) sqlite.exec(`ALTER TABLE nfe_documentos ADD COLUMN nat_op TEXT`);
+  // Natureza da operação pelo CFOP (cfop-operacao.ts) — pra toda soma de compras/vendas usar só o que é
+  // operação onerosa: valor_oneroso (visão de quem recebe), valor_oneroso_emit (de quem emite), natureza_op
+  // (predominante), tp_nf (0 = nota de entrada do emitente) e icms_diferido. NULL = ainda não parseado (v6).
+  for (const [col, tipo] of [["valor_oneroso", "REAL"], ["valor_oneroso_emit", "REAL"], ["natureza_op", "TEXT"], ["tp_nf", "INTEGER"], ["icms_diferido", "INTEGER"]] as const)
+    if (!colsNfeDoc.some((c) => c.name === col)) sqlite.exec(`ALTER TABLE nfe_documentos ADD COLUMN ${col} ${tipo}`);
 }
 // Migração leve: opt-in por empresa pra busca automática da Guia FGTS Digital (nem toda empresa tem
 // FGTS, ex. MEI sem funcionário) + rastro da última busca em lote (ver fgts-automacao.ts).
@@ -12646,7 +12652,7 @@ app.put("/api/nfe/extratonfe/empresas/:empresaId", blockCliente, requirePermissa
   res.json({ ok: true });
 });
 // Versão do parser de tributos — ao subir (novas colunas/lógica), força reparsear os docs já lidos.
-const NFE_TRIB_VERSAO = 5; // v5: + fin_nfe/nat_op (tipo de operação); v4: + crt, + flag "st"
+const NFE_TRIB_VERSAO = 6; // v6: + natureza da operação pelo CFOP (valor_oneroso, tp_nf…); v5: + fin_nfe/nat_op; v4: + crt, + flag "st"
 // Lê o XML das notas (ids) e cacheia IBS/CBS/ICMS/PIS/COFINS/IPI/flags/qtd_itens/crt nas colunas.
 // Retorna, por id, o que a listagem exibe na hora. Marca tributos_parseado = versão.
 function parsearECachearTributos(ids: number[]): Map<number, { vIBS: number; vCBS: number; flags: string; qtdItens: number; crt: number | null; finNFe: number | null; natOp: string | null }> {
@@ -12654,7 +12660,7 @@ function parsearECachearTributos(ids: number[]): Map<number, { vIBS: number; vCB
   if (!ids.length) return out;
   const xmls = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids) as any[];
   const upd = sqlite.prepare(
-    `UPDATE nfe_documentos SET valor_ibs=?, valor_cbs=?, valor_bc_ibscbs=?, valor_icms=?, valor_pis=?, valor_cofins=?, valor_ipi=?, flags=?, qtd_itens=?, crt=?, fin_nfe=?, nat_op=?, tributos_parseado=? WHERE id=?`
+    `UPDATE nfe_documentos SET valor_ibs=?, valor_cbs=?, valor_bc_ibscbs=?, valor_icms=?, valor_pis=?, valor_cofins=?, valor_ipi=?, flags=?, qtd_itens=?, crt=?, fin_nfe=?, nat_op=?, valor_oneroso=?, valor_oneroso_emit=?, natureza_op=?, tp_nf=?, icms_diferido=?, tributos_parseado=? WHERE id=?`
   );
   // node:sqlite não tem .transaction(): BEGIN/COMMIT na mão.
   sqlite.exec("BEGIN");
@@ -12663,10 +12669,10 @@ function parsearECachearTributos(ids: number[]): Map<number, { vIBS: number; vCB
       const t = nfe.extrairIbsCbs(x.xml);
       if (t) {
         const flags = t.flags.join(",");
-        upd.run(t.vIBS, t.vCBS, t.vBC, t.vICMS, t.vPIS, t.vCOFINS, t.vIPI, flags, t.qtdItens, t.crt, t.finNFe, t.natOp, NFE_TRIB_VERSAO, x.id);
+        upd.run(t.vIBS, t.vCBS, t.vBC, t.vICMS, t.vPIS, t.vCOFINS, t.vIPI, flags, t.qtdItens, t.crt, t.finNFe, t.natOp, t.valorOneroso, t.valorOnerosoEmit, t.natureza, t.tpNF, t.icmsDiferido ? 1 : 0, NFE_TRIB_VERSAO, x.id);
         out.set(x.id, { vIBS: t.vIBS, vCBS: t.vCBS, flags, qtdItens: t.qtdItens, crt: t.crt, finNFe: t.finNFe, natOp: t.natOp });
       } else {
-        upd.run(0, 0, 0, 0, 0, 0, 0, "", 0, null, null, null, NFE_TRIB_VERSAO, x.id); // não é NF-e completa — zera e marca parseado
+        upd.run(0, 0, 0, 0, 0, 0, 0, "", 0, null, null, null, null, null, null, null, null, NFE_TRIB_VERSAO, x.id); // não é NF-e completa — zera e marca parseado
         out.set(x.id, { vIBS: 0, vCBS: 0, flags: "", qtdItens: 0, crt: null, finNFe: null, natOp: null });
       }
     }
@@ -13450,6 +13456,16 @@ const REFORMA_RECO_SAIDA_PADRAO = "Corrigir a parametrização do IBS/CBS no emi
 // crédito nas compras; abaixo disso não é contribuinte (não toma crédito — quem compra dele é que tem o
 // crédito presumido), salvo se optar pelo regime regular. Antes daqui todo produtor rural caía em "não toma
 // crédito" (achado 2026-11-25: produtor PF com dezenas de milhões em compras ficava fora da soma da proposta).
+// ---- Somas de compras/vendas pela NATUREZA DA OPERAÇÃO (CFOP) — regra única, ver cfop-operacao.ts ----
+// Alias "d" = nfe_documentos, "e" = empresas. Usam o cache por nota (parsearECachearTributos v6); nota ainda
+// não reparseada cai no valor total (COALESCE), como era antes.
+const EMPRESA_DOC_SQL = `REPLACE(REPLACE(REPLACE(e.cnpj,'.',''),'/',''),'-','')`;
+// A empresa é a DESTINATÁRIA da nota recebida (e não só a transportadora/autorizada da carga de outro).
+const DESTINO_EH_EMPRESA_SQL = `(COALESCE(d.destinatario_cnpj,'') = '' OR d.destinatario_cnpj = ${EMPRESA_DOC_SQL} OR (length(d.destinatario_cnpj) = 14 AND substr(d.destinatario_cnpj,1,8) = substr(${EMPRESA_DOC_SQL},1,8)))`;
+// Valor de COMPRA de uma NF-e recebida: só a parte onerosa (sem remessa, transferência, parceria, devolução…).
+const VALOR_COMPRA_SQL = `COALESCE(d.valor_oneroso, d.valor_total, 0)`;
+// Valor de VENDA de uma NF-e/NFC-e emitida pela empresa: parte onerosa; nota de ENTRADA própria (tpNF=0) não é venda.
+const VALOR_VENDA_SQL = `(CASE WHEN COALESCE(d.tp_nf,1) = 0 THEN 0 ELSE COALESCE(d.valor_oneroso_emit, d.valor_total, 0) END)`;
 const PRODUTOR_RURAL_LIMITE_RECEITA = 3_600_000;
 // Produtor rural PF às vezes tem várias "fazendas" cadastradas como empresas separadas, cada uma com
 // seu próprio empresa_id, todas sob o MESMO CPF (achado real, grupo ELOI ZATTA, 2026-11: 6 cadastros
@@ -13491,23 +13507,34 @@ function produtorRuralContribuinte(escritorioId: number, empresaId: number): { c
   const grupoPh = grupoIds.map(() => "?").join(",");
   // Mesma nota pode ter sido baixada sob mais de um empresa_id do grupo (busca em paralelo nas várias
   // "fazendas" do mesmo CPF) — DISTINCT por chave_acesso evita somar a mesma compra/venda duas vezes.
-  const soma = (cond: string) =>
+  // Natureza da operação pelo CFOP: garante o cache v6 das notas do período antes de somar.
+  const pendOp = sqlite.prepare(`SELECT id FROM nfe_documentos d WHERE d.escritorio_id = ? AND d.empresa_id IN (${grupoPh}) AND d.tipo IN ('nfe','nfce') AND substr(d.data_emissao,1,10) BETWEEN ? AND ? AND (d.tributos_parseado IS NULL OR d.tributos_parseado < ?) LIMIT 8000`).all(escritorioId, ...grupoIds, iso(de), iso(ate), NFE_TRIB_VERSAO) as any[];
+  if (pendOp.length) parsearECachearTributos(pendOp.map((x) => x.id));
+  // "valor" = expressão do valor que conta (só a parte ONEROSA da nota pelo CFOP — cfop-operacao.ts). MIN por
+  // chave: a mesma nota baixada sob duas fazendas do grupo conta uma vez só.
+  const soma = (valor: string, cond: string) =>
     Number(
       (sqlite
         .prepare(
-          `SELECT SUM(valor_total) AS v FROM (
-             SELECT DISTINCT COALESCE(d.chave_acesso, 'ID:' || d.id) AS k, d.valor_total
+          `SELECT SUM(v) AS v FROM (
+             SELECT COALESCE(d.chave_acesso, 'ID:' || d.id) AS k, MIN(${valor}) AS v
              FROM nfe_documentos d WHERE d.escritorio_id = ? AND d.empresa_id IN (${grupoPh}) AND d.tipo IN ('nfe','nfce') AND ${cond}
                AND substr(d.data_emissao,1,10) BETWEEN ? AND ? AND NOT ${canc}
+             GROUP BY k
            )`
         )
         .get(escritorioId, ...grupoIds, doc, iso(de), iso(ate)) as any)?.v
     ) || 0;
-  // 2) Notas emitidas por ele: só CONFIRMA (vendas de produtor costumam faltar — nota avulsa/emitida pelo comprador).
-  const vendas = soma(`d.emitente_cnpj = ?`);
+  // Ele é o DESTINATÁRIO da nota (e não só o transportador/autorizado da carga de outro). doc = só dígitos.
+  const destEhEle = `(COALESCE(d.destinatario_cnpj,'') = '' OR d.destinatario_cnpj = '${String(doc).replace(/\D/g, "")}')`;
+  // 2) Vendas: notas emitidas por ele + notas de ENTRADA emitidas pelo comprador (tpNF=0 — ex.: frigorífico que
+  //    emite a nota da compra do gado). Só CONFIRMA: vendas de produtor costumam faltar (nota avulsa).
+  const vendas = soma(VALOR_VENDA_SQL, `d.emitente_cnpj = ?`) + soma(VALOR_COMPRA_SQL, `COALESCE(d.emitente_cnpj,'') <> ? AND COALESCE(d.tp_nf,1) = 0 AND ${destEhEle}`);
   if (vendas >= PRODUTOR_RURAL_LIMITE_RECEITA) return { contribuinte: true, origem: "receita_notas", estimado: false, motivo: `contribuinte do IBS/CBS: vendas de ${brl(vendas)} nos últimos 12 meses, acima de R$ 3,6 mi (LC 214, art. 164)` };
   // 3) Sem a receita: compras acima do limite indicam receita acima dele — estimado, pedir confirmação.
-  const compras = soma(`COALESCE(d.emitente_cnpj,'') <> ?`);
+  //    Só COMPRA de verdade: operação onerosa pelo CFOP, com ele como destinatário (remessa, transferência,
+  //    parceria, comodato e carga em que ele é só o transportador não contam).
+  const compras = soma(VALOR_COMPRA_SQL, `COALESCE(d.emitente_cnpj,'') <> ? AND COALESCE(d.tp_nf,1) <> 0 AND ${destEhEle}`);
   if (compras >= PRODUTOR_RURAL_LIMITE_RECEITA) return { contribuinte: true, origem: "compras", estimado: true, motivo: `contribuinte do IBS/CBS (estimado): compras de ${brl(compras)} em 12 meses indicam receita acima de R$ 3,6 mi — confirme na Análise de regime` };
   return { contribuinte: false, origem: "abaixo", estimado: true, motivo: `não contribuinte (estimado): sem receita informada e compras de ${brl(compras)} em 12 meses, abaixo de R$ 3,6 mi — pode optar pelo regime regular; confirme na Análise de regime` };
 }
@@ -13560,6 +13587,19 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   // não comprou nada. Não auditamos a venda do produtor rural aqui (ele é não contribuinte — ver regime
   // "pf" em regimeFornecedor) — só paramos de contar como compra o que não é.
   if (!saida) notas = notas.filter((nt) => nt.tpNF !== 0);
+  // Lado da empresa na nota (muda só o CFOP x929 — NF-e sobre cupom): entradas = destinatária; saídas = emitente.
+  for (const nt of notas) nt.visao = saida ? "emitente" : "destinatario";
+  // Nota "recebida" em que a empresa NÃO é a destinatária — a Sefaz também entrega a NF-e a quem consta como
+  // TRANSPORTADORA (ou autorizado) da carga. Não é compra dela: fica fora da auditoria e é só contada à parte
+  // (achado 2026-11-30: transportadora com R$ 9,6 mi "recebidos", dos quais R$ 9,1 mi eram cargas de clientes).
+  const empresaDoc = String(empresa.cnpj || "").replace(/\D/g, "");
+  const ehDestinataria = (nt: reformaAuditoria.NotaRT) => {
+    const d = String(nt.destDoc || "").replace(/\D/g, "");
+    if (!d || !empresaDoc || nt.mod === "57") return true; // sem destinatário legível (ou CT-e, que usa o tomador): não exclui
+    return d === empresaDoc || (d.length === 14 && empresaDoc.length === 14 && d.slice(0, 8) === empresaDoc.slice(0, 8));
+  };
+  const deTerceiros = saida ? [] : notas.filter((nt) => !ehDestinataria(nt));
+  if (deTerceiros.length) notas = notas.filter((nt) => ehDestinataria(nt));
   const pendentes = reformaEnfileirar(reformaAuditoria.paresParaValidar(notas), reformaAuditoria.ncmsParaConfirmarVigencia(notas));
   const res = notas.map((nt) => reformaAuditoria.auditarNota(nt, reformaConsultaNcm, reformaConsultaVigencia));
 
@@ -13584,15 +13624,22 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
   const ncmMap = new Map<string, any>();
   const regraMap = new Map<string, { regra: string; titulo: string; severidade: string; qtd: number }>();
   const achados: any[] = [];
+  const opMap = new Map<string, { natureza: string; rotulo: string; onerosa: boolean; notas: number; valor: number }>();
   for (const r of res) {
     const nt = r.nota;
-    const valor = nt.vNF;
+    // Valor de COMPRA/VENDA de verdade: só a parte onerosa da nota pelo CFOP (cfop-operacao.ts). Remessa,
+    // transferência, parceria, devolução, bonificação e ajuste ficam no quadro "Natureza das operações".
+    const valor = r.valorOneroso;
+    for (const [nat, v] of Object.entries(r.naturezas) as [cfopOperacao.Natureza, number][]) {
+      const o = opMap.get(nat) || { natureza: nat, rotulo: cfopOperacao.ROTULO_NATUREZA[nat], onerosa: cfopOperacao.NATUREZA_ONEROSA[nat], notas: 0, valor: 0 };
+      o.notas++; o.valor += v || 0; opMap.set(nat, o);
+    }
     const temFalha = r.achados.some((a) => a.severidade === "alta" || a.severidade === "media");
     const destEmpresa = nt.destDoc.replace(/\D/g, "").length === 14;
     const chaveMix = saida ? (destEmpresa ? "b2b" : "b2c") : r.regime;
     const labelMix = saida ? (destEmpresa ? "Vendas para empresas (CNPJ)" : "Vendas a consumidor final (CPF/NFC-e)") : reformaAuditoria.REGIME_FORNECEDOR_LABEL[r.regime];
     const mx = mixMap.get(chaveMix) || { regime: chaveMix, label: labelMix, valor: 0, notas: 0 };
-    mx.valor += valor; mx.notas++; mixMap.set(chaveMix, mx);
+    if (valor > 0) { mx.valor += valor; mx.notas++; mixMap.set(chaveMix, mx); }
     // Parte analisada: fornecedor (entradas) ou cliente destinatário (saídas).
     const parte = saida ? { cnpj: nt.destDoc || "CONSUMIDOR", nome: nt.destNome || "Consumidor final", uf: nt.destUF } : { cnpj: nt.emitCnpj, nome: nt.emitNome, uf: nt.emitUF };
     const regimeParte = saida ? chaveMix : r.regime;
@@ -13602,7 +13649,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
     }
     const mk = nt.dhEmi.slice(0, 7);
     const ms = mesMap.get(mk) || { mes: mk, valor: 0, valorConforme: 0, notas: 0, ibs: 0, cbs: 0 };
-    ms.valor += valor; ms.notas++; if (!temFalha) ms.valorConforme += valor;
+    ms.valor += valor; if (valor > 0) ms.notas++; if (!temFalha) ms.valorConforme += valor;
     ms.ibs += nt.itens.reduce((a, i) => a + (i.uf?.v || 0) + (i.mun?.v || 0), 0);
     ms.cbs += nt.itens.reduce((a, i) => a + (i.cbs?.v || 0), 0);
     mesMap.set(mk, ms);
@@ -13752,7 +13799,14 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       notas: res.length, itens: itensTotal, notasConformes, itensConformes,
       conformidade: res.length ? Math.round((notasConformes / res.length) * 1000) / 10 : 0,
       notasComGrupo: res.filter((r) => r.nota.itens.some((i) => i.temIBSCBS)).length,
-      valorCompras: soma((r) => r.nota.vNF), ibs, cbs,
+      valorCompras: soma((r) => r.valorOneroso), ibs, cbs,
+      // Natureza das operações pelo CFOP: o que é compra/venda e o que não é (fora de compras e de crédito).
+      valorNotas: soma((r) => r.nota.vNF), valorSemCompra: r2(soma((r) => r.nota.vNF) - soma((r) => r.valorOneroso)),
+      operacoes: [...opMap.values()].map((o) => ({ ...o, valor: r2(o.valor) })).sort((a, b) => Number(b.onerosa) - Number(a.onerosa) || b.valor - a.valor),
+      // Notas em que a empresa não é a destinatária (ex.: transportadora da carga) — fora da auditoria.
+      deTerceiros: { notas: deTerceiros.length, valor: r2(deTerceiros.reduce((a, nt) => a + nt.vNF, 0)) },
+      // Insumos agropecuários (Anexo IX) com diferimento: sem crédito a tomar (LC 214, art. 138 §2º e art. 49).
+      baseDiferidaAgro: soma((r) => r.credito.baseDiferidaAgro), notasIcmsDiferido: res.filter((r) => r.icmsDiferido).length,
       creditoAproveitavel: soma((r) => r.credito.aproveitavel), creditoRisco: soma((r) => r.credito.risco),
       creditoReferencia: soma((r) => r.credito.referencia), perdaEstrutural: soma((r) => r.credito.perdaEstrutural), perdaErro: soma((r) => r.credito.perdaErro),
       referencia2027: ref27, aproveitavel2027: aprov27, perda2027, perda2027Anual: r2(perda2027 * (12 / meses)),
@@ -14261,20 +14315,26 @@ function reformaDadosDiagnostico(escritorioId: number, empresaId: number) {
   if (pend.length) parsearECachearTributos(pend.map((x) => x.id));
   const v = sqlite.prepare(
     `SELECT
-       SUM(CASE WHEN d.tipo IN ('nfe','nfce') THEN COALESCE(d.valor_total,0) ELSE 0 END) AS merc,
+       SUM(CASE WHEN d.tipo IN ('nfe','nfce') THEN ${VALOR_VENDA_SQL} ELSE 0 END) AS merc,
        SUM(CASE WHEN d.tipo = 'nfse' THEN COALESCE(d.valor_total,0) ELSE 0 END) AS serv,
-       SUM(CASE WHEN d.tipo <> 'nfce' AND length(REPLACE(REPLACE(REPLACE(COALESCE(d.destinatario_cnpj,''),'.',''),'/',''),'-','')) = 14 THEN COALESCE(d.valor_total,0) ELSE 0 END) AS b2b,
+       SUM(CASE WHEN d.tipo <> 'nfce' AND length(REPLACE(REPLACE(REPLACE(COALESCE(d.destinatario_cnpj,''),'.',''),'/',''),'-','')) = 14 THEN (CASE WHEN d.tipo = 'nfe' THEN ${VALOR_VENDA_SQL} ELSE COALESCE(d.valor_total,0) END) ELSE 0 END) AS b2b,
        COUNT(DISTINCT substr(d.data_emissao,1,7)) AS meses, COUNT(*) AS qtd
      ${base} AND d.tipo IN ('nfe','nfce','nfse') AND ${emitExpr} AND COALESCE(d.fin_nfe,1) <> 4`
   ).get(...args) as any;
   const c = sqlite.prepare(
     `SELECT
-       SUM(CASE WHEN d.crt = 3 AND length(COALESCE(d.emitente_cnpj,'')) = 14 THEN COALESCE(d.valor_total,0) ELSE 0 END) AS regular,
-       SUM(CASE WHEN d.crt IN (1,2) THEN COALESCE(d.valor_total,0) ELSE 0 END) AS simples,
-       SUM(CASE WHEN (d.crt IS NULL OR d.crt = 4 OR length(COALESCE(d.emitente_cnpj,'')) = 11) THEN COALESCE(d.valor_total,0) ELSE 0 END) AS outras,
+       SUM(CASE WHEN d.crt = 3 AND length(COALESCE(d.emitente_cnpj,'')) = 14 THEN ${VALOR_COMPRA_SQL} ELSE 0 END) AS regular,
+       SUM(CASE WHEN d.crt IN (1,2) THEN ${VALOR_COMPRA_SQL} ELSE 0 END) AS simples,
+       SUM(CASE WHEN (d.crt IS NULL OR d.crt = 4 OR length(COALESCE(d.emitente_cnpj,'')) = 11) THEN ${VALOR_COMPRA_SQL} ELSE 0 END) AS outras,
        COUNT(*) AS qtd
-     ${base} AND d.tipo = 'nfe' AND NOT (${emitExpr}) AND COALESCE(d.fin_nfe,1) <> 4`
+     ${base} AND d.tipo = 'nfe' AND NOT (${emitExpr}) AND COALESCE(d.fin_nfe,1) <> 4 AND COALESCE(d.tp_nf,1) <> 0 AND ${DESTINO_EH_EMPRESA_SQL}`
   ).get(...args) as any;
+  // Venda documentada por nota de ENTRADA do comprador (tpNF=0, a empresa é o <dest> — ex.: produtor rural que
+  // vende gado ao frigorífico): é receita da empresa, embora a nota não seja emitida por ela.
+  const vEnt = sqlite.prepare(
+    `SELECT SUM(${VALOR_COMPRA_SQL}) AS v ${base} AND d.tipo = 'nfe' AND NOT (${emitExpr}) AND COALESCE(d.tp_nf,1) = 0 AND d.destinatario_cnpj = ${EMPRESA_DOC_SQL}`
+  ).get(...args) as any;
+  const vendaPorNotaDoComprador = Number(vEnt?.v) || 0;
   // CT-e emitido pela própria empresa (transportadora): o frete (vTPrest) é receita de serviço de
   // transporte. A Distribuição DFe da Sefaz NÃO devolve ao emitente os CT-e que ele mesmo emitiu — eles
   // entram pelo "Importar XML" da Busca de XML. Cancelamento de CT-e vem como evento com a mesma chave.
@@ -14295,8 +14355,8 @@ function reformaDadosDiagnostico(escritorioId: number, empresaId: number) {
     .get(empresaId, de.getFullYear() * 100 + de.getMonth() + 1, ate.getFullYear() * 100 + ate.getMonth() + 1) as any;
   const dados: reformaDiagnostico.DadosEmpresa = {
     nome: emp.nome, regimeAtual: emp.regime_tributario || "simples_nacional", cnae, cnaeDescricao,
-    receitaMercadorias12m: Number(v?.merc) || 0, receitaServicos12m: (Number(v?.serv) || 0) + frete,
-    vendasB2B12m: (Number(v?.b2b) || 0) + (Number(ct?.b2b) || 0), vendasTotal12m: (Number(v?.merc) || 0) + (Number(v?.serv) || 0) + frete,
+    receitaMercadorias12m: (Number(v?.merc) || 0) + vendaPorNotaDoComprador, receitaServicos12m: (Number(v?.serv) || 0) + frete,
+    vendasB2B12m: (Number(v?.b2b) || 0) + (Number(ct?.b2b) || 0) + vendaPorNotaDoComprador, vendasTotal12m: (Number(v?.merc) || 0) + vendaPorNotaDoComprador + (Number(v?.serv) || 0) + frete,
     comprasRegular12m: Number(c?.regular) || 0, comprasSimples12m: Number(c?.simples) || 0, comprasOutras12m: Number(c?.outras) || 0,
     meses: 12, mesesComDados: Math.max(Number(v?.meses) || 0, Number(ct?.meses) || 0),
   };

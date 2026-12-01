@@ -16,6 +16,7 @@
 import { XMLParser } from "fast-xml-parser";
 import * as path from "path";
 import * as fs from "fs";
+import { classificarOperacao, resumirOperacaoNota, Natureza } from "./cfop-operacao";
 
 const parser = new XMLParser({ attributeNamePrefix: "@_", textNodeName: "value", ignoreAttributes: false, parseAttributeValue: false, parseTagValue: false, trimValues: true });
 
@@ -119,6 +120,8 @@ export interface ItemRT {
   temTribRegular: boolean; temMono: boolean; temCredPres: boolean;
   sn: { pIBSSN: number; vIBSSN: number; pCBSSN: number; vCBSSN: number } | null;
   combustivelMono: boolean;
+  cstIcms: string | null; // CST/CSOSN do ICMS (51 = diferido)
+  valorItem: number; // valor do item na nota (vProd − vDesc + frete/seguro/outras + ST + IPI) — peso na natureza da operação
 }
 export interface NotaRT {
   docId: number; chave: string; numero: string; serie: string; dhEmi: string; mod: string; finNFe: number;
@@ -131,6 +134,8 @@ export interface NotaRT {
   // venda normal. Sem isso, uma venda de produtor rural documentada por nota de entrada do comprador cai
   // como se fosse uma COMPRA do produtor rural na auditoria.
   tpNF: number;
+  natOp: string; // natureza da operação (texto do emitente) — decide o CFOP genérico x949
+  visao?: "destinatario" | "emitente"; // lado da empresa auditada (entradas = destinatário; saídas = emitente)
   vNF: number; itens: ItemRT[];
   tot: { vBC: number; vIBS: number; vCBS: number; vIBSSN: number; vCBSSN: number; temGrupo: boolean };
 }
@@ -184,6 +189,8 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
       temCredPres: !!(ib && (achar(ib, "gCredPresOper") || achar(ib, "gCredPresIBSZFM"))),
       sn: sn ? { pIBSSN: n(sn.gIBSSN?.pIBSSN), vIBSSN: n(sn.gIBSSN?.vIBSSN), pCBSSN: n(sn.gCBSSN?.pCBSSN), vCBSSN: n(sn.gCBSSN?.vCBSSN) } : null,
       combustivelMono: !!(prod.comb && prod.comb.cProdANP),
+      cstIcms: icms.CST != null ? String(icms.CST) : icms.CSOSN != null ? String(icms.CSOSN) : null,
+      valorItem: r2(n(prod.vProd) - n(prod.vDesc) + n(prod.vFrete) + n(prod.vSeg) + n(prod.vOutro) + n(icms.vICMSST) + n(icms.vFCPST) + n(imp.IPI?.IPITrib?.vIPI)),
     };
   });
   const t = inf.total?.IBSCBSTot;
@@ -197,6 +204,7 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
     emitCnpj: String(emit.CNPJ || emit.CPF || ""), emitNome: String(emit.xNome || ""), emitUF: String(emit.enderEmit?.UF || ""),
     destDoc: String(inf.dest?.CNPJ || inf.dest?.CPF || ""), destNome: String(inf.dest?.xNome || ""), destUF: String(inf.dest?.enderDest?.UF || ""),
     crt: emit.CRT != null ? Number(emit.CRT) : null, tpRegimeIBSCBS: emit.tpRegimeIBSCBS != null ? String(emit.tpRegimeIBSCBS) : null,
+    natOp: String(ide.natOp || "").trim(),
     vNF: n(inf.total?.ICMSTot?.vNF), itens,
     tot: {
       temGrupo: !!t, vBC: n(t?.vBCIBSCBS), vIBS: n(t?.gIBS?.vIBS) || n(t?.gIBS?.gIBSUF?.vIBSUF) + n(t?.gIBS?.gIBSMun?.vIBSMun), vCBS: n(t?.gCBS?.vCBS),
@@ -224,7 +232,7 @@ function lerCteReforma(docId: number, j: any): NotaRT | null {
   const sn = ib ? achar(ib, "gTribSN") : undefined;
   const item: ItemRT = {
     nItem: 1, cProd: "FRETE", xProd: `Prestação de serviço de transporte (CT-e ${ide.nCT || ""})`, ncm: "", cfop: String(ide.CFOP || ""),
-    vProd: vTPrest, baseFormula: r2(vTPrest - vICMS),
+    vProd: vTPrest, baseFormula: r2(vTPrest - vICMS), cstIcms: null, valorItem: vTPrest,
     temIBSCBS: !!ib,
     cst: ib?.CST != null ? String(ib.CST).padStart(3, "0") : null,
     cClassTrib: ib?.cClassTrib != null ? String(ib.cClassTrib).padStart(6, "0") : null,
@@ -244,6 +252,7 @@ function lerCteReforma(docId: number, j: any): NotaRT | null {
     emitCnpj: String(emit.CNPJ || emit.CPF || ""), emitNome: String(emit.xNome || ""), emitUF: String(emit.enderEmit?.UF || ""),
     destDoc: String(toma?.CNPJ || toma?.CPF || ""), destNome: String(toma?.xNome || ""), destUF: String(enderToma.UF || ""),
     crt: emit.CRT != null ? Number(emit.CRT) : null, tpRegimeIBSCBS: emit.tpRegimeIBSCBS != null ? String(emit.tpRegimeIBSCBS) : null,
+    natOp: String(ide.natOp || "").trim(),
     vNF: vTPrest, itens: [item],
     // CT-e não tem bloco de totais separado: o próprio grupo da prestação é o total (sem regra de soma).
     tot: { temGrupo: false, vBC: n(g?.vBC), vIBS: n(g?.vIBS) || n(g?.gIBSUF?.vIBSUF) + n(g?.gIBSMun?.vIBSMun), vCBS: n(g?.gCBS?.vCBS), vIBSSN: n(sn?.gIBSSN?.vIBSSN), vCBSSN: n(sn?.gCBSSN?.vCBSSN) },
@@ -324,7 +333,10 @@ export interface ResultadoNota {
   nota: NotaRT; regime: RegimeFornecedor; achados: Achado[];
   // Crédito (R$): destacado aproveitável, de referência (se fosse regime regular) no ano da nota e
   // projetado para 2027 (CBS estimada), e o que fica em risco de glosa por erro do fornecedor.
-  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number };
+  credito: { aproveitavel: number; referencia: number; risco: number; perdaEstrutural: number; perdaErro: number; referencia2027: number; aproveitavel2027: number; devido: number; destacadoConferido: number; destacadoSemRegra: number; devidoIndefinido: number; itensDivergentes: number; itensArredondamento: number; baseDiferidaAgro: number };
+  // Natureza da operação pelo CFOP (cfop-operacao.ts): quanto da nota é compra/venda de verdade (onerosa)
+  // e quanto é remessa, transferência, parceria, devolução, bonificação… (não entra em compras nem em crédito).
+  valorOneroso: number; natureza: Natureza; naturezas: Partial<Record<Natureza, number>>; icmsDiferido: boolean;
   // Memória de cálculo do crédito 2027 (uma linha por item) — somada por fornecedor na tela/relatório.
   memoria2027: LinhaMemoria2027[];
   itensConformes: number;
@@ -371,7 +383,8 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
   const ano = Number(nota.dhEmi.slice(0, 4)) || new Date().getFullYear();
   const aliq = aliquotasAno(ano);
   const achados: Achado[] = [];
-  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0 };
+  const cred = { aproveitavel: 0, referencia: 0, risco: 0, perdaEstrutural: 0, perdaErro: 0, referencia2027: 0, aproveitavel2027: 0, devido: 0, destacadoConferido: 0, destacadoSemRegra: 0, devidoIndefinido: 0, itensDivergentes: 0, itensArredondamento: 0, baseDiferidaAgro: 0 };
+  const resumoOp = resumirOperacaoNota(nota.itens.map((i) => ({ cfop: i.cfop, valor: i.valorItem, cstIcms: i.cstIcms })), nota.natOp, nota.finNFe, nota.vNF, nota.visao);
   const memoria2027: LinhaMemoria2027[] = [];
   let itensConformes = 0;
   const add = (a: Achado) => achados.push(a);
@@ -449,8 +462,9 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     }
     if (!it.temIBSCBS) {
       if ((regime === "regular" || regime === "sn_regular") && nota.dhEmi >= INICIO_OBRIGACAO_REGULAR && !grupoDispensado(nota, it)) {
-        const naoOneroso = CFOP_NAO_ONEROSO.test(it.cfop);
-        const transferencia = CFOP_TRANSFERENCIA.test(it.cfop);
+        const opAus = classificarOperacao(it.cfop, nota.natOp, nota.finNFe, nota.visao);
+        const naoOneroso = CFOP_NAO_ONEROSO.test(it.cfop) || ["remessa", "transferencia", "parceria", "bonificacao"].includes(opAus.natureza);
+        const transferencia = CFOP_TRANSFERENCIA.test(it.cfop) || opAus.natureza === "transferencia";
         addItem({ regra: "GRUPO_AUSENTE", severidade: naoOneroso ? "baixa" : (ano >= 2027 ? "alta" : "media"), titulo: "Item sem o grupo IBS/CBS",
           detalhe: naoOneroso
             ? `${ident}: fornecedor emitiu sem o grupo IBSCBS. CFOP ${it.cfop} é de remessa/movimentação sem contraprestação (não é venda) — pela LC 214/2025 (art. 4º a 9º) normalmente não há incidência de IBS/CBS nesse tipo de operação, mas o grupo com CST 410 (não incidência) ainda é obrigatório no documento desde 03/08/2026 (Ato Conjunto RFB/CGIBS nº 4/2026; NT 2025.002, UB12). A SEFAZ ainda não rejeita (regra UB12-10 em "implementação futura" na produção), por isso a nota foi autorizada.`
@@ -569,6 +583,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     // ---- Crédito do item ----
     // Item sem o grupo IBS/CBS: a referência usa a redução do anexo em que o NCM se enquadra (confirmado
     // na Calculadora oficial); sem enquadramento confirmado, alíquota cheia.
+    let agroSemGrupo = false;
     let reducaoTxt = cls && (pRedIBS || pRedCBS) ? `redução de ${fmt(pRedCBS, 0)}% (cClassTrib ${cls.cClassTrib}${cls.anexo && /^\d{1,2}$/.test(String(cls.anexo)) ? `, Anexo ${romano(Number(cls.anexo))}` : ""})` : "alíquota cheia";
     if (!it.temIBSCBS && !cls && /^\d{8}$/.test(it.ncm)) {
       // Primeiro as classificações que o próprio fornecedor usa nesta nota (ex.: insumo agro → Anexo IX).
@@ -578,6 +593,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         const ci = CLASS.get(c);
         if (!ci) continue;
         pRedIBS = ci.pRedIBS; pRedCBS = ci.pRedCBS;
+        agroSemGrupo = c === "200038";
         reducaoTxt = `redução de ${fmt(pRedCBS, 0)}% — Anexo ${romano(Number(ci.anexo))}, NCM confirmado na Calculadora RFB`;
         break;
       }
@@ -593,9 +609,27 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     //  - combustível monofásico (cProdANP/CST 620): IBS/CBS ad rem, crédito vem pelo grupo monofásico;
     //  - nota de fornecedor regular SEM o grupo emitida antes de 03/08/2026 (grupo ainda não obrigatório);
     //  - fornecedor não identificado (sem CRT) e produtor rural pessoa física.
-    const semCompra = CFOP_NAO_ONEROSO.test(it.cfop) || nota.finNFe === 4 || it.combustivelMono || /^62/.test(it.cst || "");
+    const opItem = classificarOperacao(it.cfop, nota.natOp, nota.finNFe, nota.visao);
+    const semCompraOp = !opItem.onerosa; // remessa, transferência, parceria, devolução, bonificação, ajuste
+    const semCompra = semCompraOp || CFOP_NAO_ONEROSO.test(it.cfop) || nota.finNFe === 4 || it.combustivelMono || /^62/.test(it.cst || "");
+    // Insumo agropecuário/aquícola do Anexo IX (fertilizante, semente, defensivo, ração…) vendido por fornecedor do
+    // regime regular: o IBS/CBS é DIFERIDO (LC 214, art. 138, §2º — cClassTrib 515001) e operação diferida não dá
+    // crédito ao adquirente (art. 49). Não há crédito a tomar nem "crédito em jogo" — pedido do usuário 2026-11-30.
+    const insumoAgro = cls?.cClassTrib === "515001" || cls?.cClassTrib === "200038" || agroSemGrupo;
+    const diferidoAgro = insumoAgro && !semCompra && (regime === "regular" || regime === "sn_regular");
+    if (diferidoAgro) {
+      cred.baseDiferidaAgro += vBCref;
+      const tributou = (it.uf?.v || 0) + (it.mun?.v || 0) + (it.cbs?.v || 0) > 0;
+      add({ regra: tributou ? "INSUMO_AGRO_SEM_DIFERIMENTO" : "INSUMO_AGRO_DIFERIDO", severidade: "info", nItem: it.nItem, produto: it.xProd, ncm: it.ncm, cfop: it.cfop,
+        titulo: tributou ? "Insumo agropecuário tributado sem o diferimento" : "Insumo agropecuário com diferimento — sem crédito a tomar",
+        detalhe: tributou
+          ? `${ident}: insumo do Anexo IX vendido por fornecedor do regime regular foi tributado (redução de 60%) em vez de sair com diferimento (cClassTrib 515001 — LC 214, art. 138, §2º). O imposto cobrado vira crédito, mas pesa no caixa sem necessidade.`
+          : `${ident}: insumo agropecuário do Anexo IX comprado de fornecedor do regime regular — o IBS/CBS é diferido (LC 214, art. 138, §2º) e a operação diferida não gera crédito ao adquirente (art. 49). Não entra no crédito em jogo.`,
+        evidencia: `<NCM>${it.ncm}</NCM> · ${it.cClassTrib ? `<cClassTrib>${it.cClassTrib}</cClassTrib>` : "sem o grupo IBSCBS (NCM do Anexo IX confirmado na Calculadora RFB)"}`,
+        recomendacao: tributou ? "Pedir ao fornecedor a emissão com diferimento (CST 515 / cClassTrib 515001) nas próximas notas." : "Nada a cobrar do fornecedor quanto ao crédito; conferir apenas se o grupo com CST 515 / cClassTrib 515001 vem informado.", valor: vBCref });
+    }
     const antesObrigacao = (regime === "regular" || regime === "sn_regular") && !it.temIBSCBS && nota.dhEmi < INICIO_OBRIGACAO_REGULAR;
-    const foraCredito27 = regime === "pf" || regime === "desconhecido" || semCompra || antesObrigacao;
+    const foraCredito27 = regime === "pf" || regime === "desconhecido" || semCompra || antesObrigacao || diferidoAgro;
     const ref27 = foraCredito27 ? 0 : (vBCref * (CBS_2027_ESTIMADA * (1 - pRedCBS / 100) + 0.1 * (1 - pRedIBS / 100))) / 100;
     cred.referencia2027 += ref27;
     let aprov = 0, aprov27 = 0;
@@ -621,7 +655,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
       const situacao = regime === "regular" || regime === "sn_regular" ? (it.temIBSCBS ? "com_destaque" : "sem_destaque") : regime === "sn_dentro" && it.sn ? "sn_dentro" : "sem_credito";
       memoria2027.push({ situacao, reducao: reducaoTxt, base: vBCref, aliq: CBS_2027_ESTIMADA * (1 - pRedCBS / 100) + 0.1 * (1 - pRedIBS / 100), ref: ref27, aprov: aprov27 });
     }
-    const refAno = aliq && regime !== "pf" ? (vBCref * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 : 0;
+    const refAno = aliq && regime !== "pf" && !diferidoAgro && !semCompraOp ? (vBCref * ((aliq.pCBS ?? CBS_2027_ESTIMADA) * (1 - pRedCBS / 100) + (aliq.pIBSUF + aliq.pIBSMun) * (1 - pRedIBS / 100))) / 100 : 0;
     const perda = Math.max(0, refAno - aprov);
     // "Deveria ser destacado" (tabela de RAD): o IBS/CBS que o fornecedor deveria ter destacado nesta operação pelas
     // regras do ano da emissão, sem projeção. Regime regular: base oficial (UB16-10) × alíquotas do ano com a redução
@@ -673,7 +707,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
     if (!novos.length) itensConformes++;
   }
   for (const k of Object.keys(cred) as (keyof typeof cred)[]) cred[k] = r2(cred[k]);
-  return { nota, regime, achados, credito: cred, memoria2027, itensConformes };
+  return { nota, regime, achados, credito: cred, memoria2027, itensConformes, valorOneroso: resumoOp.valorOneroso, natureza: resumoOp.natureza, naturezas: resumoOp.naturezas, icmsDiferido: resumoOp.diferido };
 }
 
 // Pares (cClassTrib, NCM) que a auditoria precisa validar na API oficial.
