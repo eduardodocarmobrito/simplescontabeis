@@ -27563,10 +27563,12 @@ function cardCertificadosAVencer(user: any, diasLimite = 30): any[] {
 // (ex.: 2027, substituindo a de 2026), ela vira a "mais recente" daquele empresa+tipo sozinha, e a
 // pendência da anterior some do card automaticamente — nunca é preciso apagar nem marcar nada à
 // mão, o histórico antigo continua guardado, só não conta mais pro card.
-function cardLicencasAVencer(user: any, diasLimite = 30): any[] {
+// Pedido do usuário (2026-11-30): o card pendencia SÓ a licença já VENCIDA (vencimento antes de hoje). A que
+// vence em 31/12 não aparece antes — entra sozinha como vencida em 01/01, quando a data passar.
+function cardLicencasAVencer(user: any): any[] {
   const escritorioId = user.escritorioId;
   const visiveis = new Set(empresasVisiveis(user));
-  const limite = new Date(Date.now() + diasLimite * 86400000).toISOString().slice(0, 10);
+  const hojeBr = new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10); // data de Brasília
   const rows = sqlite
     .prepare(
       `SELECT a.empresa_id as empresaId, e.nome as empresaNome, e.ativo as empresaAtivo, a.tipo, a.ano, a.vencimento
@@ -27583,7 +27585,7 @@ function cardLicencasAVencer(user: any, diasLimite = 30): any[] {
   const itens: any[] = [];
   for (const r of maisRecentePorChave.values()) {
     if (!visiveis.has(r.empresaId) || !r.empresaAtivo) continue;
-    if (!r.vencimento || r.vencimento > limite) continue;
+    if (!r.vencimento || String(r.vencimento).slice(0, 10) >= hojeBr) continue; // só vencida de fato
     itens.push({
       empresaId: r.empresaId,
       empresaNome: r.empresaNome,
