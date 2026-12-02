@@ -19949,77 +19949,39 @@ async function integraContadorBuscarEmpresaInterno(
     // Caixa Postal ficam por ÚLTIMO, pra que, num dia em que o SERPRO está lento, o que importa saia
     // dentro do orçamento de 5 min em vez de a empresa inteira cair porque a SITFIS demorou.
     // DAS + Declaração — só pra quem é optante do Simples Nacional.
-    // "alertaDeclaracao" fica undefined se a consulta de declarações falhar (não sabemos de verdade
-    // se falta ou não, então não sobrescreve o alerta anterior) — só vira null/mensagem quando a
-    // consulta realmente funcionou.
+    // "alertaDeclaracao" fica undefined quando não dá pra saber (não sobrescreve o aviso anterior).
     let alertaDeclaracao: string | null | undefined;
     if (!apenasDctfweb && optante) {
-      const anoAtual = new Date().getFullYear();
-      // Em janeiro, "mês anterior" é dezembro do ano QUE PASSOU — consultarDeclaracoesPorAno só com
-      // anoAtual nunca pegava a declaração de dezembro nesse caso (ela fica no ano anterior), então
-      // o alerta de atraso disparava todo janeiro pra toda empresa optante, mesmo quem declarou
-      // dezembro certinho. Busca os dois anos quando "mês anterior" cai no ano passado.
       const hoje = new Date();
       const mesAnterior = new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1);
-      const anoMesAnterior = mesAnterior.getFullYear();
-      const anosParaBuscar = anoMesAnterior === anoAtual ? [anoAtual] : [anoMesAnterior, anoAtual];
       let ultimoPeriodoDeclarado: string | null = null;
       let ultimoDasPago = false;
       let numeroDeclaracaoAtual: string | null = null; // nº da declaração da última competência — detecta retificação pra regerar o DAS
       // Competência que já devia estar declarada (PGDAS-D do mês anterior vence dia 20 do mês seguinte).
       const competenciaEsperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
       try {
-        // Declarações já arquivadas desta empresa (evita rechamar a API PAGA pra competência que já temos).
+        // SEM CONSULTA (pedido do usuário 2026-12-02): a Declaração do Simples não é mais consultada na
+        // busca — nem na automática nem no "Buscar agora". Só pelo botão "Consultar declaração agora" da
+        // tela da empresa, um mês por vez. Aqui só se usa o que já está arquivado, para gerar o DAS da
+        // competência mais recente já declarada (e detectar retificação pelo nº da declaração).
         const arquivadas = sqlite
-          .prepare(`SELECT periodo_apuracao as periodo, numero_documento as numero, detalhes_json as dj FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao'`)
+          .prepare(`SELECT periodo_apuracao as periodo, numero_documento as numero, detalhes_json as dj FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' ORDER BY id`)
           .all(empresaId) as any[];
-        const temEsperada = arquivadas.some((a) => a.periodo === competenciaEsperada);
-        // ECONOMIA (2026-11): na busca AUTOMÁTICA, se a competência esperada já está arquivada, NÃO
-        // reconsulta a API (declaração transmitida não muda) — era a maior fonte de repetição paga.
-        // Deriva período/nº/dasPago do que já temos. Na busca MANUAL (forcarSitfis) sempre reconsulta,
-        // pra pegar eventual retificação quando a pessoa pede "atualizar agora".
-        if (!forcarSitfis && temEsperada) {
-          for (const a of arquivadas) if (!ultimoPeriodoDeclarado || a.periodo > ultimoPeriodoDeclarado) ultimoPeriodoDeclarado = a.periodo;
-          const topo = arquivadas.find((a) => a.periodo === ultimoPeriodoDeclarado);
-          try { const dj = JSON.parse(topo?.dj || "{}"); numeroDeclaracaoAtual = dj.numeroDeclaracao || topo?.numero || null; ultimoDasPago = !!dj.dasPago; } catch {}
-          alertaDeclaracao = null;
-        } else if (automatica && icPausa(empresaId, "declaracao", competenciaEsperada)) {
-          // Pausada (sem procuração, ou a Receita recusou a consulta desta competência): não paga de novo.
-        } else {
-          const declaracoes: integracontador.DeclaracaoSimplesNacional[] = [];
-          for (const ano of anosParaBuscar) {
-            declaracoes.push(...(await integracontador.consultarDeclaracoesPorAno(token, cnpjEscritorio, empresaCnpj, String(ano))));
-          }
-          const existeDecl = sqlite.prepare(`SELECT 1 FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' AND periodo_apuracao = ? AND numero_documento = ?`);
-          const inserirDecl = sqlite.prepare(
-            `INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, numero_documento, detalhes_json) VALUES (?, ?, 'declaracao', ?, ?, ?)`
-          );
-          for (const d of declaracoes) {
-            if (!ultimoPeriodoDeclarado || d.periodoApuracao > ultimoPeriodoDeclarado) ultimoPeriodoDeclarado = d.periodoApuracao;
-            // DEDUP (2026-11): não grava de novo uma declaração já arquivada (mesma competência + número) —
-            // antes gravava uma linha a cada rodada, inchando o banco e a lista de documentos.
-            if (existeDecl.get(empresaId, d.periodoApuracao, d.numeroDeclaracao)) continue;
-            inserirDecl.run(empresaId, empConfig.escritorio_id, d.periodoApuracao, d.numeroDeclaracao, JSON.stringify(d));
-            novos++;
-          }
-          dasSituacaoGravar(empresaId, empConfig.escritorio_id, declaracoes);
-          icDespausar(empresaId, "declaracao");
-          const declUltima = declaracoes.find((d) => d.periodoApuracao === ultimoPeriodoDeclarado);
-          ultimoDasPago = !!declUltima?.dasPago;
-          numeroDeclaracaoAtual = declUltima?.numeroDeclaracao || null;
-          // Monitoramento de atraso: se não achou a competência esperada (nem nada mais recente), acende
-          // o alerta pra você conferir se o cliente esqueceu de transmitir.
-          if (!ultimoPeriodoDeclarado || ultimoPeriodoDeclarado < competenciaEsperada) {
-            const rotulo = `${competenciaEsperada.slice(4, 6)}/${competenciaEsperada.slice(0, 4)}`;
-            alertaDeclaracao = `Declaração/DAS de ${rotulo} ainda não localizada — verifique se foi transmitida.`;
-          } else {
-            alertaDeclaracao = null;
-          }
-        }
+        for (const a of arquivadas) if (!ultimoPeriodoDeclarado || a.periodo > ultimoPeriodoDeclarado) ultimoPeriodoDeclarado = a.periodo;
+        // A mais recente arquivada daquela competência (retificação entra como linha nova, com outro nº).
+        const topo = arquivadas.filter((a) => a.periodo === ultimoPeriodoDeclarado).pop();
+        try { const dj = JSON.parse(topo?.dj || "{}"); numeroDeclaracaoAtual = dj.numeroDeclaracao || topo?.numero || null; ultimoDasPago = !!dj.dasPago; } catch {}
+        // Pagamento mais atual vem da verificação de DAS pago (rotina mensal / consulta do botão), não do
+        // que estava na declaração quando ela foi arquivada.
+        const sit = ultimoPeriodoDeclarado
+          ? (sqlite.prepare(`SELECT pago FROM integracontador_das_situacao WHERE empresa_id = ? AND periodo_apuracao = ?`).get(empresaId, ultimoPeriodoDeclarado) as any)
+          : null;
+        if (sit && sit.pago !== null) ultimoDasPago = sit.pago === 1;
+        // Sem consulta não dá pra saber se a competência esperada foi transmitida: se já está arquivada o
+        // aviso some; senão o aviso fica como estava (undefined = não mexe).
+        if (arquivadas.some((a) => a.periodo === competenciaEsperada)) alertaDeclaracao = null;
       } catch (e: any) {
-        console.error(`[Integra Contador] declarações da empresa ${empresaId} falharam:`, e.message);
-        falhas.push(`Declaração: ${e.message}`);
-        icPausarPorFalha(empresaId, "declaracao", e.message, competenciaEsperada);
+        console.error(`[Integra Contador] declarações arquivadas da empresa ${empresaId}:`, e.message);
       }
       // DAS — da competência mais recente que já tem declaração transmitida (o mês corrente ainda
       // não tem declaração pra gerar DAS a partir dela).
