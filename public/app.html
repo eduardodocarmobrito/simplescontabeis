@@ -19971,7 +19971,7 @@ function asValorCampoTestemunha(chave){
   return el ? el.value.trim() : '';
 }
 function asSomenteLinkCheckboxHtml(id){
-  return `<label class="checkbox-row" style="margin:-4px 0 10px;"><input type="checkbox" id="${id}"> <span>Só gerar link (não manda e-mail/WhatsApp automático — você copia e manda manualmente)</span></label>`;
+  return `<label class="checkbox-row" style="margin:-4px 0 10px;"><input type="checkbox" id="${id}"> <span>Não enviar e-mail/WhatsApp automático — só gerar o link, para copiar e mandar manualmente</span></label>`;
 }
 function assinaturaFormularioEnvioHtml(c, dados){
   return `
@@ -20024,7 +20024,7 @@ async function renderAssinaturaCard(c){
     let socios = [];
     try{ socios = (await api('/contratos/assinatura-config')).socios || []; }catch(e){ console.error('Config de sócios da assinatura:', e); }
     const sociosHtml = socios.length
-      ? socios.map((s,i)=>`<label class="checkbox-row" style="margin:2px 0;"><input type="checkbox" id="asSocioLink${i}"><span>${esc(s.nome)} — ${esc(s.email||'sem e-mail')}${s.telefone?' · '+esc(s.telefone):''} <span style="color:var(--ink-soft);">(marque pra só gerar link, sem e-mail automático)</span></span></label>`).join('')
+      ? socios.map((s,i)=>`<div style="margin:4px 0 8px;"><div>✉️ <b>${esc(s.nome)}</b> — ${esc(s.email||'sem e-mail')}${s.telefone?' · '+esc(s.telefone):''} <span style="color:var(--ink-soft);">· recebe o contrato por e-mail</span></div><label class="checkbox-row" style="margin:2px 0 0 22px; font-size:12px; color:var(--ink-soft);"><input type="checkbox" id="asSocioLink${i}"><span>Não enviar e-mail para este sócio — só gerar o link, para copiar e mandar manualmente</span></label></div>`).join('')
       : '<div style="color:var(--debit);">Nenhum sócio configurado — configure em Contratos › Configurações antes de enviar.</div>';
     box.innerHTML = `
       <div style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;">Assinatura digital</div>
