@@ -54,6 +54,15 @@ export type ConsultaSefaPa = {
   acessorias: AcessoriaSefaPa[];
   debitos: DebitoSefaPa[];
   extratoFiscal?: ExtratoFiscalSefaPa[];
+  procedimentos?: ProcedimentoSefaPa[];
+};
+// Autorregularização (malha fiscal com prazo pra regularizar antes do auto) e AINF (auto de infração)
+// de um estabelecimento. `processos` e `ainfs` vão como o portal devolve.
+export type ProcedimentoSefaPa = {
+  cnpj: string; inscricao: string;
+  autorregEmAndamento: number; autorregConcluidos: number; processos: any[];
+  ainfPendentes: number; ainfValor: number; ainfs: any[];
+  erro: string | null;
 };
 export const anoDoExtrato = (item: any): string => (/^(20\d{2})/.exec(String(item?.ano ?? item?.referencia ?? item?.anoReferencia ?? "")) || [])[1] || "";
 export const extratoInconsistente = (item: any): boolean => /inconsist/i.test(String(item?.status ?? item?.situacao ?? ""));
@@ -248,7 +257,7 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
               clearTimeout(timer);
             }
           },
-          { url: EPF + caminho, binario }
+          { url: caminho.startsWith("/e-procedimentos-fiscais-api/") ? caminho : EPF + caminho, binario }
         );
         if (r.s !== 200) throw new Error(`HTTP ${r.s || "sem resposta"} em ${caminho.split("?")[0]}`);
         return binario ? r.t : JSON.parse(r.t);
@@ -272,10 +281,37 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
         }
         extratoFiscal.push(ext);
       }
+      // Autorregularização e Auto de Infração (AINF), por inscrição estadual: só os totais e, havendo algo
+      // em aberto, a lista. Somente leitura — nada de agendar relatório, contestar ou impugnar.
+      const PF = "/e-procedimentos-fiscais-api/api";
+      const procedimentos: ProcedimentoSefaPa[] = [];
+      for (const est of estabelecimentos.filter((e) => e.ie)) {
+        const pr: ProcedimentoSefaPa = { cnpj: est.cnpj, inscricao: est.ie, autorregEmAndamento: 0, autorregConcluidos: 0, processos: [], ainfPendentes: 0, ainfValor: 0, ainfs: [], erro: null };
+        try {
+          const tot = await epf(`${PF}/autorregularizacao/totalprocessos?inscricaoEstadual=${est.ie}`);
+          pr.autorregEmAndamento = Number(tot?.totalEmAndamento) || 0;
+          pr.autorregConcluidos = Number(tot?.totalConcluido) || 0;
+          if (pr.autorregEmAndamento > 0) {
+            const lista = await epf(`${PF}/autorregularizacao/processosemandamento/${est.ie}?size=30&page=0&sort=${encodeURIComponent("dataCiencia,desc")}`);
+            pr.processos = Array.isArray(lista?.content) ? lista.content : [];
+          }
+          const ainf = await epf(`${PF}/auto-infracao/total-ainf-contribuinte?inscricaoEstadual=${est.ie}`);
+          pr.ainfPendentes = Number(ainf?.quantidadeAINF) || 0;
+          pr.ainfValor = Number(ainf?.valorTotalAINF) || 0;
+          if (pr.ainfPendentes > 0) {
+            const lista = await epf(`${PF}/auto-infracao/auto-infracao-contribuinte-pendente?inscricaoEstadual=${est.ie}`);
+            pr.ainfs = Array.isArray(lista) ? lista : [];
+          }
+        } catch (e: any) {
+          pr.erro = String(e?.message || e).slice(0, 200);
+        }
+        procedimentos.push(pr);
+      }
       return {
         login,
         cnpjsVinculados: cnpjs,
         extratoFiscal,
+        procedimentos,
         acessorias: (Array.isArray(acessorias) ? acessorias : []).map((a: any) => ({
           cnpj: cnpjDe(a),
           inscricao: soDigitos(a?.inscricao) || null,

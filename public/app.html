@@ -3887,6 +3887,7 @@ const CARD_TIPOS_INFO = {
   efd_omisso: { label:'SPED-Fiscal (EFD ICMS/IPI) Omisso', subtitulo:'Empresas obrigadas com EFD não entregue (Consulta SEFA)' },
   sefa_debitos: { label:'Débitos Estaduais (SEFA)', subtitulo:'Empresas com débito vencido na SEFA-PA — dívida ativa, ICMS e IPVA' },
   sefa_extrato: { label:'Extrato Fiscal (SEFA)', subtitulo:'Empresas com divergência entre notas, cartão/Pix e PGDAS na SEFA-PA' },
+  sefa_procedimentos: { label:'Autorregularização e AINF (SEFA)', subtitulo:'Empresas com processo de autorregularização em andamento ou auto de infração pendente na SEFA-PA' },
   cnd_estadual: { label:'Certidão Estadual (CND)', subtitulo:'Empresas com pendência estadual (sem certidão negativa) — SEFA' },
   cnd_municipal: { label:'Certidão Municipal (CND)', subtitulo:'Empresas com pendência municipal (sem certidão negativa) — Prefeitura' },
   dctfweb_nao_entregue: { label:'DCTF-Web Não Entregue', subtitulo:'Empresas sem DCTF-Web entregue (ativa no e-CAC) — desde 07/2026' },
@@ -4037,12 +4038,16 @@ function cardDetalheModal(c){
   const consultaCaixaPostal = c.tipo==='caixapostal_nao_lida' && can('dashboard','visualizar');
   const execDasNaoPago = c.tipo==='das_nao_pago' && can('dashboard','visualizar');
   const execPgfnDivida = c.tipo==='pgfn_divida_ativa' && can('dashboard','visualizar');
-  const consultaSefa = (c.tipo==='efd_omisso' || c.tipo==='sefa_debitos' || c.tipo==='sefa_extrato') && can('dashboard','visualizar');
+  const consultaSefa = (c.tipo==='efd_omisso' || c.tipo==='sefa_debitos' || c.tipo==='sefa_extrato' || c.tipo==='sefa_procedimentos') && can('dashboard','visualizar');
   openModal(`
     <h3>${esc(c.titulo)}</h3>
     ${consultaSefa? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       <button class="btn primary" id="efdSefaBtn" title="Entra na SEFA-PA com o certificado digital de cada empresa obrigada (sem custo)">🔄 Consultar SEFA agora</button>
       <span id="efdSefaMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Carregando…</span>
+    </div>
+    <div class="row" style="align-items:flex-end; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+      <div class="field" style="width:360px; margin:0;"><label>Consultar só uma empresa</label>${comboSelectHtml('efdSefaEmpCombo','Digite a empresa…')}</div>
+      <button class="btn" id="efdSefaEmpBtn" disabled title="Entra na SEFA só com esta empresa e atualiza os cards de EFD, débitos, extrato fiscal e autorregularização/AINF">Consultar esta empresa</button>
     </div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
@@ -4172,7 +4177,20 @@ function cardDetalheModal(c){
     const btn = document.getElementById('efdSefaBtn'), msg = document.getElementById('efdSefaMsg');
     let timer = null;
     const lista = (titulo, itens, linha)=> itens.length? `<details style="margin-top:8px; font-size:12.5px;"><summary style="cursor:pointer; color:var(--ink-soft);">${titulo} (${itens.length})</summary><ul style="margin:6px 0 0 18px; padding:0;">${itens.map(linha).join('')}</ul></details>` : '';
+    // Consulta de UMA empresa: a lista vem do status (quem tem certificado próprio ou da matriz).
+    const empBtn = document.getElementById('efdSefaEmpBtn'); let empSel = null, empCarregado = false;
+    empBtn.addEventListener('click', async ()=>{
+      if(!empSel) return;
+      empBtn.disabled = true; const rot = empBtn.textContent; empBtn.textContent = 'Consultando na SEFA…';
+      try{
+        const r = await api('/efd-omisso/empresa/'+empSel+'/consultar', { method:'POST' });
+        toast(`${r.empresaNome}: consulta concluída na SEFA.`, 'ok');
+        carregar(); pageDashboard();
+      }catch(e){ toast(e.message,'err'); }
+      empBtn.textContent = rot; empBtn.disabled = false;
+    });
     const mostrar = (st)=>{
+      if(!empCarregado && Array.isArray(st.consultaveis)){ empCarregado = true; setupComboSelect('efdSefaEmpCombo', st.consultaveis.map(e=>({ id:e.id, label:e.nome })), id=>{ empSel = id; empBtn.disabled = !id; }); }
       const p = st.progresso||{}, cob = st.cobertura||{};
       document.getElementById('efdSefaCobertura').innerHTML =
         lista('Empresas com erro na última consulta à SEFA', cob.comErro||[], i=>`<li>${esc(i.empresaNome)} — <span style="color:var(--debit);">${esc(i.erro||'erro')}</span></li>`)
@@ -4243,7 +4261,7 @@ function cardDetalheModal(c){
       }
       if(!items.length){
         // cards importáveis (EFD/CND) podem ser reimportados na hora: mantém o filtro (oculto) pra não quebrar o reload.
-        if(importavel || consultaSefa){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo==='sefa_extrato'?'Nenhuma empresa com Extrato Fiscal inconsistente na última consulta à SEFA. O extrato é lido junto da consulta automática de cada empresa, de madrugada.':c.tipo==='sefa_debitos'?'Nenhuma empresa com débito vencido na última consulta à SEFA.':c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma empresa com EFD omissa na última consulta à SEFA.'}</div>`; return; }
+        if(importavel || consultaSefa){ filtroEl.style.display='none'; box.innerHTML = `<div class="empty-state">${c.tipo==='sefa_procedimentos'?'Nenhuma empresa com autorregularização em andamento ou auto de infração pendente na última consulta à SEFA.':c.tipo==='sefa_extrato'?'Nenhuma empresa com Extrato Fiscal inconsistente na última consulta à SEFA. O extrato é lido junto da consulta automática de cada empresa, de madrugada.':c.tipo==='sefa_debitos'?'Nenhuma empresa com débito vencido na última consulta à SEFA.':c.tipo&&c.tipo.startsWith('cnd_')?'Nenhuma certidão importada ainda — importe o PDF da Certidão acima.':'Nenhuma empresa com EFD omissa na última consulta à SEFA.'}</div>`; return; }
         filtroEl.remove(); box.innerHTML = '<div class="empty-state">Nada pendente — tudo em dia.</div>'; return;
       }
       filtroEl.style.display=''; filtroEl.disabled = false;
@@ -4379,6 +4397,26 @@ function cardDetalheModal(c){
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Alerta</th></tr></thead><tbody>
           ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${esc(i.alerta)}</td></tr>`).join('')}
         </tbody></table>`;
+      } else if(tipo==='sefa_procedimentos'){
+        const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
+        const podeConsultar = can('dashboard','visualizar');
+        const linha = (rot, cor, x) => `<div style="margin:2px 0;"><span class="tag ${cor}" style="margin-right:6px; font-size:11px;">${rot} ${esc(x.numero)}</span><span style="font-size:11.5px; color:var(--ink-soft);">${[x.ciencia?'ciência '+esc(x.ciencia):'', x.situacao?esc(x.situacao):'', x.valor!=null?'<b>'+fmtBRL(x.valor)+'</b>':''].filter(Boolean).join(' · ')}</span>${x.outros?`<div style="font-size:10.5px; color:var(--ink-soft); margin-left:4px;">${esc(x.outros)}</div>`:''}</div>`;
+        box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Autorregularização</th><th>Auto de infração (AINF)</th><th style="text-align:right;">Valor dos autos</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
+          ${items.map(i=>`<tr><td style="vertical-align:top;"><b>${esc(i.empresaNome)}</b>${i.inscricaoEstadual?`<div style="font-size:11px; color:var(--ink-soft);">IE ${esc(i.inscricaoEstadual)}</div>`:''}</td>
+            <td style="vertical-align:top;">${i.autorregEmAndamento?`<span class="tag warn" style="font-size:11px;">${i.autorregEmAndamento} em andamento</span>`:'<span style="color:var(--ink-soft);">—</span>'}${i.autorregConcluidos?` <span style="font-size:11px; color:var(--ink-soft);">${i.autorregConcluidos} concluído(s)</span>`:''}${i.processos.map(x=>linha('Processo','warn',x)).join('')}</td>
+            <td style="vertical-align:top;">${i.ainfPendentes?`<span class="tag bad" style="font-size:11px;">${i.ainfPendentes} pendente(s)</span>`:'<span style="color:var(--ink-soft);">—</span>'}${i.ainfs.map(x=>linha('AINF','bad',x)).join('')}</td>
+            <td class="cd-nw" style="text-align:right; vertical-align:top; font-weight:700;${i.ainfValor>0?' color:var(--debit);':''}">${i.ainfPendentes?fmtBRL(i.ainfValor):'—'}</td>
+            <td class="cd-nw" style="font-size:12px; color:var(--ink-soft); vertical-align:top;">${i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'}</td>
+            ${podeConsultar?`<td class="cd-nw" style="text-align:right; vertical-align:top;"><a href="#" class="sefa-ext-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a></td>`:''}</tr>`).join('')}
+        </tbody></table>
+        <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Lido do serviço "Procedimentos Fiscais / Autorregularização" da SEFA-PA, na mesma consulta automática dos outros cards da SEFA (sem custo). <b>Autorregularização</b> é o aviso de malha com prazo para corrigir antes do auto; <b>AINF</b> é o auto de infração já lavrado, com prazo para pagar ou impugnar. A contestação e a impugnação continuam sendo feitas no portal.</div>`;
+        if(podeConsultar) box.querySelectorAll('.sefa-ext-consultar').forEach(a=>a.addEventListener('click', async (ev)=>{
+          ev.preventDefault();
+          if(a.dataset.ocupado) return;
+          a.dataset.ocupado = '1'; a.textContent = '⏳';
+          try{ await api('/efd-omisso/empresa/'+a.dataset.emp+'/consultar', { method:'POST' }); toast('Empresa reconsultada na SEFA.','ok'); carregar(); }
+          catch(e){ toast(e.message,'err'); a.textContent = '🔄'; delete a.dataset.ocupado; }
+        }));
       } else if(tipo==='sefa_extrato'){
         const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
         const mesRef = r => /^\d{6}$/.test(r||'') ? r.slice(4,6)+'/'+r.slice(0,4) : (r||'—');

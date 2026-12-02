@@ -17044,6 +17044,11 @@ function efdSefaEmpresas(escritorioId: number): any[] {
     .filter((r) => soDigitos(r.cnpj).length === 14)
     .map((r) => ({ ...r, temCertificado: !!(r.arquivo_path && r.validadeAte && r.validadeAte > agoraIso), obrigada: r.regime === "lucro_presumido" || r.regime === "lucro_real" }));
 }
+function efdSefaComCertificado(lista: any[], emp: any): any | null {
+  if (emp.temCertificado) return emp;
+  const base = soDigitos(emp.cnpj).slice(0, 8);
+  return lista.find((e) => e.temCertificado && soDigitos(e.cnpj).slice(0, 8) === base) || null;
+}
 // Grava a foto de cada estabelecimento que o login enxergou (um certificado da matriz cobre as filiais).
 // ---------- Extrato Fiscal da SEFA-PA (NF-e/NFC-e × DIMP × PGDAS) — ver ExtratoFiscalSefaPa ----------
 sqlite.exec(`
@@ -17097,6 +17102,63 @@ function sefaExtratoGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, porCn
         det ? JSON.stringify(det.meses) : null, pdfPath, JSON.stringify(item).slice(0, 4000));
     }
   }
+}
+// ---------- Autorregularização e AINF da SEFA-PA — ver ProcedimentoSefaPa ----------
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS sefa_procedimentos (
+    empresa_id INTEGER PRIMARY KEY,
+    escritorio_id INTEGER NOT NULL,
+    inscricao_estadual TEXT,
+    autorreg_andamento INTEGER NOT NULL DEFAULT 0,
+    autorreg_concluidos INTEGER NOT NULL DEFAULT 0,
+    processos_json TEXT,
+    ainf_pendentes INTEGER NOT NULL DEFAULT 0,
+    ainf_valor REAL NOT NULL DEFAULT 0,
+    ainfs_json TEXT,
+    consultado_em TEXT NOT NULL
+  );
+`);
+function sefaProcedimentosGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, porCnpj: Map<string, number>): void {
+  const up = sqlite.prepare(
+    `INSERT INTO sefa_procedimentos (empresa_id, escritorio_id, inscricao_estadual, autorreg_andamento, autorreg_concluidos, processos_json, ainf_pendentes, ainf_valor, ainfs_json, consultado_em)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(empresa_id) DO UPDATE SET escritorio_id = excluded.escritorio_id, inscricao_estadual = excluded.inscricao_estadual, autorreg_andamento = excluded.autorreg_andamento,
+       autorreg_concluidos = excluded.autorreg_concluidos, processos_json = excluded.processos_json, ainf_pendentes = excluded.ainf_pendentes, ainf_valor = excluded.ainf_valor,
+       ainfs_json = excluded.ainfs_json, consultado_em = excluded.consultado_em`
+  );
+  for (const pr of r.procedimentos || []) {
+    if (pr.erro) { console.error(`[EFD SEFA] autorregularização/AINF da IE ${pr.inscricao} não lidos: ${pr.erro}`); continue; }
+    const empresaId = porCnpj.get(pr.cnpj);
+    if (!empresaId) continue;
+    up.run(empresaId, escritorioId, pr.inscricao, pr.autorregEmAndamento, pr.autorregConcluidos, JSON.stringify(pr.processos).slice(0, 60000), pr.ainfPendentes, pr.ainfValor, JSON.stringify(pr.ainfs).slice(0, 60000));
+  }
+}
+// Os campos de cada processo/auto vêm como o portal manda; aqui só se escolhe o que mostrar, tentando os
+// nomes mais prováveis — o resto vai em "outros" pra nada ficar escondido.
+function sefaResumirItem(o: any, chavesNumero: string[]): { numero: string; ciencia: string; situacao: string; valor: number | null; outros: string } {
+  const pega = (ks: string[]) => { for (const k of ks) if (o?.[k] != null && o[k] !== "") return o[k]; return null; };
+  const ciencia = pega(["dataCiencia", "dtCiencia", "dataCienciaFormatada"]);
+  const valor = pega(["valorTotal", "valorDebito", "valorAinf", "valorTotalAINF", "valor", "valorCreditoTributario"]);
+  const usados = new Set([...chavesNumero, "dataCiencia", "dtCiencia", "dataCienciaFormatada", "situacao", "situacaoDescricao", "descricaoSituacao", "status", "valorTotal", "valorDebito", "valorAinf", "valorTotalAINF", "valor", "valorCreditoTributario"]);
+  const outros = Object.entries(o || {}).filter(([k, v]) => !usados.has(k) && v != null && v !== "" && typeof v !== "object" && !/^id/i.test(k)).slice(0, 6).map(([k, v]) => `${k}: ${String(v).slice(0, 60)}`).join(" · ");
+  return {
+    numero: String(pega(chavesNumero) ?? "—"),
+    ciencia: typeof ciencia === "number" ? new Date(ciencia).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" }) : /^\d{4}-\d{2}-\d{2}/.test(String(ciencia || "")) ? String(ciencia).slice(0, 10).split("-").reverse().join("/") : String(ciencia || ""),
+    situacao: String(pega(["situacaoDescricao", "descricaoSituacao", "situacao", "status"]) ?? ""),
+    valor: valor != null && Number.isFinite(Number(valor)) ? Number(valor) : null,
+    outros,
+  };
+}
+function cardSefaProcedimentos(user: any): any[] {
+  const visiveis = new Set(empresasVisiveis(user));
+  const rows = sqlite.prepare(`SELECT p.*, e.nome as empresa_nome FROM sefa_procedimentos p JOIN empresas e ON e.id = p.empresa_id AND e.ativo = 1 WHERE p.escritorio_id = ? AND (p.autorreg_andamento > 0 OR p.ainf_pendentes > 0) ORDER BY p.ainf_valor DESC, e.nome`).all(user.escritorioId) as any[];
+  const lista = (j: string | null) => { try { const v = JSON.parse(j || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+  return rows.filter((r) => visiveis.has(r.empresa_id)).map((r) => ({
+    empresaId: r.empresa_id, empresaNome: r.empresa_nome, inscricaoEstadual: r.inscricao_estadual, atualizadoEm: r.consultado_em,
+    autorregEmAndamento: r.autorreg_andamento, autorregConcluidos: r.autorreg_concluidos, ainfPendentes: r.ainf_pendentes, ainfValor: r.ainf_valor,
+    processos: lista(r.processos_json).map((o) => sefaResumirItem(o, ["numeroProcesso", "numero", "codigoProcesso"])),
+    ainfs: lista(r.ainfs_json).map((o) => sefaResumirItem(o, ["numeroAinf", "numeroAINF", "numero", "numeroAutoInfracao"])),
+  }));
 }
 function cardSefaExtrato(user: any): any[] {
   const visiveis = new Set(empresasVisiveis(user));
@@ -17169,6 +17231,7 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadra
     throw e;
   }
   try { sefaExtratoGravar(escritorioId, r, porCnpj); } catch (e: any) { console.error("[EFD SEFA] gravação do extrato fiscal falhou:", e.message); }
+  try { sefaProcedimentosGravar(escritorioId, r, porCnpj); } catch (e: any) { console.error("[EFD SEFA] gravação de autorregularização/AINF falhou:", e.message); }
   return cobertas;
 }
 async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<Set<number>> {
@@ -17273,9 +17336,13 @@ app.post("/api/efd-omisso/empresa/:id/consultar", blockCliente, requirePermissao
   if (!podeAcessarEmpresa(user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   if (efdSefaProgresso.rodando) return res.status(409).json({ error: "Há uma consulta geral na SEFA em andamento — aguarde ela terminar." });
   if (Date.now() < efdSefaPausadoAte) return res.status(409).json({ error: efdSefaAvisoPausa() });
-  const emp = efdSefaEmpresas(user.escritorioId).find((e) => e.id === empresaId);
-  if (!emp) return res.status(400).json({ error: "Esta empresa não tem CNPJ e Inscrição Estadual do Pará no cadastro." });
-  if (!emp.temCertificado) return res.status(400).json({ error: "Esta empresa não tem certificado digital válido guardado (Empresas › Configurações) — sem ele não dá pra entrar na SEFA." });
+  const listaSefa = efdSefaEmpresas(user.escritorioId);
+  const cadastrada = listaSefa.find((e) => e.id === empresaId);
+  if (!cadastrada) return res.status(400).json({ error: "Esta empresa não tem CNPJ e Inscrição Estadual do Pará no cadastro." });
+  // Filial sem certificado próprio entra pelo certificado de outro estabelecimento do mesmo CNPJ base
+  // (é ele que já a cobre na rodada automática) — antes o botão dava erro justamente nessas.
+  const emp = efdSefaComCertificado(listaSefa, cadastrada);
+  if (!emp) return res.status(400).json({ error: "Nem esta empresa nem outro estabelecimento do mesmo CNPJ base tem certificado digital válido guardado (Busca de XML) — sem ele não dá pra entrar na SEFA." });
   const espera = efdSefaUltimoLoginEm + 60_000 - Date.now();
   if (espera > 0) return res.status(429).json({ error: `Aguarde ${Math.ceil(espera / 1000)}s antes de consultar outra empresa — a SEFA bloqueia consultas seguidas.` });
   try {
@@ -17298,6 +17365,7 @@ app.get("/api/efd-omisso/status", requirePermissao("dashboard", "visualizar"), (
     pausa: Date.now() < efdSefaPausadoAte ? efdSefaAvisoPausa() : null,
     intervaloSeg: EFD_SEFA_INTERVALO_MS / 1000,
     ultimaOkEm: empresas.map((e) => e.okEm).filter(Boolean).sort().pop() || null,
+    consultaveis: empresas.filter((e) => efdSefaComCertificado(empresas, e)).map((e) => ({ id: e.id, nome: e.nome })),
     cobertura: {
       comCertificado: comCertificado.length,
       consultadas: empresas.filter((e) => e.okEm).length,
@@ -27728,7 +27796,7 @@ app.get("/api/financeiro/resumo", blockCliente, requirePermissao("financeiro", "
 // função abaixo devolve a lista (o card mostra só items.length); todas já filtram pelas empresas
 // que o usuário logado pode ver (empresasVisiveis), pro caso de um Colaborador restrito abrir o
 // Painel.
-const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato"];
+const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato", "sefa_procedimentos"];
 
 // Cards "DCTF-Web Não Entregue" e "Fechamento da Folha": usam a MESMA validação do quadro DP/RH ›
 // Obrigações do Mês (transmitida = DCTFWeb Ativa no e-CAC; Folha = Ativa com origem eSocial; marcação
@@ -28604,6 +28672,7 @@ async function calcularCardComputado(tipo: string, user: any, parametro?: string
   if (tipo === "efd_omisso") return cardEfdOmisso(user);
   if (tipo === "sefa_debitos") return cardSefaDebitos(user);
   if (tipo === "sefa_extrato") return cardSefaExtrato(user);
+  if (tipo === "sefa_procedimentos") return cardSefaProcedimentos(user);
   if (tipo === "dctfweb_nao_entregue") return cardObrigacaoNaoTransmitida(user, "dprh_dctfweb");
   if (tipo === "folha_nao_fechada") return cardObrigacaoNaoTransmitida(user, "dprh_folha");
   if (tipo === "cnd_estadual") return cardCnd(user, "estadual");
@@ -32376,6 +32445,15 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_sefa_ext
       .run("Extrato Fiscal (SEFA)", "Empresas com divergência entre notas, cartão/Pix e PGDAS na SEFA-PA", r.cor || "brass", Number(r.ordem) + 1, r.escritorio_id);
   }
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_sefa_extrato_20261202')`);
+}
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_sefa_procedimentos_20261202'`).get()) {
+  for (const r of sqlite.prepare(`SELECT escritorio_id, ordem, cor FROM dashboard_cards WHERE tipo = 'sefa_extrato'`).all() as any[]) {
+    if (sqlite.prepare(`SELECT 1 FROM dashboard_cards WHERE escritorio_id = ? AND tipo = 'sefa_procedimentos'`).get(r.escritorio_id)) continue;
+    sqlite
+      .prepare(`INSERT INTO dashboard_cards (titulo, valor, subtitulo, cor, ordem, escritorio_id, tipo) VALUES (?, '0', ?, ?, ?, ?, 'sefa_procedimentos')`)
+      .run("Autorregularização e AINF (SEFA)", "Empresas com processo de autorregularização em andamento ou auto de infração pendente na SEFA-PA", r.cor || "brass", Number(r.ordem) + 1, r.escritorio_id);
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_sefa_procedimentos_20261202')`);
 }
 // Clientes que já tinham 'minha-reforma' liberada antes do módulo passar a exigir assinatura ganham
 // cortesia automática (assinatura_ativa_ate em 2099) para não perder acesso abruptamente.
