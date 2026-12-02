@@ -17045,6 +17045,85 @@ function efdSefaEmpresas(escritorioId: number): any[] {
     .map((r) => ({ ...r, temCertificado: !!(r.arquivo_path && r.validadeAte && r.validadeAte > agoraIso), obrigada: r.regime === "lucro_presumido" || r.regime === "lucro_real" }));
 }
 // Grava a foto de cada estabelecimento que o login enxergou (um certificado da matriz cobre as filiais).
+// ---------- Extrato Fiscal da SEFA-PA (NF-e/NFC-e × DIMP × PGDAS) — ver ExtratoFiscalSefaPa ----------
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS sefa_extrato_fiscal (
+    escritorio_id INTEGER NOT NULL,
+    empresa_id INTEGER NOT NULL,
+    ano TEXT NOT NULL,
+    status TEXT,
+    saidas REAL NOT NULL DEFAULT 0,       -- valor contábil das saídas (DF-e)
+    dimp REAL NOT NULL DEFAULT 0,         -- recebimento em meios de pagamento
+    pgdas REAL NOT NULL DEFAULT 0,        -- faturamento declarado
+    divergencia REAL NOT NULL DEFAULT 0,
+    meses_json TEXT,                      -- meses do ano (só dos anos inconsistentes)
+    pdf_path TEXT,                        -- "Extrato Mensal Detalhado" baixado do portal
+    bruto_json TEXT,                      -- linha do ano como o portal devolveu
+    consultado_em TEXT NOT NULL,
+    PRIMARY KEY (empresa_id, ano)
+  );
+`);
+const SEFA_EXTRATO_DIR = path.join(UPLOADS_DIR, "sefa-extrato");
+// Grava o extrato de uma consulta: substitui os anos da empresa. Empresa = o estabelecimento do CNPJ
+// base cadastrado aqui (a matriz, se houver mais de um). Extrato com erro não mexe no que já estava.
+function sefaExtratoGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, porCnpj: Map<string, number>): void {
+  const num = (...vs: any[]) => { for (const v of vs) { const n = Number(v); if (v != null && Number.isFinite(n)) return n; } return 0; };
+  for (const ext of r.extratoFiscal || []) {
+    if (ext.erro) { console.error(`[EFD SEFA] extrato fiscal do CNPJ base ${ext.cnpjBase} não lido: ${ext.erro}`); continue; }
+    const cnpjs = r.cnpjsVinculados.filter((c) => c.startsWith(ext.cnpjBase) && porCnpj.has(c)).sort((a, b) => Number(b.slice(8, 12) === "0001") - Number(a.slice(8, 12) === "0001"));
+    const empresaId = cnpjs.length ? porCnpj.get(cnpjs[0])! : null;
+    if (!empresaId) continue;
+    sqlite.prepare(`DELETE FROM sefa_extrato_fiscal WHERE empresa_id = ?`).run(empresaId);
+    const ins = sqlite.prepare(`INSERT OR REPLACE INTO sefa_extrato_fiscal (escritorio_id, empresa_id, ano, status, saidas, dimp, pgdas, divergencia, meses_json, pdf_path, bruto_json, consultado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`);
+    for (const item of ext.anos) {
+      const ano = sefaPa.anoDoExtrato(item);
+      if (!ano) continue;
+      const det = ext.detalhes.find((d) => d.ano === ano);
+      let pdfPath: string | null = null;
+      if (det?.pdfBase64) {
+        const buf = Buffer.from(det.pdfBase64, "base64");
+        if (buf.subarray(0, 4).toString("latin1") === "%PDF") {
+          const dir = path.join(SEFA_EXTRATO_DIR, String(empresaId));
+          fs.mkdirSync(dir, { recursive: true });
+          pdfPath = path.join(dir, `${ano}.pdf`);
+          fs.writeFileSync(pdfPath, buf);
+        }
+      }
+      // Sem os totais na linha do ano (formato do portal pode variar), soma os meses.
+      const soma = (campo: string) => (det?.meses || []).reduce((a: number, m: any) => a + num(m?.[campo]), 0);
+      ins.run(escritorioId, empresaId, ano, String(item?.status ?? item?.situacao ?? "").trim() || null,
+        num(item?.valorContabilSaidas, det ? soma("valorContabilSaidas") : 0), num(item?.recebimentoDimp, det ? soma("recebimentoDimp") : 0),
+        num(item?.faturamentoDeclarado, det ? soma("faturamentoDeclarado") : 0), num(item?.valorDivergencia, det ? soma("valorDivergencia") : 0),
+        det ? JSON.stringify(det.meses) : null, pdfPath, JSON.stringify(item).slice(0, 4000));
+    }
+  }
+}
+function cardSefaExtrato(user: any): any[] {
+  const visiveis = new Set(empresasVisiveis(user));
+  const rows = sqlite.prepare(`SELECT x.*, e.nome as empresa_nome FROM sefa_extrato_fiscal x JOIN empresas e ON e.id = x.empresa_id AND e.ativo = 1 WHERE x.escritorio_id = ? ORDER BY e.nome, x.ano`).all(user.escritorioId) as any[];
+  const porEmpresa = new Map<number, any>();
+  for (const r of rows) {
+    if (!visiveis.has(r.empresa_id)) continue;
+    let e = porEmpresa.get(r.empresa_id);
+    if (!e) { e = { empresaId: r.empresa_id, empresaNome: r.empresa_nome, atualizadoEm: r.consultado_em, totalDivergencia: 0, anos: [] as any[] }; porEmpresa.set(r.empresa_id, e); }
+    const inconsistente = /inconsist/i.test(r.status || "");
+    if (inconsistente) e.totalDivergencia += r.divergencia;
+    let meses: any[] = [];
+    try { meses = (JSON.parse(r.meses_json || "[]") as any[]).map((m) => ({ referencia: String(m.referencia || ""), mes: m.mes || null, status: m.status || null, saidas: Number(m.valorContabilSaidas) || 0, dimp: Number(m.recebimentoDimp) || 0, pgdas: Number(m.faturamentoDeclarado) || 0, divergencia: Number(m.valorDivergencia) || 0, omisso: !!m.mesOmisso })); } catch { /* sem meses */ }
+    e.anos.push({ ano: r.ano, status: r.status, inconsistente, saidas: r.saidas, dimp: r.dimp, pgdas: r.pgdas, divergencia: r.divergencia, temPdf: !!r.pdf_path, meses });
+  }
+  return [...porEmpresa.values()].filter((e) => e.anos.some((a: any) => a.inconsistente)).sort((a, b) => b.totalDivergencia - a.totalDivergencia || String(a.empresaNome).localeCompare(String(b.empresaNome)));
+}
+app.get("/api/sefa-extrato/:empresaId/:ano/pdf", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const empresaId = Number(req.params.empresaId), ano = String(req.params.ano);
+  if (!new Set(empresasVisiveis(user)).has(empresaId) || !/^20\d{2}$/.test(ano)) return res.status(404).json({ error: "Extrato não encontrado." });
+  const r = sqlite.prepare(`SELECT x.pdf_path, e.nome FROM sefa_extrato_fiscal x JOIN empresas e ON e.id = x.empresa_id WHERE x.escritorio_id = ? AND x.empresa_id = ? AND x.ano = ?`).get(user.escritorioId, empresaId, ano) as any;
+  if (!r?.pdf_path || !fs.existsSync(r.pdf_path)) return res.status(404).json({ error: "O PDF deste extrato ainda não foi baixado da SEFA." });
+  res.set("Content-Type", "application/pdf");
+  res.set("Content-Disposition", `inline; filename="Extrato Fiscal SEFA ${ano} - ${String(r.nome).replace(/[^\w\- ]/g, "").slice(0, 60)}.pdf"`);
+  res.send(fs.readFileSync(r.pdf_path));
+});
 function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadrao: string): Set<number> {
   const porCnpj = new Map<string, number>();
   for (const e of sqlite.prepare(`SELECT id, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[]) porCnpj.set(soDigitos(e.cnpj), e.id);
@@ -17089,6 +17168,7 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadra
     sqlite.exec("ROLLBACK");
     throw e;
   }
+  try { sefaExtratoGravar(escritorioId, r, porCnpj); } catch (e: any) { console.error("[EFD SEFA] gravação do extrato fiscal falhou:", e.message); }
   return cobertas;
 }
 async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<Set<number>> {
@@ -27648,7 +27728,7 @@ app.get("/api/financeiro/resumo", blockCliente, requirePermissao("financeiro", "
 // função abaixo devolve a lista (o card mostra só items.length); todas já filtram pelas empresas
 // que o usuário logado pode ver (empresasVisiveis), pro caso de um Colaborador restrito abrir o
 // Painel.
-const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos"];
+const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato"];
 
 // Cards "DCTF-Web Não Entregue" e "Fechamento da Folha": usam a MESMA validação do quadro DP/RH ›
 // Obrigações do Mês (transmitida = DCTFWeb Ativa no e-CAC; Folha = Ativa com origem eSocial; marcação
@@ -28523,6 +28603,7 @@ async function calcularCardComputado(tipo: string, user: any, parametro?: string
   if (tipo === "situacao_fiscal") return cardSituacaoFiscal(user);
   if (tipo === "efd_omisso") return cardEfdOmisso(user);
   if (tipo === "sefa_debitos") return cardSefaDebitos(user);
+  if (tipo === "sefa_extrato") return cardSefaExtrato(user);
   if (tipo === "dctfweb_nao_entregue") return cardObrigacaoNaoTransmitida(user, "dprh_dctfweb");
   if (tipo === "folha_nao_fechada") return cardObrigacaoNaoTransmitida(user, "dprh_folha");
   if (tipo === "cnd_estadual") return cardCnd(user, "estadual");
@@ -32286,6 +32367,15 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_sefa_deb
       .run("Débitos Estaduais (SEFA)", "Empresas com débito vencido na SEFA-PA — dívida ativa, ICMS e IPVA", r.cor || "brass", Number(r.ordem) + 1, r.escritorio_id);
   }
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_sefa_debitos_20261128')`);
+}
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'card_sefa_extrato_20261202'`).get()) {
+  for (const r of sqlite.prepare(`SELECT escritorio_id, ordem, cor FROM dashboard_cards WHERE tipo = 'sefa_debitos'`).all() as any[]) {
+    if (sqlite.prepare(`SELECT 1 FROM dashboard_cards WHERE escritorio_id = ? AND tipo = 'sefa_extrato'`).get(r.escritorio_id)) continue;
+    sqlite
+      .prepare(`INSERT INTO dashboard_cards (titulo, valor, subtitulo, cor, ordem, escritorio_id, tipo) VALUES (?, '0', ?, ?, ?, ?, 'sefa_extrato')`)
+      .run("Extrato Fiscal (SEFA)", "Empresas com divergência entre notas, cartão/Pix e PGDAS na SEFA-PA", r.cor || "brass", Number(r.ordem) + 1, r.escritorio_id);
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('card_sefa_extrato_20261202')`);
 }
 // Clientes que já tinham 'minha-reforma' liberada antes do módulo passar a exigir assinatura ganham
 // cortesia automática (assinatura_ativa_ate em 2099) para não perder acesso abruptamente.

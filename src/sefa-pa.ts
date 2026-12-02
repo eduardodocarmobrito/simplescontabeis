@@ -37,12 +37,26 @@ export type DebitoSefaPa = {
   judicial: boolean;
   protestado: boolean;
 };
+// Extrato Fiscal (Portal › "Procedimentos Fiscais / Autorregularização / Extrato Fiscal do Simples
+// Nacional"): a SEFA cruza as notas emitidas (DF-e), os recebimentos em cartão/Pix (DIMP) e o faturamento
+// declarado no PGDAS. `anos` é a lista dos últimos 5 anos como o portal devolve; `detalhes` traz, só dos
+// anos inconsistentes, os meses e o PDF "Extrato Mensal Detalhado". Endereços lidos do próprio aplicativo
+// do portal (extratoFiscalSimplesNacionalService.js) em 2026-12-02.
+export type ExtratoFiscalSefaPa = {
+  cnpjBase: string;
+  anos: any[];
+  detalhes: { ano: string; meses: any[]; pdfBase64: string | null }[];
+  erro: string | null;
+};
 export type ConsultaSefaPa = {
   login: string;
   cnpjsVinculados: string[];
   acessorias: AcessoriaSefaPa[];
   debitos: DebitoSefaPa[];
+  extratoFiscal?: ExtratoFiscalSefaPa[];
 };
+export const anoDoExtrato = (item: any): string => (/^(20\d{2})/.exec(String(item?.ano ?? item?.referencia ?? item?.anoReferencia ?? "")) || [])[1] || "";
+export const extratoInconsistente = (item: any): boolean => /inconsist/i.test(String(item?.status ?? item?.situacao ?? ""));
 
 const soDigitos = (v: any) => String(v ?? "").replace(/\D/g, "");
 
@@ -213,9 +227,55 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
           protestado: p?.bloqueioContaCorrente === true || (p?.protestado != null && p.protestado != "NÃO"),
         };
       });
+      // Extrato Fiscal: mesma sessão, sem login extra. Nunca derruba a consulta de obrigações — se o
+      // serviço falhar, o erro vai junto no resultado e os dados antigos do extrato ficam como estavam.
+      const EPF = "/e-procedimentos-fiscais-api/api/ext-fiscal-simples-nacional";
+      const epf = async (caminho: string, binario = false): Promise<any> => {
+        const r: { s: number; t: string } = await page.evaluate(
+          async (a: any) => {
+            const ctl = new AbortController();
+            const timer = setTimeout(() => ctl.abort(), 120000);
+            try {
+              const x = await fetch(a.url, { credentials: "include", signal: ctl.signal, headers: { Accept: "application/json, text/plain, */*", GetUrl: "e-procedimentos-fiscais/#/opcoes/extrato-fiscal-consulta-ultimos-5-anos" } });
+              if (!a.binario || x.status !== 200) return { s: x.status, t: await x.text() };
+              const bytes = new Uint8Array(await x.arrayBuffer());
+              let bin = "";
+              for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)) as any);
+              return { s: 200, t: btoa(bin) };
+            } catch (e) {
+              return { s: 0, t: String(e) };
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+          { url: EPF + caminho, binario }
+        );
+        if (r.s !== 200) throw new Error(`HTTP ${r.s || "sem resposta"} em ${caminho.split("?")[0]}`);
+        return binario ? r.t : JSON.parse(r.t);
+      };
+      const extratoFiscal: ExtratoFiscalSefaPa[] = [];
+      for (const cnpjBase of [...new Set(cnpjs.map((c) => c.slice(0, 8)))]) {
+        const ext: ExtratoFiscalSefaPa = { cnpjBase, anos: [], detalhes: [], erro: null };
+        try {
+          const lista = await epf(`/ext-fiscal-ultimos-5-anos?cnpjBase=${cnpjBase}`);
+          ext.anos = Array.isArray(lista) ? lista : [];
+          for (const item of ext.anos.filter(extratoInconsistente).slice(0, 5)) {
+            const ano = anoDoExtrato(item);
+            if (!ano) continue;
+            const meses = await epf(`/ext-fiscal-mensal-detalhe?ano=${ano}&cnpjBase=${cnpjBase}`);
+            let pdfBase64: string | null = null;
+            try { pdfBase64 = await epf(`/relatorio-extrato-fiscal-mensal-detalhado/pdf?ano=${ano}&cnpjBase=${cnpjBase}`, true); } catch { /* sem o PDF, ficam os números */ }
+            ext.detalhes.push({ ano, meses: Array.isArray(meses) ? meses : [], pdfBase64 });
+          }
+        } catch (e: any) {
+          ext.erro = String(e?.message || e).slice(0, 200);
+        }
+        extratoFiscal.push(ext);
+      }
       return {
         login,
         cnpjsVinculados: cnpjs,
+        extratoFiscal,
         acessorias: (Array.isArray(acessorias) ? acessorias : []).map((a: any) => ({
           cnpj: cnpjDe(a),
           inscricao: soDigitos(a?.inscricao) || null,
