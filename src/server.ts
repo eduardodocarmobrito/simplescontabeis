@@ -28997,14 +28997,20 @@ app.get("/api/contratos", blockCliente, requirePermissao("contratos", "visualiza
   const tipo = typeof req.query.tipo === "string" && req.query.tipo ? req.query.tipo : null;
   let sql = `SELECT c.id, c.empresa_id as empresaId, e.nome as empresaNome, c.tipo, c.contrato_pai_id as contratoPaiId,
                     c.titulo, c.status, c.numero_sequencial as numeroSequencial, c.numero_sequencial_ano as numeroSequencialAno,
-                    c.criado_em as criadoEm, c.updated_at as updatedAt
+                    c.criado_em as criadoEm, c.updated_at as updatedAt, c.status_assinatura as statusAssinatura, c.assinatura_detalhe_json as _assinaturas
              FROM contratos c JOIN empresas e ON e.id = c.empresa_id WHERE e.escritorio_id = ?`;
   const params: any[] = [user.escritorioId];
   if (empresaId) { sql += ` AND c.empresa_id = ?`; params.push(empresaId); }
   if (status) { sql += ` AND c.status = ?`; params.push(status); }
   if (tipo) { sql += ` AND c.tipo = ?`; params.push(tipo); }
   sql += ` ORDER BY c.updated_at DESC`;
-  res.json({ items: sqlite.prepare(sql).all(...params) });
+  // Situação da assinatura na lista: quantos signatários faltam (detalhe gravado a cada evento do Autentique).
+  const items = (sqlite.prepare(sql).all(...params) as any[]).map(({ _assinaturas, ...c }) => {
+    let total = 0, assinados = 0;
+    try { const l = JSON.parse(_assinaturas || "[]"); if (Array.isArray(l)) { total = l.length; assinados = l.filter((x: any) => x?.assinadoEm).length; } } catch { /* sem detalhe */ }
+    return { ...c, assinaturasTotal: total, assinaturasFaltam: Math.max(0, total - assinados) };
+  });
+  res.json({ items });
 });
 app.post("/api/contratos", blockCliente, requirePermissao("contratos", "postar"), (req, res) => {
   const user = (req as any).user;

@@ -18620,7 +18620,11 @@ async function renderContratosLista(){
             <tr>
               <td>${esc(c.empresaNome)}</td>
               <td>${TIPO_LABEL[c.tipo]||c.tipo}</td>
-              <td><span class="tag ${c.status==='ativo'?'ok':'muted'}">${STATUS_LABEL[c.status]||c.status}</span></td>
+              <td>${c.statusAssinatura==='enviado'
+                ? `<span class="tag warn" style="white-space:nowrap;" title="Enviado para assinatura digital">${c.assinaturasTotal && c.assinaturasFaltam < c.assinaturasTotal && c.assinaturasFaltam > 0 ? `Falta assinar (${c.assinaturasFaltam})` : 'Aguardando assinatura'}</span>`
+                : c.statusAssinatura==='rejeitado'
+                ? `<span class="tag bad" style="white-space:nowrap;">Assinatura recusada</span>`
+                : `<span class="tag ${c.status==='ativo'?'ok':'muted'}">${STATUS_LABEL[c.status]||c.status}</span>`}</td>
               <td>${fmtDateHora(c.updatedAt)}</td>
               <td style="text-align:right; white-space:nowrap;">
                 <button class="btn small" data-id="${c.id}" data-act="abrir">Abrir</button>
