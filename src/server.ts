@@ -28722,6 +28722,26 @@ const CONTRATO_EMPRESA_CAMPO_SQL: Record<string, string> = {
   cpfRepresentanteLegal: "cpf_representante_legal",
   telefone: "telefone",
 };
+// Cláusula "ferramenta de apoio" (não dispensa a verificação direta na Receita Federal): entrou nos
+// modelos prontos de licença em 02/12/2026. Os modelos que o escritório já tinha salvo com o mesmo nome
+// (é deles que sai o contrato da proposta aprovada) recebem a mesma cláusula, logo depois do item das
+// estimativas — só quando o texto ainda tem esse item e ainda não tem a cláusula.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'contrato_clausula_ferramenta_apoio_20261202'`).get()) {
+  let n = 0;
+  for (const pronto of MODELOS_CONTRATO_PRONTOS) {
+    const m = /(<li>As estimativas de (?:economia|ganho) apresentadas na proposta comercial[^<]*<\/li>)\s*(<li>[^\n]*ferramenta de apoio[^\n]*<\/li>)/.exec(pronto.conteudoHtml);
+    if (!m) continue;
+    const salvos = sqlite.prepare(`SELECT id, conteudo_html FROM contratos_modelos WHERE nome = ?`).all(pronto.nome) as any[];
+    for (const s of salvos) {
+      const html = String(s.conteudo_html || "");
+      if (html.includes("ferramenta de apoio") || !html.includes(m[1])) continue;
+      sqlite.prepare(`UPDATE contratos_modelos SET conteudo_html = ? WHERE id = ?`).run(html.replace(m[1], `${m[1]}\n${m[2]}`), s.id);
+      n++;
+    }
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('contrato_clausula_ferramenta_apoio_20261202')`);
+  if (n) console.log(`[contratos] cláusula de ferramenta de apoio incluída em ${n} modelo(s) salvo(s)`);
+}
 // Modelos prontos (texto + campos) que o escritório pode carregar em "Novo modelo" e salvar como seu.
 app.get("/api/contratos/modelos-prontos", blockCliente, requirePermissao("contratos", "visualizar"), (_req, res) => {
   res.json({ items: MODELOS_CONTRATO_PRONTOS });

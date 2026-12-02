@@ -241,6 +241,28 @@ export function htmlPropostaEscritorio(c: ConfigEscritorio, meta: { numero: stri
 <p class="sub"><b>${esc(e.nome || "Escritório contábil")}</b>${e.cnpj ? ` · CNPJ ${fmtDoc(e.cnpj)}` : ""}${e.cidade ? ` · ${esc(e.cidade)}${e.uf ? "-" + esc(e.uf) : ""}` : ""}${e.responsavel ? `<br>A/C ${esc(e.responsavel)}` : ""}<br>
 Simples Contábeis · Redenção/PA, ${dataBR(meta.data)} · Proposta válida até ${dataBR(validade)}</p>
 
+<div class="resumo">
+<div class="tit">Resumo desta proposta em uma página</div>
+<p class="lead">Esta página explica, em linguagem direta, o que está sendo oferecido. O detalhamento, com os números e as condições, vem nas páginas seguintes.</p>
+<div class="bl"><b class="q">O que é</b><p>O sistema que a Simples Contábeis usa no próprio escritório, licenciado para ${esc(e.nome || "o seu escritório")}: um só lugar para controlar as obrigações de cada cliente, os documentos, as guias, o atendimento, as notas fiscais, os contratos e a cobrança.</p></div>
+<div class="bl"><b class="q">Para que serve</b><ul>
+<li>Tirar da equipe o trabalho repetitivo: buscar XML, enviar guia, cobrar documento, consultar a Receita.</li>
+<li>Mostrar, por cliente, o que está em dia e o que está atrasado, antes de virar multa.</li>
+<li>Atender o cliente pelo WhatsApp e pelo portal, com histórico e protocolo.</li>
+<li>Permitir que o escritório ofereça módulos aos próprios clientes, com cobrança automática.</li></ul></div>
+<div class="bl"><b class="q">Por que isso importa</b><p>Hoje boa parte do tempo da equipe vai para tarefas que se repetem todo mês e para sistemas separados que não conversam entre si. Com tudo no mesmo lugar e os robôs fazendo a rotina, a mesma equipe atende mais clientes e erra menos prazo.</p></div>
+<div class="num3">
+<div><div class="r">Porte considerado</div><div class="v">${num(c.clientes)} clientes</div><div class="d">${num(c.colaboradores)} colaborador(es) no escritório</div></div>
+<div><div class="r">Ganho estimado</div><div class="v">${brl0(v.ganho)}</div><div class="d">por ano, conforme o cálculo do item 3</div></div>
+<div><div class="r">Investimento</div><div class="v">${brl(v.mensal)}</div><div class="d">por mês${v.implantacaoFinal ? ` + implantação de ${brl(v.implantacaoFinal)}${c.implantacaoParcelas > 1 ? ` em ${c.implantacaoParcelas} parcelas` : ", uma vez"}` : ", sem implantação"}</div></div>
+</div>
+<div class="bl aviso"><b class="q">O que o sistema não faz</b><ul>
+<li><b>É uma ferramenta de apoio ao trabalho do escritório.</b> As consultas, conferências e cálculos são automáticos e não dispensam a verificação direta na Receita Federal e nos demais órgãos, nem a análise do contador responsável.</li>
+<li>Não substitui o sistema contábil e fiscal de escrituração do escritório.</li>
+<li>Não garante resultado: os valores de ganho são estimativas e dependem da rotina e da adesão de cada escritório.</li></ul></div>
+<p class="guia"><b>Como ler o restante:</b> item 1, o que vem na plataforma · item 2, os módulos desta proposta · item 3, onde o escritório ganha · item 4, o investimento · item 5, a implantação · item 6, as premissas e ressalvas · item 7, o aceite.</p>
+</div>
+
 <p class="txt">A Simples Contábeis é um escritório contábil que construiu a própria plataforma para resolver o dia a dia do escritório: obrigações de cada cliente, documentos, guias, atendimento, notas fiscais, contratos e cobrança, tudo num lugar só e com robôs fazendo o trabalho repetitivo. Esta proposta leva a mesma plataforma que usamos todos os dias para o <b>${esc(e.nome || "seu escritório")}</b>.</p>
 
 <div class="hero">
@@ -302,7 +324,7 @@ ${c.observacoes ? `<div class="destaque"><b>Condições:</b> ${esc(c.observacoes
 <h2>6. Premissas e ressalvas</h2>
 <div class="rodape-nota">
 <b>Horas da equipe:</b> ${num(c.horasPorCliente)} hora(s) poupada(s) por cliente por mês com os módulos desta proposta (busca e organização de XML, envio de guias e documentos, controle de obrigações, consultas no e-CAC, atendimento), ao custo de ${brl(v.custoHora)} por hora: salário de ${brl(c.salarioColaborador)} com encargos e benefícios, 176 horas por mês.${v.economiaSistemas ? ` <b>Sistemas substituídos:</b> ${brl(c.gastoSistemasAtual)} por mês, informado pelo escritório.` : ""}${v.receitaRevenda ? ` <b>Revenda:</b> ${num(c.adesaoRevendaPct)}% dos clientes contratando um módulo de ${brl(c.ticketRevenda)} por mês.` : ""}<br>
-Os valores são estimativas para apoiar a decisão e dependem da rotina e da adesão de cada escritório. Não constituem garantia de resultado. Mensalidade reajustada anualmente pelo IPCA. Eventuais custos cobrados diretamente por terceiros (certificados digitais, tarifas de provedores de mensagens ou serviços governamentais pagos por consumo) não integram a mensalidade.
+<b>Ferramenta de apoio:</b> as consultas, conferências, painéis, relatórios e cálculos da plataforma são gerados de forma automática, a partir dos documentos captados e das tabelas e serviços oficiais disponíveis na data da consulta. São instrumento de apoio à conferência e <b>não dispensam a verificação direta nos sistemas da Receita Federal do Brasil, do Comitê Gestor do IBS e da Secretaria de Fazenda</b>, nem a apuração oficial dos tributos e a análise do profissional responsável pela escrituração. Em caso de divergência, prevalece a informação oficial do órgão competente.<br>Os valores são estimativas para apoiar a decisão e dependem da rotina e da adesão de cada escritório. Não constituem garantia de resultado. Mensalidade reajustada anualmente pelo IPCA. Eventuais custos cobrados diretamente por terceiros (certificados digitais, tarifas de provedores de mensagens ou serviços governamentais pagos por consumo) não integram a mensalidade.
 </div>
 <div class="aceite">
 <h2>7. Aceite da proposta</h2>
@@ -359,6 +381,17 @@ tr.tot td { background: #f3eed9; font-weight: 700; } .num { text-align: right; w
 .preco tr.cab td { font-size:8.4px; text-transform:uppercase; letter-spacing:.04em; color:#6b5410; border-bottom:1.5px solid #c9a227; }
 .preco tr.total td { font-size:12px; font-weight:800; border-bottom:none; border-top:2px solid #c9a227; padding-top:7px; }
 .ok { color:#1f6e43; font-weight:700; } .no { color:#9c3a24; font-weight:700; }
+.resumo { break-after: page; }
+.resumo .tit { font-size: 13px; font-weight: 800; color: #2f3b42; margin: 2px 0 2px; }
+.resumo .lead { font-size: 9.6px; color: #52616a; margin: 0 0 9px; text-align: justify; }
+.resumo .bl { border: 1px solid #dde3e6; border-left: 4px solid #c9a227; background: rgba(255,255,255,.96); padding: 8px 11px; margin: 0 0 7px; break-inside: avoid; }
+.resumo .bl b.q { display: block; font-size: 8.4px; letter-spacing: .1em; text-transform: uppercase; color: #6b5410; margin-bottom: 3px; }
+.resumo .bl p { margin: 0; font-size: 10px; text-align: justify; } .resumo .bl ul { margin: 2px 0 0 15px; padding: 0; font-size: 10px; } .resumo .bl li { margin: 2px 0; }
+.resumo .num3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 0 0 7px; }
+.resumo .num3 > div { border: 1px solid #dde3e6; border-top: 3px solid #2f3b42; background: rgba(255,255,255,.96); padding: 7px 9px; }
+.resumo .num3 .r { font-size: 7.8px; letter-spacing: .08em; text-transform: uppercase; color: #6b7880; } .resumo .num3 .v { font-size: 15px; font-weight: 800; color: #2f3b42; margin: 2px 0 1px; } .resumo .num3 .d { font-size: 8.4px; color: #52616a; }
+.resumo .bl.aviso { border-left-color: #2f3b42; background: #f0f4f6; }
+.resumo .guia { font-size: 8.8px; color: #52616a; margin-top: 6px; text-align: justify; }
 </style></head><body>${bg}<table class="layout"><thead><tr><td class="espaco-topo"></td></tr></thead><tfoot><tr><td class="espaco-rodape"></td></tr></tfoot><tbody><tr><td class="corpo">${corpo}</td></tr></tbody></table></body></html>`;
 }
 

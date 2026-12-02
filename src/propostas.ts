@@ -269,6 +269,28 @@ export function htmlProposta(a: AnaliseProposta, c: ConfigProposta, meta: { clie
 <p class="sub"><b>${esc(meta.clienteNome)}</b>: ${a.empresas.map((e) => `${esc(nomeCurto(e.nome))} (${fmtCnpj(e.cnpj)})`).join(" · ")}<br>
 Simples Contábeis · Redenção/PA, ${dataBR(meta.data)} · Proposta válida até ${dataBR(validade)}</p>
 
+<div class="resumo">
+<div class="tit">Resumo desta proposta em uma página</div>
+<p class="lead">Esta página explica, em linguagem direta, o que está sendo oferecido. O detalhamento, com os números e as condições, vem nas páginas seguintes.</p>
+<div class="bl"><b class="q">O que é</b><p>Um sistema que busca sozinho todas as notas fiscais emitidas contra ${t.cnpjs > 1 ? `os ${t.cnpjs} CNPJs` : "o CNPJ"} de ${esc(meta.clienteNome)} e confere, item por item, se o fornecedor preencheu corretamente os novos impostos da Reforma Tributária (IBS e CBS).</p></div>
+<div class="bl"><b class="q">Para que serve</b><ul>
+<li>Mostrar quais notas de compra vieram com erro e de qual fornecedor.</li>
+<li>Avisar o fornecedor, por e-mail ou WhatsApp, do erro e da correção esperada.</li>
+<li>Guardar todos os XMLs e PDFs das notas em um só lugar.</li>
+<li>Entregar todo mês um relatório para a diretoria.</li></ul></div>
+<div class="bl"><b class="q">Por que isso importa</b><p>A partir de 2027, o imposto destacado na nota de compra passa a ser abatido do imposto que a empresa paga (é o chamado crédito). Esse abatimento só vale se a nota do fornecedor estiver correta. Nota com erro significa crédito perdido ou sujeito a questionamento do Fisco, e quem arca com isso é o comprador.</p></div>
+<div class="num3">
+<div><div class="r">O que foi encontrado nas notas</div><div class="v">${num(t.notasComFalha)} de ${num(t.notas)}</div><div class="d">notas de compra com erro do fornecedor, de ${dataBR(a.periodo.de)} a ${dataBR(a.periodo.ate)}</div></div>
+<div><div class="r">Economia estimada</div><div class="v">${brl0(v.economia)}</div><div class="d">por ano, conforme o cálculo do item 4</div></div>
+<div><div class="r">Investimento</div><div class="v">${brl(v.mensal)}</div><div class="d">por mês${v.implantacaoFinal ? ` + implantação de ${brl(v.implantacaoFinal)}${c.implantacaoParcelas > 1 ? ` em ${c.implantacaoParcelas} parcelas` : ", uma vez"}` : ", sem implantação"}</div></div>
+</div>
+<div class="bl aviso"><b class="q">O que o sistema não faz</b><ul>
+<li><b>É uma ferramenta de apoio à conferência.</b> Os cálculos e apontamentos são automáticos e não dispensam a verificação direta na Receita Federal nem a apuração oficial dos tributos pelo responsável pela escrituração.</li>
+<li>Não corrige a nota: a correção é feita pelo fornecedor que a emitiu.</li>
+<li>Não garante resultado: os valores de economia são estimativas calculadas sobre as notas do período analisado.</li></ul></div>
+<p class="guia"><b>Como ler o restante:</b> item 1, o que foi encontrado nas notas · item 2, os erros e quanto custam · item 3, a comparação com contratar um analista · item 4, todas as economias · item 5, como funciona no dia a dia · item 6, o investimento · item 7, as premissas e ressalvas · item 8, o aceite.</p>
+</div>
+
 <p class="txt">A partir de 2027 a CBS substitui o PIS e a Cofins. O crédito de cada compra passa a depender de uma coisa só: <b>a nota do fornecedor vir certa</b>. Se o fornecedor erra o grupo IBS/CBS, a classificação, a base ou a alíquota, o crédito some ou vira risco de glosa. Quem paga é o comprador, não o fornecedor.</p>
 <p class="txt">Antes de fazer esta proposta, rodamos o nosso módulo nas notas que <b>${esc(meta.clienteNome)} já recebeu</b> de ${dataBR(a.periodo.de)} a ${dataBR(a.periodo.ate)}. Todos os números abaixo saem dessas notas.</p>
 
@@ -363,7 +385,7 @@ ${c.observacoes ? `<div class="destaque"><b>Condições:</b> ${esc(c.observacoes
 <b>Base dos números:</b> NF-e de entrada captadas nos CNPJs da proposta de ${dataBR(a.periodo.de)}${a.periodo.de === "2026-08-03" ? " (início da obrigação de informar o IBS/CBS na NF-e)" : ""} a ${dataBR(a.periodo.ate)}, auditadas pelo módulo de Reforma Tributária da Simples Contábeis. Foram excluídas as notas canceladas e as transferências entre estabelecimentos do próprio grupo. O "crédito 2027 em jogo" é a diferença entre o crédito que as compras dariam se viessem corretas de fornecedor do regime regular e o crédito efetivamente documentado. Ele é projetado com a CBS de 2027 estimada (a alíquota ainda depende de resolução do Senado, LC 214/2025, art. 347) e anualizado linearmente a partir de ${String(a.periodo.meses).replace(".", ",")} meses. Compras sazonais podem fazer o valor anual real ser maior ou menor.<br>
 <b>Custo do analista:</b> salário de mercado da região e encargos do Lucro Presumido. A dedicação considerada é de ${c.dedicacaoPct}% de um profissional, conforme o volume de notas. Não inclui recrutamento, treinamento e rotatividade.<br>
 <b>Economias não quantificadas:</b> são economias reais, mas dependem de fiscalização, do comportamento dos fornecedores e de regulamentação ainda em curso. Por isso não entram na soma.<br>
-Esta proposta não é garantia de resultado nem parecer jurídico. A recuperação efetiva de cada crédito depende da correção pelo fornecedor e da escrituração regular.
+<b>Ferramenta de apoio:</b> a auditoria, os painéis, os relatórios e os cálculos do sistema são gerados de forma automática, a partir das notas fiscais captadas e das tabelas e serviços oficiais disponíveis na data da consulta. São instrumento de apoio à conferência e <b>não dispensam a verificação direta nos sistemas da Receita Federal do Brasil, do Comitê Gestor do IBS e da Secretaria de Fazenda</b>, nem a apuração oficial dos tributos e a análise do profissional responsável pela escrituração. Em caso de divergência, prevalece a informação oficial do órgão competente.<br>Esta proposta não é garantia de resultado nem parecer jurídico. A recuperação efetiva de cada crédito depende da correção pelo fornecedor e da escrituração regular.
 </div>
 <div class="aceite">
 <h2>8. Aceite da proposta</h2>
@@ -426,6 +448,17 @@ tr.tot td { background: #f3eed9; font-weight: 700; } .num { text-align: right; w
 .preco tr.cab td { font-size:8.4px; text-transform:uppercase; letter-spacing:.04em; color:#6b5410; border-bottom:1.5px solid #c9a227; }
 .preco tr.total td { font-size:12px; font-weight:800; border-bottom:none; border-top:2px solid #c9a227; padding-top:7px; }
 .ok { color:#1f6e43; font-weight:700; } .no { color:#9c3a24; font-weight:700; }
+.resumo { break-after: page; }
+.resumo .tit { font-size: 13px; font-weight: 800; color: #2f3b42; margin: 2px 0 2px; }
+.resumo .lead { font-size: 9.6px; color: #52616a; margin: 0 0 9px; text-align: justify; }
+.resumo .bl { border: 1px solid #dde3e6; border-left: 4px solid #c9a227; background: rgba(255,255,255,.96); padding: 8px 11px; margin: 0 0 7px; break-inside: avoid; }
+.resumo .bl b.q { display: block; font-size: 8.4px; letter-spacing: .1em; text-transform: uppercase; color: #6b5410; margin-bottom: 3px; }
+.resumo .bl p { margin: 0; font-size: 10px; text-align: justify; } .resumo .bl ul { margin: 2px 0 0 15px; padding: 0; font-size: 10px; } .resumo .bl li { margin: 2px 0; }
+.resumo .num3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 0 0 7px; }
+.resumo .num3 > div { border: 1px solid #dde3e6; border-top: 3px solid #2f3b42; background: rgba(255,255,255,.96); padding: 7px 9px; }
+.resumo .num3 .r { font-size: 7.8px; letter-spacing: .08em; text-transform: uppercase; color: #6b7880; } .resumo .num3 .v { font-size: 15px; font-weight: 800; color: #2f3b42; margin: 2px 0 1px; } .resumo .num3 .d { font-size: 8.4px; color: #52616a; }
+.resumo .bl.aviso { border-left-color: #2f3b42; background: #f0f4f6; }
+.resumo .guia { font-size: 8.8px; color: #52616a; margin-top: 6px; text-align: justify; }
 </style></head><body>${bg}<table class="layout"><thead><tr><td class="espaco-topo"></td></tr></thead><tfoot><tr><td class="espaco-rodape"></td></tr></tfoot><tbody><tr><td class="corpo">${corpo}</td></tr></tbody></table></body></html>`;
 }
 
