@@ -20366,6 +20366,79 @@ app.post("/api/integracontador/empresas/:id/buscar", blockCliente, requirePermis
   });
   res.json({ ok: true, buscaIniciada: true });
 });
+// Botão "Consultar declaração do mês" na tela da empresa (pedido 2026-12-02): consulta na Receita só a
+// Declaração do Simples (PGDAS-D) de UMA competência — 1 chamada paga (CONSDECLARACAO13 por período),
+// em vez da busca completa da empresa (DAS, DCTF-Web, parcelamento, Situação Fiscal, Caixa Postal).
+// Síncrona: é uma chamada só e rápida. Grava a declaração (sem duplicar) e a situação do DAS do mês.
+const integraContadorDeclMesUltima = new Map<string, number>();
+app.post("/api/integracontador/empresas/:id/consultar-declaracao", blockCliente, requirePermissao("integracontador", "postar"), async (req, res) => {
+  const user = (req as any).user;
+  const empId = Number(req.params.id);
+  if (!podeAcessarEmpresa(user, empId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const cfg = getIntegraContadorConfig(user.escritorioId);
+  if (!cfg.ativo) return res.status(400).json({ error: "Configure e ative o Integra Contador em Configurações antes de consultar." });
+  const empConfig = getIntegraContadorEmpresaConfig(empId);
+  if (!empConfig.optante_simples_nacional) return res.status(400).json({ error: "Esta empresa não está marcada como optante do Simples Nacional." });
+  // Aceita "2026-10" (campo de mês), "10/2026" ou "202610".
+  const bruto = String(req.body?.periodo || "").trim();
+  const m = bruto.match(/^(\d{4})-(\d{2})$/) || bruto.match(/^(\d{2})\/(\d{4})$/) || bruto.match(/^(\d{4})(\d{2})$/);
+  if (!m) return res.status(400).json({ error: "Informe o mês da competência (ex.: 10/2026)." });
+  const [ano, mes] = bruto.includes("/") ? [m[2], m[1]] : [m[1], m[2]];
+  const periodo = `${ano}${mes}`;
+  const hoje = new Date();
+  const atual = `${hoje.getFullYear()}${String(hoje.getMonth() + 1).padStart(2, "0")}`;
+  if (Number(mes) < 1 || Number(mes) > 12 || Number(ano) < 2018) return res.status(400).json({ error: "Competência inválida — o PGDAS-D começa em 01/2018." });
+  if (periodo >= atual) return res.status(400).json({ error: "A declaração só existe depois que o mês fecha — escolha um mês anterior ao atual." });
+  if (integraContadorBuscasEmAndamento.has(empId)) return res.status(409).json({ error: "Já existe uma busca em andamento pra esta empresa — espere ela terminar." });
+  const chaveCooldown = `${empId}:${periodo}`;
+  const ultima = integraContadorDeclMesUltima.get(chaveCooldown);
+  if (ultima && Date.now() - ultima < 2 * 60_000) return res.status(429).json({ error: "Esse mês já foi consultado há pouco — espere 2 minutos (cada consulta é uma chamada paga)." });
+  const empresa = sqlite.prepare(`SELECT cnpj FROM empresas WHERE id = ?`).get(empId) as any;
+  if (!empresa?.cnpj) return res.status(400).json({ error: "Empresa sem CNPJ." });
+  integraContadorDeclMesUltima.set(chaveCooldown, Date.now());
+  integraContadorBuscasEmAndamento.add(empId);
+  try {
+    let token = await obterTokenIntegraContador(cfg);
+    let decls: integracontador.DeclaracaoSimplesNacional[];
+    try {
+      decls = await integracontador.consultarDeclaracaoDoPeriodo(token, cfg.cnpj, empresa.cnpj, periodo);
+    } catch (e: any) {
+      if (e.message !== "TOKEN_EXPIRADO") throw e;
+      integraContadorTokens.delete(cfg.escritorio_id);
+      token = await obterTokenIntegraContador(cfg);
+      decls = await integracontador.consultarDeclaracaoDoPeriodo(token, cfg.cnpj, empresa.cnpj, periodo);
+    }
+    decls = decls.filter((d) => d.periodoApuracao === periodo);
+    const existe = sqlite.prepare(`SELECT 1 FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' AND periodo_apuracao = ? AND numero_documento = ?`);
+    const inserir = sqlite.prepare(`INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, numero_documento, detalhes_json) VALUES (?, ?, 'declaracao', ?, ?, ?)`);
+    let novos = 0;
+    for (const d of decls) {
+      if (existe.get(empId, d.periodoApuracao, d.numeroDeclaracao)) continue;
+      inserir.run(empId, empConfig.escritorio_id, d.periodoApuracao, d.numeroDeclaracao, JSON.stringify(d));
+      novos++;
+    }
+    if (decls.length) {
+      dasSituacaoGravar(empId, empConfig.escritorio_id, decls);
+      icDespausar(empId, "declaracao");
+      // Se era a competência que o monitoramento de atraso esperava, o aviso deixa de valer.
+      const mesAnterior = new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1);
+      const esperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
+      if (periodo >= esperada) sqlite.prepare(`UPDATE integracontador_empresa_config SET alerta_declaracao = NULL WHERE empresa_id = ?`).run(empId);
+    }
+    res.json({
+      periodo,
+      encontrada: decls.length > 0,
+      novos,
+      declaracoes: decls.map((d) => ({ numero: d.numeroDeclaracao, dataTransmissao: d.dataTransmissao, dasPago: d.dasPago })),
+    });
+  } catch (e: any) {
+    console.error(`[Integra Contador] declaração ${periodo} da empresa ${empId} falhou:`, e.message);
+    if (icEhAcessoNegado(e.message)) icPausar(empId, "declaracao", e.message, { dias: IC_PAUSA_PROCURACAO_DIAS });
+    res.status(502).json({ error: icEhAcessoNegado(e.message) ? "A Receita recusou: o escritório não tem procuração desta empresa para o Simples Nacional (PGDAS-D)." : e.message });
+  } finally {
+    integraContadorBuscasEmAndamento.delete(empId);
+  }
+});
 // Botão "Buscar só DCTF-Web" na tela da empresa: dispara só a geração do DARF da DCTF-Web (pula
 // declaração/DAS, parcelamento, Situação Fiscal e Caixa Postal) — pra quando o contador quer só essa
 // guia na hora, sem esperar/pagar o resto da busca completa. Mesma trava de concorrência e cooldown

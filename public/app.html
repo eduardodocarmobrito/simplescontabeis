@@ -7488,6 +7488,42 @@ async function renderEnvioSolicitacoes(){
   desenha('');
   document.getElementById('envioSolicFiltro').addEventListener('input', e=>desenha(e.target.value));
 }
+// "Consultar declaração agora" (Integra Contador › empresa › Documentos): pergunta o mês e consulta na
+// Receita só a Declaração do Simples daquela competência — 1 chamada paga, sem a busca completa.
+function icConsultarDeclaracaoMesModal(empresaId, empresaNome, onDone){
+  const h = new Date(); const ant = new Date(h.getFullYear(), h.getMonth()-1, 1);
+  const padrao = `${ant.getFullYear()}-${String(ant.getMonth()+1).padStart(2,'0')}`;
+  openModal(`
+    <h3>Consultar Declaração do Simples</h3>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">${esc(empresaNome)} — consulta na Receita só a declaração (PGDAS-D) do mês escolhido. É uma chamada paga ao SERPRO; a busca completa da empresa não é feita.</p>
+    <div class="field" style="max-width:220px;"><label for="icDeclMes">Mês da competência</label><input type="month" id="icDeclMes" value="${padrao}" max="${padrao}" min="2018-01"></div>
+    <div id="icDeclMesRes" style="margin-top:8px; font-size:13px;"></div>
+    <div class="modal-actions">
+      <button class="btn" id="icDeclMesFechar">Cancelar</button>
+      <button class="btn primary" id="icDeclMesOk">Consultar</button>
+    </div>
+  `);
+  const btnFechar = document.getElementById('icDeclMesFechar'), btnOk = document.getElementById('icDeclMesOk'), res = document.getElementById('icDeclMesRes');
+  btnFechar.addEventListener('click', closeModal);
+  btnOk.addEventListener('click', async ()=>{
+    const v = document.getElementById('icDeclMes').value;
+    if(!/^\d{4}-\d{2}$/.test(v)){ res.innerHTML = `<span style="color:var(--debit);">Escolha o mês.</span>`; return; }
+    const rot = v.slice(5,7)+'/'+v.slice(0,4);
+    btnOk.disabled = true; btnOk.textContent = 'Consultando na Receita…'; res.innerHTML = '';
+    try{
+      const r = await api('/integracontador/empresas/'+empresaId+'/consultar-declaracao', { method:'POST', body:{ periodo:v } });
+      if(!r.encontrada){
+        res.innerHTML = `<span style="color:#d08a1b;">⚠ Nenhuma declaração de ${rot} transmitida na Receita.</span>`;
+      } else {
+        res.innerHTML = r.declaracoes.map(d=>`✔ Declaração de ${rot}: nº <b>${esc(d.numero||'—')}</b>${d.dataTransmissao?` · transmitida em ${esc(fmtDataReceita(String(d.dataTransmissao).slice(0,8)))}`:''}${d.dasPago===true?' · DAS pago':d.dasPago===false?' · DAS ainda não pago':''}`).join('<br>')
+          + `<div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">${r.novos?`${r.novos} declaração(ões) nova(s) adicionada(s) aos documentos.`:'Já estava nos documentos.'}</div>`;
+        if(onDone) onDone();
+      }
+      btnFechar.textContent = 'Fechar';
+    }catch(e){ res.innerHTML = `<span style="color:var(--debit);">${esc(e.message)}</span>`; }
+    finally{ btnOk.disabled = false; btnOk.textContent = 'Consultar'; }
+  });
+}
 // Vincula um parcelamento JÁ CONCEDIDO na Receita — a Receita não deixa simular nem aderir a um
 // parcelamento novo por API, só consultar o que já existe (a negociação continua sendo feita pelo
 // escritório no e-CAC, fora do sistema). "periodoSolicitacaoId" é opcional: quando vem de uma
@@ -14194,8 +14230,11 @@ async function pageIntegraContador(deepLinkEmpresaId){
         <div id="icParcBody"><div class="empty-state">Carregando…</div></div>
       </div>` : ''}
       <div class="card">
-        <h3>Documentos</h3>
-        <div class="field" style="max-width:360px; margin-bottom:10px;"><input type="search" id="icDocBusca" placeholder="Pesquisar por tipo ou competência (ex.: 07/2026)…" autocomplete="off" value="${esc(icDocBusca)}"></div>
+        <div class="row" style="justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+          <h3 style="margin:0;">Documentos</h3>
+          ${podePostar && emp?.optanteSimplesNacional ? `<button class="btn small" id="btnIcConsultarDeclMes" title="Consulta na Receita só a Declaração do Simples (PGDAS-D) do mês escolhido — uma chamada só, sem a busca completa da empresa.">Consultar declaração agora</button>` : ''}
+        </div>
+        <div class="field" style="max-width:360px; margin:10px 0;"><input type="search" id="icDocBusca" placeholder="Pesquisar por tipo ou competência (ex.: 07/2026)…" autocomplete="off" value="${esc(icDocBusca)}"></div>
         <div class="card" style="padding:0; overflow-x:auto;">
           <table class="data-table">
             <thead><tr><th>Tipo</th><th>Período</th><th>Número</th><th>Vencimento</th><th>Recebido em</th><th></th></tr></thead>
@@ -14349,6 +14388,8 @@ async function pageIntegraContador(deepLinkEmpresaId){
       }catch(e){ toast(e.message,'err'); }
       finally{ btn.disabled = false; btn.textContent = 'Buscar agora'; }
     });
+
+    if(podePostar) document.getElementById('btnIcConsultarDeclMes')?.addEventListener('click', ()=>icConsultarDeclaracaoMesModal(empresaId, emp?emp.nome:'Empresa', ()=>{ if(document.getElementById('icDocBody')) carregarIcDocumentos(); }));
 
     function renderIcDocumentos(){
       const tbody = document.getElementById('icDocBody');

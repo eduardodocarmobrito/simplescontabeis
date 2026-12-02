@@ -331,7 +331,29 @@ export async function consultarDeclaracoesPorAno(token: TokenIntegraContador, co
     versaoSistema: "1.0",
     dados: { anoCalendario: String(ano) },
   });
-  const periodos = Array.isArray(r.dados?.periodos) ? r.dados.periodos : [];
+  return extrairDeclaracoes(Array.isArray(r.dados?.periodos) ? r.dados.periodos : []);
+}
+// Consulta de UM mês só (CONSDECLARACAO13 com periodoApuracao em vez de anoCalendario — os dois são
+// excludentes). Botão "Consultar declaração do mês" da tela da empresa (pedido 2026-12-02): evita a busca
+// completa da empresa quando só se quer conferir uma competência. A resposta por período vem em
+// dados.periodo (um objeto só), não em dados.periodos[] como a consulta por ano.
+export async function consultarDeclaracaoDoPeriodo(token: TokenIntegraContador, contratanteCnpj: string, cnpjEmpresa: string, periodoApuracao: string): Promise<DeclaracaoSimplesNacional[]> {
+  const r = await chamarServico(token, {
+    base: "Consultar",
+    contratanteCnpj,
+    contribuinteDocumento: cnpjEmpresa,
+    idSistema: "PGDASD",
+    idServico: "CONSDECLARACAO13",
+    versaoSistema: "1.0",
+    dados: { periodoApuracao: String(periodoApuracao) },
+  });
+  const d = r.dados || {};
+  const lista = Array.isArray(d.periodos) ? d.periodos : d.periodo ? (Array.isArray(d.periodo) ? d.periodo : [d.periodo]) : [];
+  // Diagnóstico do 1º uso real: se a Receita devolver outro formato, fica registrado quais campos vieram.
+  if (!lista.length) console.log(`[Integra Contador] CONSDECLARACAO13 por período ${periodoApuracao}: nenhum período na resposta (campos: ${Object.keys(d).join(", ") || "nenhum"})`);
+  return extrairDeclaracoes(lista.map((p: any) => ({ ...p, periodoApuracao: p?.periodoApuracao ?? periodoApuracao })));
+}
+function extrairDeclaracoes(periodos: any[]): DeclaracaoSimplesNacional[] {
   const resultado: DeclaracaoSimplesNacional[] = [];
   for (const p of periodos) {
     const operacoes = Array.isArray(p.operacoes) ? p.operacoes : [];
