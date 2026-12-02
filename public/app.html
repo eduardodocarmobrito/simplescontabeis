@@ -18905,7 +18905,7 @@ async function renderPropostaEditor(id){
       <div style="font-size:13px; color:var(--ink-soft); margin-bottom:12px;">O contrato sai pelo modelo "Licença de Uso – Reforma Tributária e Busca de XML", em nome de <b>${esc(a.empresas[0].nome)}</b>, com os ${t.cnpjs} CNPJ(s) no Anexo I, mensalidade de <b>${propBRL(v.mensal)}</b> e implantação de <b>${v.implantacaoFinal?propBRL(v.implantacaoFinal):'R$ 0,00 (isenta)'}</b>. Depois é só conferir as testemunhas e mandar para assinatura.</div>
       ${propAssinadaCampoHtml(P, 'ppArqAssinada')}
       <div class="field" style="max-width:220px;"><label>Dia do vencimento da mensalidade</label><input type="text" id="ppDiaVenc" value="10"></div>
-      <div class="modal-actions"><button class="btn" id="ppAprCancel">Cancelar</button><button class="btn primary" id="ppAprOk">Gerar proposta assinada e contrato</button></div>
+      <div class="modal-actions"><button class="btn" id="ppAprCancel">Cancelar</button><button class="btn primary" id="ppAprOk">Anexar e gerar o contrato</button></div>
     `);
     document.getElementById('ppAprCancel').addEventListener('click', closeModal);
     document.getElementById('ppAprOk').addEventListener('click', async (ev)=>{
@@ -19189,7 +19189,7 @@ async function renderPropostaEscritorio(id){
         <div class="field" style="flex:1; min-width:200px;"><label>Nome do administrador</label><input type="text" id="peAdmNome" value="${esc(cfg.escritorio.responsavel || '')}"></div>
         <div class="field" style="flex:1; min-width:200px;"><label>E-mail de login do administrador</label><input type="text" id="peAdmEmail" value="${esc(cfg.escritorio.email || '')}"></div>
       </div>` : ''}
-      <div class="modal-actions"><button class="btn" id="peAprCancel">Cancelar</button><button class="btn primary" id="peAprOk">Gerar proposta assinada e contrato</button></div>
+      <div class="modal-actions"><button class="btn" id="peAprCancel">Cancelar</button><button class="btn primary" id="peAprOk">Anexar e gerar o contrato</button></div>
     `);
     setupComboSelect('peEmpCombo', empresas.map(x=>({id:x.id, label:empresaComboLabel(x)})), ()=>{});
     if(jaCadastrada){ document.querySelector('#peEmpCombo .combo-value').value = jaCadastrada.id; document.querySelector('#peEmpCombo .combo-input').value = jaCadastrada.nome; }
