@@ -90,6 +90,11 @@
   .msel-opt:hover{background:var(--paper);}
   .msel-opt input{width:auto; flex:none;}
   .msel-valores{margin-top:8px; display:flex; flex-direction:column; gap:6px;}
+  .msel-linha{display:grid; grid-template-columns:minmax(240px,440px) minmax(240px,340px); gap:6px 24px; align-items:start;}
+  .msel-linha .msel{grid-column:1; grid-row:1;}
+  .msel-linha .msel-valores{grid-column:2; grid-row:1 / span 2; margin-top:0;}
+  .msel-linha .msel-dica{grid-column:1; grid-row:2; font-size:11px; color:var(--ink-soft);}
+  @media (max-width:720px){ .msel-linha{grid-template-columns:1fr;} .msel-linha .msel-valores, .msel-linha .msel-dica{grid-column:1; grid-row:auto;} }
   .msel-valor-row{display:flex; align-items:center; gap:8px;}
   .msel-valor-row .nome{flex:1; font-size:13px; min-width:0; overflow:hidden; text-overflow:ellipsis;}
   .msel-valor-row .rs{font-size:12px; color:var(--ink-soft);}
@@ -19434,14 +19439,18 @@ function campoFieldHtml(f, dados, comAjuda, catalogoServicos){
   // Campo de serviços vira MULTIESCOLHA quando há catálogo cadastrado — senão cai no input de texto
   // normal (não trava o preenchimento se o escritório ainda não montou a lista).
   if(campoEhServicos(f.chave) && catalogoServicos && catalogoServicos.length){
-    return `<div class="field"><label>${esc(f.rotulo)}${ajuda}</label>
+    // Linha inteira e por último no quadro: o campo cresce (chips + um valor por serviço) e, dividindo a
+    // linha com os outros, empurrava cada um pra uma altura diferente.
+    return `<div class="field campo-servicos" style="grid-column:1 / -1; order:1;"><label>${esc(f.rotulo)}${ajuda}</label>
       <input type="hidden" class="drwCampo" data-chave="${esc(f.chave)}" value="${esc(dados[f.chave]||'')}">
-      <div class="msel" data-grupo="${esc(f.chave)}">
-        <div class="msel-box" tabindex="0"><div class="msel-chips"></div><span class="msel-caret">▾</span></div>
-        <div class="msel-drop"><input class="msel-busca" placeholder="Buscar serviço…" autocomplete="off"><div class="msel-opts"></div></div>
+      <div class="msel-linha">
+        <div class="msel" data-grupo="${esc(f.chave)}">
+          <div class="msel-box" tabindex="0"><div class="msel-chips"></div><span class="msel-caret">▾</span></div>
+          <div class="msel-drop"><input class="msel-busca" placeholder="Buscar serviço…" autocomplete="off"><div class="msel-opts"></div></div>
+        </div>
+        <div class="msel-valores"></div>
+        <div class="msel-dica">Selecione os serviços contratados. Com 2 ou mais, informe o valor (R$) de cada um — saem discriminados no contrato e o honorário total vira a soma deles automaticamente.</div>
       </div>
-      <div class="msel-valores"></div>
-      <div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Selecione os serviços contratados. Com 2 ou mais, informe o valor (R$) de cada um — saem discriminados no contrato e o honorário total vira a soma deles automaticamente.</div>
     </div>`;
   }
   const largo = f.chave==='cliente_nome' ? ' style="grid-column:1 / -1;"' : '';
