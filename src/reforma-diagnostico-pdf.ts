@@ -16,6 +16,7 @@ const COR: Record<string, string> = { sn_dentro: "#eb6834", sn_fora: "#1baf7a", 
 export const FUNDAMENTACAO_DIAGNOSTICO = [
   "Emenda Constitucional nº 132/2023 — Reforma Tributária do consumo (IBS e CBS) e transição 2026–2033 (ADCT).",
   "Lei Complementar nº 214/2025 (com alterações da LC nº 227/2026) — IBS/CBS: não cumulatividade e crédito amplo (art. 47), vedação de crédito para uso e consumo pessoal (art. 57), reduções de 30% e 60% (arts. 127 e seguintes), alíquotas de transição (arts. 343 a 348), opção do Simples Nacional pelo regime regular (art. 41, §3º).",
+  "Decreto nº 12.955/2026 (regulamento da CBS), com as alterações do Decreto nº 13.194, de 02/12/2026 — o optante do Simples Nacional que estiver no regime regular e receber ressarcimento de crédito de IBS ou CBS não pode retirar-se dele no mesmo ano-calendário nem no seguinte (art. 41, §5º).",
   "Lei Complementar nº 123/2006 — Simples Nacional: Anexos I a V, alíquota efetiva (art. 18, §1º-A), Fator R (art. 18, §§5º-J e 5º-M), sublimite de ICMS/ISS (art. 13-A).",
   "Resolução CGSN nº 140/2018, com a Resolução CGSN nº 190/2026 (art. 22-A — IBS/CBS pelo regime regular pelo optante) e a Resolução CGSN nº 194/2026 (prazos de opção).",
   "Lei nº 9.249/1995, arts. 15 e 20 — presunção do Lucro Presumido; Lei Complementar nº 224/2025 — acréscimo de 10% na presunção sobre a receita acima de R$ 5 milhões (questionado no STF).",

@@ -736,11 +736,25 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         aprov -= vedado;
       }
     }
+    // Doação recebida com CBS destacada: o destaque não gera crédito para quem recebe (Decreto 12.955/2026,
+    // art. 6º, §6º, incluído pelo Decreto 13.194, de 02/12/2026). Vale para a CBS — o decreto regulamenta só
+    // ela; o IBS destacado segue como estava até o CGIBS editar regra equivalente.
+    let cbsDoacaoSemCredito = 0;
+    const ehDoacao = /DOAC(AO|OES)/.test(nota.natOp.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase());
+    if (nota.visao !== "emitente" && ehDoacao && aprov > 0 && regime !== "sn_dentro" && (it.cbs?.v || 0) > 0 && !(cls && cls.creditoAdquirenteCbs === false)) {
+      cbsDoacaoSemCredito = Math.min(aprov, it.cbs?.v || 0);
+      add({ regra: "DOACAO_SEM_CREDITO", severidade: "info", nItem: it.nItem, produto: it.xProd, ncm: it.ncm, cfop: it.cfop,
+        titulo: "Doação com CBS destacada não gera crédito",
+        detalhe: `${ident}: a nota é de doação e veio com CBS destacada. O destaque não dá crédito a quem recebe a doação (regulamento da CBS, Decreto 12.955/2026, art. 6º, §6º, incluído pelo Decreto 13.194/2026).`,
+        evidencia: `natureza da operação "${nota.natOp}" · CBS destacada R$ ${fmt(cbsDoacaoSemCredito)}`,
+        recomendacao: "Não tomar crédito da CBS desta nota.", valor: cbsDoacaoSemCredito });
+      aprov -= cbsDoacaoSemCredito;
+    }
     if (altaNoItem && aprov > 0) cred.risco += aprov;
     else cred.aproveitavel += aprov;
     // Parcela só de CBS do mesmo crédito: o RAD (DARF na Receita) recolhe a CBS da nota, não o IBS — a aba RAD
     // mostrava IBS+CBS com rótulo de CBS (reavaliação do módulo, 2026-11-30).
-    const cbsItem = aprov > 0 ? Math.min(aprov, regime === "sn_dentro" && it.sn ? it.sn.vCBSSN : cls && cls.creditoAdquirenteCbs === false ? 0 : it.cbs?.v || 0) : 0;
+    const cbsItem = aprov > 0 ? Math.min(aprov, regime === "sn_dentro" && it.sn ? it.sn.vCBSSN : cbsDoacaoSemCredito > 0 || (cls && cls.creditoAdquirenteCbs === false) ? 0 : it.cbs?.v || 0) : 0;
     if (altaNoItem && aprov > 0) cred.cbsRisco += cbsItem;
     else cred.cbsAproveitavel += cbsItem;
     cred.aproveitavel2027 += aprov27;
