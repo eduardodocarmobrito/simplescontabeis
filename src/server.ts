@@ -29011,7 +29011,10 @@ app.get("/api/contratos", blockCliente, requirePermissao("contratos", "visualiza
   // Situação da assinatura na lista: quantos signatários faltam (detalhe gravado a cada evento do Autentique).
   const items = (sqlite.prepare(sql).all(...params) as any[]).map(({ _assinaturas, ...c }) => {
     let total = 0, assinados = 0;
-    try { const l = JSON.parse(_assinaturas || "[]"); if (Array.isArray(l)) { total = l.length; assinados = l.filter((x: any) => x?.assinadoEm).length; } } catch { /* sem detalhe */ }
+    // Só signatários de verdade (com ação): a Autentique inclui sozinha, em todo documento, a linha da conta
+    // dona do token, sem ação — a tela do contrato já a escondia, mas a lista contava ("Falta assinar (2)"
+    // com só 1 faltando, achado 2026-12-03).
+    try { const l = JSON.parse(_assinaturas || "[]"); if (Array.isArray(l)) { const reais = l.filter((x: any) => x?.acao); total = reais.length; assinados = reais.filter((x: any) => x?.assinadoEm).length; } } catch { /* sem detalhe */ }
     return { ...c, assinaturasTotal: total, assinaturasFaltam: Math.max(0, total - assinados) };
   });
   res.json({ items });
