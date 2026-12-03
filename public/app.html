@@ -12959,7 +12959,7 @@ async function pageNfeBusca(){
     // caem em "Não Configuradas", mesmo que tenham nota antiga de um certificado já removido.
     const idsConfigurados = new Set(configs.map(c=>c.empresaId));
     const idsExtrato = new Set(((NFE_EXTRATO&&NFE_EXTRATO.empresas)||[]).filter(x=>x.ativo).map(x=>x.empresaId));
-    idsExtrato.forEach(id=>idsConfigurados.add(id));
+    idsExtrato.forEach(id=>{ if(empresas.some(e=>e.id===id)) idsConfigurados.add(id); }); // só as que este usuário enxerga
     // Busca própria ligada por empresa (ativo=1). Quem está no Extrato NFE também está "coletando".
     const buscaPropriaAtiva = new Map(configs.map(c=>[c.empresaId, !!c.ativo]));
     const configuradas = [...idsConfigurados].map(id=>{

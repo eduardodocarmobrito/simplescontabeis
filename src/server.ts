@@ -12722,13 +12722,17 @@ app.get("/api/nfe/extratonfe", blockCliente, requirePermissao("nfe-busca", "visu
   const c = sqlite.prepare(`SELECT * FROM extratonfe_config WHERE escritorio_id = ?`).get(user.escritorioId) as any;
   let final: string | null = null;
   if (c?.api_key_cifrada) { try { const k = nfse.decifrarTexto(c.api_key_cifrada); final = k.slice(0, 7) + "…" + k.slice(-4); } catch {} }
-  const empresas = sqlite
+  const todasExtrato = sqlite
     .prepare(
       `SELECT x.empresa_id as empresaId, e.nome, e.cnpj, x.ativo, x.presente_no_extrato as presenteNoExtrato, x.vinculada_em as vinculadaEm,
               x.alterado_por as alteradoPor, x.notas_importadas as notasImportadas, x.ultima_nota_em as ultimaNotaEm
        FROM extratonfe_empresas x JOIN empresas e ON e.id = x.empresa_id WHERE x.escritorio_id = ? ORDER BY e.nome`
     )
-    .all(user.escritorioId);
+    .all(user.escritorioId) as any[];
+  // Colaborador só enxerga as empresas da própria carteira — sem este filtro, as do Extrato NFE que não
+  // são dele apareciam na Busca de XML como "(empresa removida)".
+  const visiveisExtrato = new Set(empresasVisiveis(user));
+  const empresas = todasExtrato.filter((x) => visiveisExtrato.has(x.empresaId));
   let ultimoResultado = null;
   try { ultimoResultado = c?.ultimo_resultado ? JSON.parse(c.ultimo_resultado) : null; } catch {}
   res.json({
