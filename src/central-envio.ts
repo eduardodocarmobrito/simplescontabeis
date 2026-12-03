@@ -39,6 +39,8 @@ type Deps = {
 };
 
 const norm = (s: string) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toUpperCase();
+// Só letras e números, sem acento: compara textos que diferem em espaçamento ou pontuação.
+const compacto = (s: string) => norm(s).replace(/[^A-Z0-9]/g, "");
 const nomeArquivoSeguro = (s: string) => String(s || "documento").replace(/[\\/:*?"<>|\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
 
 // ---------------------------------------------------------------- Google Drive (conta de serviço, somente leitura)
@@ -98,6 +100,12 @@ export function extrairColaboradorECpf(texto: string, ehEmpresa: (nomeNormalizad
   const contratoExp = new RegExp("EMPREGADORA\\s+e\\s+" + NOME_VALOR + "\\s+portador", "i").exec(texto);
   if (contratoExp) guardar(contratoExp[1]);
   // Campo numerado "11 Nome" ou o do Contrato de Experiência achado: é ele — não mistura com o resto do texto.
+  if (achados.size) { const n = [...achados.values()]; return { colaborador: n.length > 1 ? "Vários" : n[0], cpf: n.length > 1 ? null : cpf }; }
+  // 1b) Rótulo no MEIO da linha, com pontilhado ("NOTIFICACAO:Nome do Empregado......:   FULANO") e o
+  //     vocativo do Aviso de Férias ("Sra.: FULANO DE TAL").
+  for (const m of texto.matchAll(/(?:Nome\s+do\s+(?:Empregado|Funcion[áa]rio|Colaborador|Trabalhador)[.\s]*[:\-–]|\bSr(?:a|\(a\))?\.?\s*:)[ \t]*([^\n\r]+)/gi)) {
+    guardar(m[1].replace(/\d.*$/, "").replace(/\s{2,}.*/, "").trim());
+  }
   if (achados.size) { const n = [...achados.values()]; return { colaborador: n.length > 1 ? "Vários" : n[0], cpf: n.length > 1 ? null : cpf }; }
   // 2) Rótulo no começo da linha: "Nome do Funcionário: FULANO", "Nome do empregado", "Empregado", "Colaborador"…
   const linhas = texto.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -423,6 +431,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     try { texto = (await d.pdfParse(buf)).text || ""; } catch { /* PDF de imagem/protegido: cai em "sem tipo" */ }
     const tipos = db.prepare(`SELECT * FROM central_envio_tipos WHERE escritorio_id = ? AND ativo = 1 AND (setor = ? OR setor = 'crm') ORDER BY (setor = ?) DESC, ordem, id`).all(escId, setor, setor) as any[];
     const tn = norm(texto);
+    const tnCompacto = compacto(texto);
     // Entre os tipos que batem, vence o mais ESPECÍFICO (maior soma do tamanho das palavras-chave
     // que realmente aparecem no texto), não o primeiro cadastrado — senão um tipo genérico (ex.:
     // "Adiantamento de Salário"/"ADIANTAMENTO") sempre vencia um tipo mais específico criado depois
@@ -432,7 +441,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     for (const t of tipos) {
       const ps: string[] = JSON.parse(t.palavras_json || "[]").map(norm).filter(Boolean);
       if (!ps.length) continue;
-      const casadas = ps.filter((p) => tn.includes(p));
+      // Também compara sem espaços nem pontuação: há modelos com o título de letras espaçadas
+      // ("R E C I B O   D E   F E R I A S"), que nunca batiam com a palavra-chave "RECIBO DE FÉRIAS".
+      const casadas = ps.filter((p) => tn.includes(p) || (compacto(p).length >= 8 && tnCompacto.includes(compacto(p))));
       const bateu = t.exige_todas ? casadas.length === ps.length : casadas.length > 0;
       if (!bateu) continue;
       const score = casadas.reduce((s, p) => s + p.length, 0);
@@ -446,6 +457,16 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
       for (const e of db.prepare(`SELECT id, nome FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escId) as any[]) {
         const n = norm(e.nome).replace(/\s+/g, " ").trim();
         if (n.length >= 8 && flat.includes(n) && (!melhor || n.length > melhor.len)) melhor = { id: e.id, nome: e.nome, len: n.length };
+      }
+      // Mesmo nome escrito com outra pontuação/espaçamento ("M.I.S. CARNEIRO" no PDF, "M I S CARNEIRO" no
+      // cadastro): compara só letras e números. Sem as siglas societárias, que muitos modelos omitem.
+      if (!melhor) {
+        const flatC = compacto(texto);
+        const semSigla = (v: string) => norm(v).replace(/\b(LTDA|EIRELI|ME|EPP|S\/?A|SS|MEI)\b\.?/g, " ");
+        for (const e of db.prepare(`SELECT id, nome FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escId) as any[]) {
+          const n = compacto(semSigla(e.nome));
+          if (n.length >= 9 && flatC.includes(n) && (!melhor || n.length > melhor.len)) melhor = { id: e.id, nome: e.nome, len: n.length };
+        }
       }
       if (melhor) empresa = { id: melhor.id, nome: melhor.nome };
     }
