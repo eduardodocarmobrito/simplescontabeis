@@ -12595,7 +12595,10 @@ async function extratonfeSincronizar(escritorioId: number, opts: { completa?: bo
     for (const m of marcadas) { const d = soDigitos(m.cnpj); if (d) porDoc.set(d, m.empresa_id); }
     const cnpjsHash = [...porDoc.keys()].sort().join(",");
     const ultimaCompletaMs = cfg.ultima_sync_completa_em ? Date.parse(String(cfg.ultima_sync_completa_em).replace(" ", "T") + "Z") : 0;
-    const completa = !!opts.completa || !!cfg.forcar_completa || !ultimaCompletaMs || Date.now() - ultimaCompletaMs > 20 * 3600_000;
+    // A API lista por data de EMISSÃO (mais nova→antiga), sem ordenar/filtrar por chegada. Nota antiga que o
+    // Extrato NFE capta depois (ex.: 04/12 trouxe NF-e de novembro) cai no meio da lista e o incremental
+    // não alcança — só a completa pega. Ela custa ~30 s (≈125 páginas, só a lista), então roda de hora em hora.
+    const completa = !!opts.completa || !!cfg.forcar_completa || !ultimaCompletaMs || Date.now() - ultimaCompletaMs > 55 * 60_000;
     res.completa = completa;
     if (!porDoc.size) return res;
     const temDoc = sqlite.prepare(`SELECT 1 FROM nfe_documentos WHERE empresa_id = ? AND chave_acesso = ? AND tipo != 'evento'`);
@@ -12684,8 +12687,8 @@ async function extratonfeSincronizar(escritorioId: number, opts: { completa?: bo
       }
       if (notas.length < 200) break;
       // Incremental: a lista vem da mais nova pra mais antiga — página sem nada novo e já anterior à última
-      // sincronização (com 2h de folga) = o resto já foi visto. A completa (1x/dia) varre tudo (pega
-      // cancelamento de nota antiga, que só muda atualizado_em).
+      // sincronização (com 2h de folga) = o resto já foi visto. A completa (de hora em hora) varre tudo (pega
+      // nota antiga captada tarde e cancelamento de nota antiga, que só muda atualizado_em).
       if (!completa && !trabalhoNaPagina) {
         const maisAntiga = Date.parse(notas[notas.length - 1].criado_em || "");
         if (!ultimaSyncMs || (maisAntiga && maisAntiga < ultimaSyncMs - 2 * 3600_000)) break;
@@ -12706,7 +12709,7 @@ async function extratonfeSincronizar(escritorioId: number, opts: { completa?: bo
     extratonfeRodando.delete(escritorioId);
   }
 }
-// Rotina: a cada 15 min, incremental; 1x/dia (ou quando uma empresa nova é marcada) varre tudo.
+// Rotina: a cada 15 min, incremental; de hora em hora (ou quando uma empresa nova é marcada) varre tudo.
 async function extratonfeRotina() {
   for (const c of sqlite.prepare(`SELECT escritorio_id FROM extratonfe_config WHERE ativo = 1 AND api_key_cifrada IS NOT NULL`).all() as any[]) {
     if (!escritorioTemModulo(c.escritorio_id, "busca_xml_nfe")) continue;

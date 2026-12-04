@@ -12844,7 +12844,8 @@ function renderExtratoNfeCard(el, recarregar){
   el.querySelector('#extratoSyncBtn')?.addEventListener('click', async (ev)=>{
     ev.target.disabled = true; ev.target.textContent = 'Sincronizando…';
     try{
-      await api('/nfe/extratonfe/sincronizar', { method:'POST', body:{} });
+      // Completa: a lista deles vem por data de EMISSÃO, então nota antiga que chegou agora lá só aparece varrendo tudo (~30 s).
+      await api('/nfe/extratonfe/sincronizar', { method:'POST', body:{ completa: true } });
       toast('Sincronização iniciada — as notas vão aparecendo em instantes.','ok');
       let n = 0;
       const espera = async ()=>{ NFE_EXTRATO = await api('/nfe/extratonfe').catch(()=>NFE_EXTRATO); if(NFE_EXTRATO && NFE_EXTRATO.rodando && n++ < 200){ setTimeout(espera, 4000); } else if(document.getElementById('nfeExtratoCard')) recarregar(); };
