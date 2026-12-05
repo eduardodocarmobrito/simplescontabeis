@@ -16966,6 +16966,7 @@ function cardSefaDebitos(user: any): any[] {
   for (const e of lista) {
     e.assinatura = e.debitos.filter((d: any) => d.situacao === "VENCIDO").map((d: any) => `${d.conta}|${d.competencia || ""}|${d.vencimento || ""}|${d.placa || ""}`).sort().join(";");
     e.notif = sefaNotifResumo("debitos", e.empresaId, e.assinatura);
+    e.contatos = sefaNotifContatos(e.empresaId);
   }
   return lista.sort((a, b) => b.totalVencido - a.totalVencido || String(a.empresaNome).localeCompare(String(b.empresaNome)));
 }
@@ -17188,7 +17189,7 @@ function cardSefaExtrato(user: any): any[] {
     e.anos.push({ ano: r.ano, status: r.status, inconsistente, saidas: r.saidas, dimp: r.dimp, pgdas: r.pgdas, divergencia: r.divergencia, temPdf: !!r.pdf_path, meses });
   }
   const lista = [...porEmpresa.values()].filter((e) => e.anos.some((a: any) => a.inconsistente));
-  for (const e of lista) { e.assinatura = sefaExtratoAssinatura(e); e.notif = sefaNotifResumo("extrato", e.empresaId, e.assinatura); }
+  for (const e of lista) { e.assinatura = sefaExtratoAssinatura(e); e.notif = sefaNotifResumo("extrato", e.empresaId, e.assinatura); e.contatos = sefaNotifContatos(e.empresaId); }
   return lista.sort((a, b) => b.totalDivergencia - a.totalDivergencia || String(a.empresaNome).localeCompare(String(b.empresaNome)));
 }
 // ---------- Notificação aos clientes dos cards da SEFA (e-mail + WhatsApp do escritório) ----------
@@ -17215,6 +17216,10 @@ sqlite.exec(`
 `);
 try { sqlite.exec(`ALTER TABLE sefa_extrato_notif ADD COLUMN tipo TEXT NOT NULL DEFAULT 'extrato'`); } catch { /* já existe */ }
 type SefaNotifTipo = "extrato" | "debitos";
+// Quantos contatos do cadastro recebem cada canal — a tela de seleção mostra antes de enviar.
+function sefaNotifContatos(empresaId: number): { emails: number; whatsapp: number } {
+  return { emails: emailContatosDeEmpresas([empresaId]).length, whatsapp: whatsappContatosDeEmpresas([empresaId]).length };
+}
 function sefaExtratoAssinatura(e: any): string {
   return e.anos.filter((a: any) => a.inconsistente).map((a: any) => `${a.ano}:${Number(a.divergencia || 0).toFixed(2)}`).join("|");
 }

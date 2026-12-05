@@ -4067,8 +4067,9 @@ function cardDetalheModal(c){
     </div>`:''}
     ${((c.tipo==='sefa_extrato' || c.tipo==='sefa_debitos') && can('dashboard','visualizar'))? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       <button class="btn primary" id="sefaExtNotifBtn" title="${c.tipo==='sefa_extrato'?'Manda a cada cliente da lista o aviso da divergência, com os PDFs do extrato':'Manda a cada cliente da lista a relação dos débitos estaduais vencidos'} — por e-mail e pelo WhatsApp do escritório">📣 Enviar notificações para os clientes</button>
-      <span id="sefaExtNotifMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Vai para os contatos marcados com "Receber e-mails" e "Receber WhatsApp" no cadastro de cada empresa. Quem já foi avisado ${c.tipo==='sefa_extrato'?'com os mesmos valores':'dos mesmos débitos'} não recebe de novo.</span>
-    </div>`:''}
+      <span id="sefaExtNotifMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Vai para os contatos marcados com "Receber e-mails" e "Receber WhatsApp" no cadastro de cada empresa. Ao clicar, abre a lista para você marcar quem recebe — quem já foi avisado ${c.tipo==='sefa_extrato'?'com os mesmos valores':'dos mesmos débitos'} vem desmarcado.</span>
+    </div>
+    <div id="sefaExtNotifPainel" class="hidden" style="border:1px solid var(--rule); border-radius:12px; padding:12px 14px; margin-bottom:12px; background:var(--paper);"></div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
       <input type="file" id="sefaImpFile" accept="application/pdf" class="hidden">
@@ -4278,21 +4279,67 @@ function cardDetalheModal(c){
       if(st.rodando){ viuRodando = true; sefaNotifBtn.disabled = true; sefaNotifBtn.textContent = '⏳ Enviando…'; msg.textContent = 'Enviando: '+resumo; setTimeout(acompanhar, 4000); }
       else { sefaNotifBtn.disabled = false; sefaNotifBtn.textContent = '📣 Enviar notificações para os clientes'; msg.textContent = `Último envio (${fmtDateHora(st.inicio)}): `+resumo+'.'; if(viuRodando && document.getElementById('cardDetalheBody')){ viuRodando = false; carregar(); } }
     };
+    // Clique: abre a lista das empresas do card pra marcar quem recebe (pedido do usuário 2026-12-04).
+    // Já vêm marcadas as que ainda não foram avisadas da situação atual e têm contato; as demais ficam à escolha.
+    const painel = document.getElementById('sefaExtNotifPainel');
+    const brl = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
+    const fecharPainel = ()=>{ painel.classList.add('hidden'); painel.innerHTML = ''; };
     sefaNotifBtn.addEventListener('click', async ()=>{
+      if(!painel.classList.contains('hidden')) return fecharPainel();
       let itens = [];
       try{ itens = (await api('/dashboard/cards/'+c.id+'/detalhe')).items || []; }catch(e){ toast(e.message,'err'); return; }
-      const pendentes = itens.filter(i=>i.notif && i.notif.pendente);
-      let reenviar = false;
-      if(pendentes.length){
-        if(!confirmar(`Enviar ${sefaNotifTipo==='extrato'?'o aviso do Extrato Fiscal (com os PDFs do extrato)':'a relação dos débitos estaduais vencidos'} para ${pendentes.length} empresa(s), por e-mail e WhatsApp do escritório?${itens.length>pendentes.length?`\n\n${itens.length-pendentes.length} empresa(s) já avisada(s) ${sefaNotifTipo==='extrato'?'com os mesmos valores':'dos mesmos débitos'} ficam de fora.`:''}`)) return;
-      } else {
-        if(!itens.length) return toast('Nenhuma empresa na lista.','err');
-        if(!confirmar(`Todas as ${itens.length} empresa(s) já foram avisadas ${sefaNotifTipo==='extrato'?'com os valores atuais':'dos débitos atuais'}. Enviar de novo para todas?`)) return;
-        reenviar = true;
-      }
-      sefaNotifBtn.disabled = true; sefaNotifBtn.textContent = '⏳ Enviando…';
-      try{ const r = await api('/sefa-notif/'+sefaNotifTipo, { method:'POST', body:{ reenviar } }); toast(`Envio iniciado para ${r.total} empresa(s).`,'ok'); setTimeout(acompanhar, 1500); }
-      catch(e){ toast(e.message,'err'); sefaNotifBtn.disabled = false; sefaNotifBtn.textContent = '📣 Enviar notificações para os clientes'; }
+      if(!itens.length) return toast('Nenhuma empresa na lista.','err');
+      const temContato = i => !i.contatos || (i.contatos.emails + i.contatos.whatsapp) > 0;
+      const jaAvisado = i => i.notif && !i.notif.pendente;
+      const linha = i => {
+        const ct = i.contatos || { emails:0, whatsapp:0 };
+        const ult = i.notif && (i.notif.whatsapp || i.notif.email);
+        const info = [
+          `<b style="color:var(--debit);">${brl(sefaNotifTipo==='extrato' ? i.totalDivergencia : i.totalVencido)}</b>`,
+          temContato(i) ? `✉️ ${ct.emails} · 💬 ${ct.whatsapp}` : '<span class="tag warn" style="font-size:10px;">Sem contato no cadastro</span>',
+          jaAvisado(i) ? `<span class="tag ok" style="font-size:10px;">Já avisado${ult?' em '+fmtDateHora(ult.em).replace(/ às /,' '):''}</span>` : (ult ? '<span class="tag warn" style="font-size:10px;">Mudou desde o aviso</span>' : ''),
+        ].filter(Boolean).join(' &nbsp;·&nbsp; ');
+        return `<label class="checklist-item sefaNotifLinha" data-nome="${esc(normalizaTxt(i.empresaNome))}" data-pend="${jaAvisado(i)?0:1}" style="padding:5px 0; border-bottom:1px solid var(--rule-soft, var(--rule));"><input type="checkbox" class="sefaNotifCheck" value="${i.empresaId}" ${temContato(i)?'':'disabled'} ${temContato(i) && !jaAvisado(i)?'checked':''}><span><b>${esc(i.empresaNome)}</b><span style="display:block; font-size:11.5px; color:var(--ink-soft); margin-top:2px;">${info}</span></span></label>`;
+      };
+      painel.innerHTML = `
+        <div class="row" style="align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:8px;">
+          <b style="font-size:13.5px;">Marque os clientes que vão receber a notificação</b>
+          <span style="flex:1;"></span>
+          <a href="#" id="sefaNotifTodas" style="font-size:12px;">Marcar todas</a>
+          <a href="#" id="sefaNotifPend" style="font-size:12px;">Só as não avisadas</a>
+          <a href="#" id="sefaNotifNenhuma" style="font-size:12px;">Desmarcar todas</a>
+        </div>
+        <div class="field" style="margin-bottom:6px;"><input type="text" id="sefaNotifFiltro" placeholder="Buscar empresa…" autocomplete="off"></div>
+        <div style="max-height:300px; overflow-y:auto; overflow-x:hidden; border:1px solid var(--rule); border-radius:8px; padding:4px 10px; background:var(--surface, #fff);">${itens.map(linha).join('')}</div>
+        <div class="row" style="align-items:center; gap:10px; margin-top:10px; flex-wrap:wrap;">
+          <button class="btn primary" id="sefaNotifEnviar">Enviar</button>
+          <button class="btn" id="sefaNotifCancelar">Cancelar</button>
+          <span style="font-size:12px; color:var(--ink-soft);">✉️ e 💬 = quantos contatos do cadastro recebem por e-mail e por WhatsApp. ${sefaNotifTipo==='extrato'?'Vão os valores de cada ano e os PDFs do extrato.':'Vai a relação dos débitos vencidos e o total.'}</span>
+        </div>`;
+      painel.classList.remove('hidden');
+      const checks = ()=>[...painel.querySelectorAll('.sefaNotifCheck')];
+      const btnEnviar = painel.querySelector('#sefaNotifEnviar');
+      const contar = ()=>{ const n = checks().filter(x=>x.checked).length; btnEnviar.textContent = n ? `📣 Enviar para ${n} selecionada(s)` : 'Selecione pelo menos uma'; btnEnviar.disabled = !n; };
+      const marcar = fn => ev => { ev.preventDefault(); checks().forEach(x=>{ if(!x.disabled && x.closest('label').style.display!=='none') x.checked = fn(x); }); contar(); };
+      painel.querySelector('#sefaNotifTodas').addEventListener('click', marcar(()=>true));
+      painel.querySelector('#sefaNotifNenhuma').addEventListener('click', marcar(()=>false));
+      painel.querySelector('#sefaNotifPend').addEventListener('click', marcar(x=>x.closest('label').dataset.pend==='1'));
+      painel.addEventListener('change', contar);
+      painel.querySelector('#sefaNotifFiltro').addEventListener('input', ev=>{
+        const tokens = normalizaTxt(ev.target.value).trim().split(/\s+/).filter(Boolean);
+        painel.querySelectorAll('.sefaNotifLinha').forEach(el=>{ el.style.display = tokens.every(t=>el.dataset.nome.includes(t)) ? '' : 'none'; });
+      });
+      painel.querySelector('#sefaNotifCancelar').addEventListener('click', fecharPainel);
+      btnEnviar.addEventListener('click', async ()=>{
+        const ids = checks().filter(x=>x.checked).map(x=>Number(x.value));
+        if(!ids.length) return;
+        const nomes = itens.filter(i=>ids.includes(i.empresaId)).map(i=>i.empresaNome);
+        if(!confirmar(`Enviar a notificação para ${ids.length} empresa(s), por e-mail e WhatsApp do escritório?\n\n${nomes.slice(0,12).join('\n')}${nomes.length>12?`\n… e mais ${nomes.length-12}`:''}`)) return;
+        btnEnviar.disabled = true; sefaNotifBtn.disabled = true; sefaNotifBtn.textContent = '⏳ Enviando…';
+        try{ const r = await api('/sefa-notif/'+sefaNotifTipo, { method:'POST', body:{ empresaIds: ids, reenviar: true } }); toast(`Envio iniciado para ${r.total} empresa(s).`,'ok'); fecharPainel(); setTimeout(acompanhar, 1500); }
+        catch(e){ toast(e.message,'err'); btnEnviar.disabled = false; sefaNotifBtn.disabled = false; sefaNotifBtn.textContent = '📣 Enviar notificações para os clientes'; }
+      });
+      contar();
     });
     acompanhar();
   }
@@ -4524,10 +4571,10 @@ function cardDetalheModal(c){
         const podeConsultar = can('dashboard','visualizar');
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Débitos em aberto na SEFA</th><th style="text-align:right;">Vencido (atualizado)</th><th>Atualizado</th><th>Notificado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
           ${items.map(i=>`<tr><td><b>${esc(i.empresaNome)}</b></td>
-            <td>${i.debitos.map(d=>`<div style="white-space:nowrap; margin:2px 0;"><span class="tag ${d.situacao==='VENCIDO'?'bad':d.situacao==='A VENCER'?'muted':'warn'}" style="margin-right:6px; font-size:11px;" title="${esc(d.situacao)}${d.cda?' · CDA '+esc(d.cda):''}">${esc(nomeConta(d))}${d.placa?' · '+esc(d.placa):''}</span><span style="font-size:11.5px; color:var(--ink-soft);">${d.competencia?'ref. '+esc(d.competencia)+' · ':''}venc. ${fmtD(d.vencimento)} · <b>${fmtBRL(d.valorAtualizado)}</b>${d.situacao!=='VENCIDO' && !/SUSPEN/i.test(d.situacao)?' · '+esc(d.situacao.toLowerCase()):''}</span>${/SUSPEN/i.test(d.situacao)?' <span class="tag ok" style="font-size:10px;">'+esc(d.situacao.charAt(0)+d.situacao.slice(1).toLowerCase())+'</span>':''}${d.execucao?' <span class="tag bad" style="font-size:10px;">Execução fiscal</span>':''}${d.protestado?' <span class="tag bad" style="font-size:10px;">Protesto</span>':''}${d.judicial?' <span class="tag warn" style="font-size:10px;">Processo judicial</span>':''}</div>`).join('')}</td>
+            <td>${i.debitos.map(d=>`<div style="margin:2px 0;"><span class="tag ${d.situacao==='VENCIDO'?'bad':d.situacao==='A VENCER'?'muted':'warn'}" style="margin-right:6px; font-size:11px;" title="${esc(d.situacao)}${d.cda?' · CDA '+esc(d.cda):''}">${esc(nomeConta(d))}${d.placa?' · '+esc(d.placa):''}</span><span style="font-size:11.5px; color:var(--ink-soft);">${d.competencia?'ref. '+esc(d.competencia)+' · ':''}venc. ${fmtD(d.vencimento)} · <b>${fmtBRL(d.valorAtualizado)}</b>${d.situacao!=='VENCIDO' && !/SUSPEN/i.test(d.situacao)?' · '+esc(d.situacao.toLowerCase()):''}</span>${/SUSPEN/i.test(d.situacao)?' <span class="tag ok" style="font-size:10px;">'+esc(d.situacao.charAt(0)+d.situacao.slice(1).toLowerCase())+'</span>':''}${d.execucao?' <span class="tag bad" style="font-size:10px;">Execução fiscal</span>':''}${d.protestado?' <span class="tag bad" style="font-size:10px;">Protesto</span>':''}${d.judicial?' <span class="tag warn" style="font-size:10px;">Processo judicial</span>':''}</div>`).join('')}</td>
             <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(i.totalVencido)}</td>
             <td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'}</td>
-            <td>${sefaNotifCelula(i.notif)}</td>
+            <td class="cd-nw">${sefaNotifCelula(i.notif)}</td>
             ${podeConsultar?`<td class="cd-nw" style="text-align:right;"><a href="#" class="sefa-deb-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a></td>`:''}</tr>`).join('')}
         </tbody></table>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Lido da Consulta de Débitos da SEFA-PA, na mesma consulta automática do card de EFD (sem custo). Entra a empresa com débito <b>vencido</b>; os a vencer e os suspensos aparecem junto dela, mas sozinhos não a colocam na lista. O valor é o "Valor Atualizado" do portal. Pagou ou parcelou? Clique no <b>🔄</b> pra reconsultar a empresa.</div>`;
