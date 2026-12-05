@@ -4054,6 +4054,10 @@ function cardDetalheModal(c){
       <div class="field" style="width:360px; margin:0;"><label>Consultar só uma empresa</label>${comboSelectHtml('efdSefaEmpCombo','Digite a empresa…')}</div>
       <button class="btn" id="efdSefaEmpBtn" disabled title="Entra na SEFA só com esta empresa e atualiza os cards de EFD, débitos, extrato fiscal e autorregularização/AINF">Consultar esta empresa</button>
     </div>`:''}
+    ${(c.tipo==='sefa_extrato' && can('dashboard','visualizar'))? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+      <button class="btn primary" id="sefaExtNotifBtn" title="Manda a cada cliente da lista o aviso da divergência, com os PDFs do extrato — por e-mail e pelo WhatsApp do escritório">📣 Enviar notificações para os clientes</button>
+      <span id="sefaExtNotifMsg" style="font-size:12px; color:var(--ink-soft); flex:1; min-width:260px;">Vai para os contatos marcados com "Receber e-mails" e "Receber WhatsApp" no cadastro de cada empresa. Quem já foi avisado com os mesmos valores não recebe de novo.</span>
+    </div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
       ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
       <input type="file" id="sefaImpFile" accept="application/pdf" class="hidden">
@@ -4249,6 +4253,37 @@ function cardDetalheModal(c){
       finally{ cpBtn.disabled = false; cpBtn.textContent = txt0; }
     });
   }
+  // Extrato Fiscal (SEFA): avisa os clientes da lista por e-mail + WhatsApp do escritório (roda no servidor, em segundo plano).
+  const sefaNotifBtn = document.getElementById('sefaExtNotifBtn');
+  if(sefaNotifBtn){
+    const msg = document.getElementById('sefaExtNotifMsg');
+    let viuRodando = false;
+    const acompanhar = async ()=>{
+      let st; try{ st = await api('/sefa-extrato/notificar/status'); }catch(e){ return; }
+      if(!st || !st.inicio) return;
+      const resumo = `${st.feitos}/${st.total} empresa(s) · ${st.email} por e-mail · ${st.whatsapp} por WhatsApp${st.semContato?` · ${st.semContato} sem contato`:''}${st.erros&&st.erros.length?` · ${st.erros.length} erro(s): ${st.erros.slice(0,2).join('; ')}${st.erros.length>2?'…':''}`:''}`;
+      msg.style.color = st.erros&&st.erros.length ? 'var(--debit)' : 'var(--ink-soft)';
+      if(st.rodando){ viuRodando = true; sefaNotifBtn.disabled = true; sefaNotifBtn.textContent = '⏳ Enviando…'; msg.textContent = 'Enviando: '+resumo; setTimeout(acompanhar, 4000); }
+      else { sefaNotifBtn.disabled = false; sefaNotifBtn.textContent = '📣 Enviar notificações para os clientes'; msg.textContent = `Último envio (${fmtDateHora(st.inicio)}): `+resumo+'.'; if(viuRodando && document.getElementById('cardDetalheBody')){ viuRodando = false; carregar(); } }
+    };
+    sefaNotifBtn.addEventListener('click', async ()=>{
+      let itens = [];
+      try{ itens = (await api('/dashboard/cards/'+c.id+'/detalhe')).items || []; }catch(e){ toast(e.message,'err'); return; }
+      const pendentes = itens.filter(i=>i.notif && i.notif.pendente);
+      let reenviar = false;
+      if(pendentes.length){
+        if(!confirmar(`Enviar o aviso do Extrato Fiscal para ${pendentes.length} empresa(s), por e-mail e WhatsApp do escritório, com os PDFs do extrato?${itens.length>pendentes.length?`\n\n${itens.length-pendentes.length} empresa(s) já avisada(s) com os mesmos valores ficam de fora.`:''}`)) return;
+      } else {
+        if(!itens.length) return toast('Nenhuma empresa na lista.','err');
+        if(!confirmar(`Todas as ${itens.length} empresa(s) já foram avisadas com os valores atuais. Enviar de novo para todas?`)) return;
+        reenviar = true;
+      }
+      sefaNotifBtn.disabled = true; sefaNotifBtn.textContent = '⏳ Enviando…';
+      try{ const r = await api('/sefa-extrato/notificar', { method:'POST', body:{ reenviar } }); toast(`Envio iniciado para ${r.total} empresa(s).`,'ok'); setTimeout(acompanhar, 1500); }
+      catch(e){ toast(e.message,'err'); sefaNotifBtn.disabled = false; sefaNotifBtn.textContent = '📣 Enviar notificações para os clientes'; }
+    });
+    acompanhar();
+  }
   async function carregar(){
     const box = document.getElementById('cardDetalheBody');
     const filtroEl = document.getElementById('cdFiltro');
@@ -4429,16 +4464,28 @@ function cardDetalheModal(c){
         // Sem rowspan: as linhas do mês a mês ficam escondidas (display:none) e o navegador não as conta,
         // então um rowspan que as inclui invadia a empresa seguinte e desalinhava as colunas.
         // Nome e "Atualizado" só na 1ª linha de cada empresa; linha mais grossa separa uma empresa da outra.
-        const nCols = podeConsultar ? 9 : 8;
+        const nCols = podeConsultar ? 10 : 9;
+        const fmtCurto = iso => { const d = fmtDateHora(iso); return d.replace(/ às /,' '); };
+        const notifHtml = n => {
+          if(!n) return '<span style="color:var(--ink-soft);">—</span>';
+          const lin = (ic, rot, x) => `<div class="cd-nw" title="${esc((x.destinos||[]).join(', '))}${x.atual?'':' — avisado antes dos valores atuais'}" style="font-size:11.5px;${x.atual?'':' color:var(--ink-soft);'}">${ic} ${rot} <span style="color:var(--ink-soft);">${fmtCurto(x.em)}</span></div>`;
+          let h = (n.email?lin('✉️','E-mail',n.email):'') + (n.whatsapp?lin('💬','WhatsApp',n.whatsapp):'');
+          if(n.problema) h += n.problema.status==='sem_contato'
+            ? `<span class="tag warn" style="font-size:10px;" title="${esc(n.problema.erro||'')}">Sem contato</span>`
+            : `<span class="tag bad" style="font-size:10px;" title="${esc(n.problema.erro||'')}">Erro ${n.problema.canal==='whatsapp'?'WhatsApp':'e-mail'}</span>`;
+          if((n.email||n.whatsapp) && n.pendente) h += `<span class="tag warn" style="font-size:10px;" title="Os valores mudaram desde o último aviso">Valores mudaram</span>`;
+          return h || '<span style="color:var(--ink-soft);">Não notificado</span>';
+        };
         box.innerHTML = `<style>
           .sefa-ext-tab { width:100%; table-layout:fixed; }
           .sefa-ext-tab > tbody > tr.sefa-ext-ini > td { border-top:2px solid var(--rule); }
           .sefa-ext-tab > tbody > tr:first-child > td { border-top:none; }
           .sefa-ext-tab > tbody > tr > td { vertical-align:middle; }
           .sefa-ext-tab td.sefa-ext-emp { vertical-align:top; white-space:normal; }
+          .sefa-ext-tab > thead th { white-space:normal; line-height:1.25; vertical-align:bottom; }
         </style>
-        <table class="data-table sefa-ext-tab"><colgroup><col style="width:24%;"><col style="width:12%;"><col style="width:11%;"><col style="width:11%;"><col style="width:11%;"><col style="width:11%;"><col style="width:7%;"><col style="width:10%;">${podeConsultar?'<col style="width:3%;">':''}</colgroup>
-          <thead><tr><th>Empresa</th><th>Ano</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th><th>PDF</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
+        <table class="data-table sefa-ext-tab"><colgroup><col style="width:20%;"><col style="width:11%;"><col style="width:10%;"><col style="width:10%;"><col style="width:10%;"><col style="width:10%;"><col style="width:6%;"><col style="width:9%;"><col style="width:11%;">${podeConsultar?'<col style="width:3%;">':''}</colgroup>
+          <thead><tr><th>Empresa</th><th>Ano</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th><th>PDF</th><th>Atualizado</th><th>Notificado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
           ${items.map(i=>{ const anos = i.anos.filter(a=>a.inconsistente); return anos.map((a,k)=>`<tr${k===0?' class="sefa-ext-ini"':''}>
             <td class="sefa-ext-emp">${k===0?`<b>${esc(i.empresaNome)}</b>`:''}</td>
             <td class="cd-nw"><a href="#" class="sefa-ext-meses" data-emp="${i.empresaId}" data-ano="${esc(a.ano)}" title="Ver mês a mês">${esc(a.ano)}</a> <span class="tag bad" style="font-size:10px;">Inconsistente</span></td>
@@ -4448,6 +4495,7 @@ function cardDetalheModal(c){
             <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(a.divergencia)}</td>
             <td class="cd-nw">${a.temPdf?`<a href="/api/sefa-extrato/${i.empresaId}/${esc(a.ano)}/pdf" target="_blank" rel="noopener">📄 Abrir</a>`:'<span style="color:var(--ink-soft);">—</span>'}</td>
             <td style="font-size:12px; color:var(--ink-soft);">${k===0?(i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'):''}</td>
+            <td style="vertical-align:top;">${k===0?notifHtml(i.notif):''}</td>
             ${podeConsultar?`<td class="cd-nw" style="text-align:right;">${k===0?`<a href="#" class="sefa-ext-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a>`:''}</td>`:''}
           </tr><tr class="sefa-ext-det" data-det="${i.empresaId}-${esc(a.ano)}" style="display:none;"><td></td><td colspan="${nCols-1}" style="background:var(--paper);">
             ${a.meses.length?`<table class="data-table" style="margin:0;"><thead><tr><th>Mês</th><th>Situação</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th></tr></thead><tbody>

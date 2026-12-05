@@ -17181,8 +17181,138 @@ function cardSefaExtrato(user: any): any[] {
     try { meses = (JSON.parse(r.meses_json || "[]") as any[]).map((m) => ({ referencia: String(m.referencia || ""), mes: m.mes || null, status: m.status || null, saidas: Number(m.valorContabilSaidas) || 0, dimp: Number(m.recebimentoDimp) || 0, pgdas: Number(m.faturamentoDeclarado) || 0, divergencia: Number(m.valorDivergencia) || 0, omisso: !!m.mesOmisso })); } catch { /* sem meses */ }
     e.anos.push({ ano: r.ano, status: r.status, inconsistente, saidas: r.saidas, dimp: r.dimp, pgdas: r.pgdas, divergencia: r.divergencia, temPdf: !!r.pdf_path, meses });
   }
-  return [...porEmpresa.values()].filter((e) => e.anos.some((a: any) => a.inconsistente)).sort((a, b) => b.totalDivergencia - a.totalDivergencia || String(a.empresaNome).localeCompare(String(b.empresaNome)));
+  const lista = [...porEmpresa.values()].filter((e) => e.anos.some((a: any) => a.inconsistente));
+  for (const e of lista) { e.assinatura = sefaExtratoAssinatura(e); e.notif = sefaExtratoNotifResumo(e.empresaId, e.assinatura); }
+  return lista.sort((a, b) => b.totalDivergencia - a.totalDivergencia || String(a.empresaNome).localeCompare(String(b.empresaNome)));
 }
+// ---------- Notificação do Extrato Fiscal aos clientes (e-mail + WhatsApp do escritório) ----------
+// Pedido do usuário (2026-12-04): botão no card "Extrato Fiscal (SEFA)" que avisa cada cliente com
+// divergência, por e-mail (corporativo do escritório) e pelo WhatsApp de atendimento (conversa do
+// deskcomm), com os PDFs do extrato; e uma coluna mostrando por onde cada um já foi avisado.
+// "Assinatura" = anos inconsistentes + divergência de cada um: a consulta da SEFA roda toda noite e
+// renova a data, mas só conta como "precisa avisar de novo" se os valores mudarem.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS sefa_extrato_notif (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    empresa_id INTEGER NOT NULL,
+    canal TEXT NOT NULL,        -- 'email' | 'whatsapp' | 'nenhum' (empresa sem contato marcado)
+    destino TEXT,
+    status TEXT NOT NULL,       -- 'enviado' | 'erro' | 'sem_contato'
+    erro TEXT,
+    assinatura TEXT,
+    enviado_por TEXT,
+    criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_sefa_extrato_notif ON sefa_extrato_notif(empresa_id, criado_em);
+`);
+function sefaExtratoAssinatura(e: any): string {
+  return e.anos.filter((a: any) => a.inconsistente).map((a: any) => `${a.ano}:${Number(a.divergencia || 0).toFixed(2)}`).join("|");
+}
+function sefaExtratoNotifResumo(empresaId: number, assinatura: string) {
+  const rows = sqlite.prepare(`SELECT canal, destino, status, erro, assinatura, criado_em FROM sefa_extrato_notif WHERE empresa_id = ? ORDER BY id DESC LIMIT 60`).all(empresaId) as any[];
+  const ultimoOk = (canal: string) => {
+    const r = rows.find((x) => x.canal === canal && x.status === "enviado");
+    if (!r) return null;
+    const destinos = [...new Set(rows.filter((x) => x.canal === canal && x.status === "enviado" && x.criado_em.slice(0, 16) === r.criado_em.slice(0, 16)).map((x) => x.destino).filter(Boolean))];
+    return { em: r.criado_em, destinos, atual: r.assinatura === assinatura };
+  };
+  const email = ultimoOk("email"), whatsapp = ultimoOk("whatsapp");
+  const ultimo = rows[0];
+  const problema = ultimo && ultimo.status !== "enviado" ? { status: ultimo.status, canal: ultimo.canal, erro: ultimo.erro, em: ultimo.criado_em } : null;
+  return { email, whatsapp, problema, pendente: !(email?.atual || whatsapp?.atual) };
+}
+function sefaExtratoTextoNotificacao(e: any, escritorioNome: string): string {
+  const brl = (n: number) => "R$ " + Number(n || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const anos = e.anos.filter((a: any) => a.inconsistente);
+  return `Prezado cliente ${e.empresaNome},\n\n` +
+    `Na consulta ao Extrato Fiscal do Simples Nacional da SEFA-PA, a Secretaria da Fazenda aponta inconsistência entre as notas fiscais emitidas, os recebimentos em cartão/Pix (DIMP) e o faturamento declarado no PGDAS-D:\n\n` +
+    anos.map((a: any) => `${a.ano}: notas emitidas ${brl(a.saidas)} · cartão/Pix ${brl(a.dimp)} · declarado no PGDAS ${brl(a.pgdas)} · divergência ${brl(a.divergencia)}`).join("\n") +
+    `\n\nA divergência está sujeita a notificação de autorregularização ou a auto de infração pela SEFA-PA. ` +
+    (anos.some((a: any) => a.temPdf) ? `Seguem em anexo os extratos detalhados emitidos pelo portal da SEFA. ` : "") +
+    `Solicitamos contato com o escritório para a conferência das vendas recebidas em cartão/Pix e, se for o caso, a retificação das declarações.\n\nAtenciosamente,\n${escritorioNome}`;
+}
+const sefaNotifEstado = new Map<number, { rodando: boolean; total: number; feitos: number; email: number; whatsapp: number; semContato: number; erros: string[]; inicio: string; fim: string | null }>();
+async function sefaExtratoNotificarEmpresas(escritorioId: number, itens: any[], enviadoPor: string): Promise<void> {
+  const est = { rodando: true, total: itens.length, feitos: 0, email: 0, whatsapp: 0, semContato: 0, erros: [] as string[], inicio: new Date().toISOString(), fim: null as string | null };
+  sefaNotifEstado.set(escritorioId, est);
+  const reg = sqlite.prepare(`INSERT INTO sefa_extrato_notif (escritorio_id, empresa_id, canal, destino, status, erro, assinatura, enviado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  const escNome = (sqlite.prepare(`SELECT nome FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.nome || "Simples Contábeis";
+  const emailOk = emailConfigurado(escritorioId);
+  let whatsOk = false;
+  try { whatsOk = !!(deskcommCtx().admin && deskcommCtx().orgId) && escritorioId === DESKCOMM_ESCRITORIO_ID; } catch { /* deskcomm fora */ }
+  const pausa = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  try {
+    for (const e of itens) {
+      try {
+        const texto = sefaExtratoTextoNotificacao(e, escNome);
+        const pdfs: { nome: string; buffer: Buffer }[] = [];
+        for (const a of e.anos.filter((x: any) => x.inconsistente && x.temPdf)) {
+          const r = sqlite.prepare(`SELECT pdf_path FROM sefa_extrato_fiscal WHERE empresa_id = ? AND ano = ?`).get(e.empresaId, a.ano) as any;
+          if (r?.pdf_path && fs.existsSync(r.pdf_path)) pdfs.push({ nome: `Extrato Fiscal SEFA ${a.ano} - ${String(e.empresaNome).replace(/[^\w\- ]/g, "").slice(0, 60)}.pdf`, buffer: fs.readFileSync(r.pdf_path) });
+        }
+        const emails = emailContatosDeEmpresas([e.empresaId]);
+        const telefones = whatsappContatosDeEmpresas([e.empresaId]).map((t) => t.telefone);
+        if (!emails.length && !telefones.length) { reg.run(escritorioId, e.empresaId, "nenhum", null, "sem_contato", "Nenhum contato com \"Receber e-mails\" ou \"Receber WhatsApp\" marcado no cadastro da empresa.", e.assinatura, enviadoPor); est.semContato++; continue; }
+        if (emails.length) {
+          if (!emailOk) reg.run(escritorioId, e.empresaId, "email", emails.join(", "), "erro", "E-mail corporativo do escritório não configurado.", e.assinatura, enviadoPor);
+          else {
+            try {
+              await enviarEmail(escritorioId, { to: emails, subject: `Extrato Fiscal SEFA-PA — divergência no Simples Nacional — ${e.empresaNome}`, text: texto, attachments: pdfs.map((p) => ({ filename: p.nome, content: p.buffer })) });
+              for (const d of emails) reg.run(escritorioId, e.empresaId, "email", d, "enviado", null, e.assinatura, enviadoPor);
+              est.email++;
+            } catch (err: any) {
+              reg.run(escritorioId, e.empresaId, "email", emails.join(", "), "erro", String(err.message || err).slice(0, 500), e.assinatura, enviadoPor);
+              est.erros.push(`${e.empresaNome} (e-mail): ${err.message}`);
+            }
+          }
+        }
+        let algumWhats = false;
+        for (const tel of telefones) {
+          if (!whatsOk) { reg.run(escritorioId, e.empresaId, "whatsapp", tel, "erro", "WhatsApp do escritório (deskcomm) não disponível.", e.assinatura, enviadoPor); continue; }
+          try {
+            if (pdfs.length) {
+              for (let i = 0; i < pdfs.length; i++) {
+                await deskcommRoboEnviarArquivo(tel, e.empresaNome, { nome: pdfs[i].nome, tipo: "application/pdf", buffer: pdfs[i].buffer }, i === 0 ? texto : pdfs[i].nome.replace(/\.pdf$/i, ""));
+                whatsappDocRegistrar({ escritorioId, hash: hashDocBuffer(pdfs[i].buffer), nomeArquivo: pdfs[i].nome, empresaId: e.empresaId, empresaNome: e.empresaNome, telefone: tel, canal: "conversa", enviadoPor });
+                if (i < pdfs.length - 1) await pausa(2000);
+              }
+            } else await deskcommRoboEnviarTexto(tel, e.empresaNome, texto);
+            reg.run(escritorioId, e.empresaId, "whatsapp", tel, "enviado", null, e.assinatura, enviadoPor);
+            algumWhats = true;
+          } catch (err: any) {
+            reg.run(escritorioId, e.empresaId, "whatsapp", tel, "erro", String(err.message || err).slice(0, 500), e.assinatura, enviadoPor);
+            est.erros.push(`${e.empresaNome} (WhatsApp ${tel}): ${err.message}`);
+          }
+          await pausa(4000); // espaça os envios (anti-bloqueio do WhatsApp)
+        }
+        if (algumWhats) est.whatsapp++;
+      } catch (err: any) {
+        est.erros.push(`${e.empresaNome}: ${err.message}`);
+      } finally {
+        est.feitos++;
+      }
+    }
+  } finally {
+    est.rodando = false;
+    est.fim = new Date().toISOString();
+    console.log(`[SEFA extrato] notificação: ${est.feitos} empresa(s), ${est.email} por e-mail, ${est.whatsapp} por WhatsApp, ${est.semContato} sem contato, ${est.erros.length} erro(s).`);
+  }
+}
+app.post("/api/sefa-extrato/notificar", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  if (sefaNotifEstado.get(user.escritorioId)?.rodando) return res.status(409).json({ error: "Já tem um envio de notificações em andamento." });
+  const todos = cardSefaExtrato(user);
+  const ids = Array.isArray(req.body?.empresaIds) ? new Set(req.body.empresaIds.map(Number)) : null;
+  const itens = todos.filter((e) => (ids ? ids.has(e.empresaId) : true) && (req.body?.reenviar || e.notif.pendente));
+  if (!itens.length) return res.status(400).json({ error: "Nenhuma empresa pendente de notificação — todas já foram avisadas com os valores atuais." });
+  void sefaExtratoNotificarEmpresas(user.escritorioId, itens, user.nome || user.email || "").catch((e) => console.error("[SEFA extrato] notificação:", e.message));
+  res.json({ ok: true, total: itens.length });
+});
+app.get("/api/sefa-extrato/notificar/status", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  res.json(sefaNotifEstado.get(user.escritorioId) || { rodando: false });
+});
 app.get("/api/sefa-extrato/:empresaId/:ano/pdf", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
   const user = (req as any).user;
   const empresaId = Number(req.params.empresaId), ano = String(req.params.ano);
