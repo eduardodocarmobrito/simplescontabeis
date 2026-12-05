@@ -17229,28 +17229,23 @@ function sefaNotifResumo(tipo: SefaNotifTipo, empresaId: number, assinatura: str
   const problema = ultimo && ultimo.status !== "enviado" ? { status: ultimo.status, canal: ultimo.canal, erro: ultimo.erro, em: ultimo.criado_em } : null;
   return { email, whatsapp, problema, pendente: !(email?.atual || whatsapp?.atual) };
 }
-function sefaExtratoTextoNotificacao(e: any, escritorioNome: string): string {
+// Texto pedido pelo usuário (2026-12-04): "Segue o extrato sobre" + nome do card, depois os valores.
+function sefaExtratoTextoNotificacao(e: any, escritorioNome: string, cardNome: string): string {
   const brl = (n: number) => "R$ " + Number(n || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const anos = e.anos.filter((a: any) => a.inconsistente);
-  return `Prezado cliente ${e.empresaNome},\n\n` +
-    `Na consulta ao Extrato Fiscal do Simples Nacional da SEFA-PA, a Secretaria da Fazenda aponta inconsistência entre as notas fiscais emitidas, os recebimentos em cartão/Pix (DIMP) e o faturamento declarado no PGDAS-D:\n\n` +
+  return `Segue o extrato sobre ${cardNome} — ${e.empresaNome}.\n\n` +
     anos.map((a: any) => `${a.ano}: notas emitidas ${brl(a.saidas)} · cartão/Pix ${brl(a.dimp)} · declarado no PGDAS ${brl(a.pgdas)} · divergência ${brl(a.divergencia)}`).join("\n") +
-    `\n\nA divergência está sujeita a notificação de autorregularização ou a auto de infração pela SEFA-PA. ` +
-    (anos.some((a: any) => a.temPdf) ? `Seguem em anexo os extratos detalhados emitidos pelo portal da SEFA. ` : "") +
-    `Solicitamos contato com o escritório para a conferência das vendas recebidas em cartão/Pix e, se for o caso, a retificação das declarações.\n\nAtenciosamente,\n${escritorioNome}`;
+    `\n\nAtenciosamente,\n${escritorioNome}`;
 }
-function sefaDebitosTextoNotificacao(e: any, escritorioNome: string): string {
+function sefaDebitosTextoNotificacao(e: any, escritorioNome: string, cardNome: string): string {
   const brl = (n: number) => "R$ " + Number(n || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const fd = (iso: string) => (iso ? String(iso).slice(0, 10).split("-").reverse().join("/") : "—");
   const venc = e.debitos.filter((d: any) => d.situacao === "VENCIDO");
   const nome = (d: any) => ({ 126: "Dívida ativa ICMS", 129: "Dívida ativa não tributária", 132: "Auto de infração — ICMS", 135: "IPVA" } as any)[d.codigoImposto] || String(d.conta || "Débito");
   const marcas = (d: any) => [d.execucao ? "em execução fiscal" : "", d.protestado ? "protestado" : "", d.judicial ? "em processo judicial" : ""].filter(Boolean).join(", ");
-  return `Prezado cliente ${e.empresaNome},\n\n` +
-    `Na Consulta de Débitos da SEFA-PA constam os débitos estaduais vencidos abaixo, em nome da empresa:\n\n` +
+  return `Segue o extrato sobre ${cardNome} — ${e.empresaNome}.\n\n` +
     venc.map((d: any) => `${nome(d)}${d.placa ? " (placa " + d.placa + ")" : ""}${d.competencia ? " · ref. " + d.competencia : ""} · venc. ${fd(d.vencimento)} · ${brl(d.valorAtualizado)}${marcas(d) ? " · " + marcas(d) : ""}`).join("\n") +
-    `\n\nTotal vencido (valor atualizado pela SEFA): ${brl(e.totalVencido)}.\n\n` +
-    `O débito vencido é acrescido de juros e multa, está sujeito a inscrição em dívida ativa e a protesto, e impede a emissão da Certidão Negativa de Débitos Estaduais. ` +
-    `Solicitamos contato com o escritório para a emissão do DAE de pagamento ou o pedido de parcelamento.\n\nAtenciosamente,\n${escritorioNome}`;
+    `\n\nTotal vencido (valor atualizado pela SEFA): ${brl(e.totalVencido)}.\n\nAtenciosamente,\n${escritorioNome}`;
 }
 const sefaNotifEstado = new Map<string, { rodando: boolean; total: number; feitos: number; email: number; whatsapp: number; semContato: number; erros: string[]; inicio: string; fim: string | null }>();
 async function sefaNotificarEmpresas(tipo: SefaNotifTipo, escritorioId: number, itens: any[], enviadoPor: string): Promise<void> {
@@ -17259,6 +17254,8 @@ async function sefaNotificarEmpresas(tipo: SefaNotifTipo, escritorioId: number, 
   const ins = sqlite.prepare(`INSERT INTO sefa_extrato_notif (escritorio_id, empresa_id, canal, destino, status, erro, assinatura, enviado_por, tipo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const reg = { run: (...v: any[]) => ins.run(...v, tipo) };
   const escNome = (sqlite.prepare(`SELECT nome FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.nome || "Simples Contábeis";
+  // Nome do card como aparece no painel (o título pode ter sido renomeado).
+  const cardNome = String((sqlite.prepare(`SELECT titulo FROM dashboard_cards WHERE escritorio_id = ? AND tipo = ? ORDER BY id LIMIT 1`).get(escritorioId, `sefa_${tipo}`) as any)?.titulo || (tipo === "extrato" ? "Extrato Fiscal (SEFA)" : "Débitos Estaduais (SEFA)")).trim();
   const emailOk = emailConfigurado(escritorioId);
   let whatsOk = false;
   try { whatsOk = !!(deskcommCtx().admin && deskcommCtx().orgId) && escritorioId === DESKCOMM_ESCRITORIO_ID; } catch { /* deskcomm fora */ }
@@ -17266,8 +17263,8 @@ async function sefaNotificarEmpresas(tipo: SefaNotifTipo, escritorioId: number, 
   try {
     for (const e of itens) {
       try {
-        const texto = tipo === "extrato" ? sefaExtratoTextoNotificacao(e, escNome) : sefaDebitosTextoNotificacao(e, escNome);
-        const assunto = tipo === "extrato" ? `Extrato Fiscal SEFA-PA — divergência no Simples Nacional — ${e.empresaNome}` : `Débitos estaduais vencidos na SEFA-PA — ${e.empresaNome}`;
+        const texto = tipo === "extrato" ? sefaExtratoTextoNotificacao(e, escNome, cardNome) : sefaDebitosTextoNotificacao(e, escNome, cardNome);
+        const assunto = `${cardNome} — ${e.empresaNome}`;
         const pdfs: { nome: string; buffer: Buffer }[] = [];
         for (const a of tipo === "extrato" ? e.anos.filter((x: any) => x.inconsistente && x.temPdf) : []) {
           const r = sqlite.prepare(`SELECT pdf_path FROM sefa_extrato_fiscal WHERE empresa_id = ? AND ano = ?`).get(e.empresaId, a.ano) as any;
