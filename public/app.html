@@ -4426,17 +4426,30 @@ function cardDetalheModal(c){
         const fmtBRL = n => 'R$ ' + Number(n||0).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
         const mesRef = r => /^\d{6}$/.test(r||'') ? r.slice(4,6)+'/'+r.slice(0,4) : (r||'—');
         const podeConsultar = can('dashboard','visualizar');
-        box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Ano</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th><th>PDF</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
-          ${items.map(i=>{ const anos = i.anos.filter(a=>a.inconsistente); return anos.map((a,k)=>`<tr>
-            ${k===0?`<td rowspan="${anos.length*2}" style="vertical-align:top;"><b>${esc(i.empresaNome)}</b></td>`:''}
+        // Sem rowspan: as linhas do mês a mês ficam escondidas (display:none) e o navegador não as conta,
+        // então um rowspan que as inclui invadia a empresa seguinte e desalinhava as colunas.
+        // Nome e "Atualizado" só na 1ª linha de cada empresa; linha mais grossa separa uma empresa da outra.
+        const nCols = podeConsultar ? 9 : 8;
+        box.innerHTML = `<style>
+          .sefa-ext-tab { width:100%; table-layout:fixed; }
+          .sefa-ext-tab > tbody > tr.sefa-ext-ini > td { border-top:2px solid var(--rule); }
+          .sefa-ext-tab > tbody > tr:first-child > td { border-top:none; }
+          .sefa-ext-tab > tbody > tr > td { vertical-align:middle; }
+          .sefa-ext-tab td.sefa-ext-emp { vertical-align:top; white-space:normal; }
+        </style>
+        <table class="data-table sefa-ext-tab"><colgroup><col style="width:24%;"><col style="width:12%;"><col style="width:11%;"><col style="width:11%;"><col style="width:11%;"><col style="width:11%;"><col style="width:7%;"><col style="width:10%;">${podeConsultar?'<col style="width:3%;">':''}</colgroup>
+          <thead><tr><th>Empresa</th><th>Ano</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th><th>PDF</th><th>Atualizado</th>${podeConsultar?'<th></th>':''}</tr></thead><tbody>
+          ${items.map(i=>{ const anos = i.anos.filter(a=>a.inconsistente); return anos.map((a,k)=>`<tr${k===0?' class="sefa-ext-ini"':''}>
+            <td class="sefa-ext-emp">${k===0?`<b>${esc(i.empresaNome)}</b>`:''}</td>
             <td class="cd-nw"><a href="#" class="sefa-ext-meses" data-emp="${i.empresaId}" data-ano="${esc(a.ano)}" title="Ver mês a mês">${esc(a.ano)}</a> <span class="tag bad" style="font-size:10px;">Inconsistente</span></td>
             <td class="cd-nw" style="text-align:right;">${fmtBRL(a.saidas)}</td>
             <td class="cd-nw" style="text-align:right;">${fmtBRL(a.dimp)}</td>
             <td class="cd-nw" style="text-align:right;">${fmtBRL(a.pgdas)}</td>
             <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(a.divergencia)}</td>
             <td class="cd-nw">${a.temPdf?`<a href="/api/sefa-extrato/${i.empresaId}/${esc(a.ano)}/pdf" target="_blank" rel="noopener">📄 Abrir</a>`:'<span style="color:var(--ink-soft);">—</span>'}</td>
-            ${k===0?`<td rowspan="${anos.length*2}" class="cd-nw" style="font-size:12px; color:var(--ink-soft); vertical-align:top;">${i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'}</td>${podeConsultar?`<td rowspan="${anos.length*2}" class="cd-nw" style="text-align:right; vertical-align:top;"><a href="#" class="sefa-ext-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a></td>`:''}`:''}
-          </tr><tr class="sefa-ext-det" data-det="${i.empresaId}-${esc(a.ano)}" style="display:none;"><td colspan="6" style="background:var(--paper);">
+            <td style="font-size:12px; color:var(--ink-soft);">${k===0?(i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'):''}</td>
+            ${podeConsultar?`<td class="cd-nw" style="text-align:right;">${k===0?`<a href="#" class="sefa-ext-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a>`:''}</td>`:''}
+          </tr><tr class="sefa-ext-det" data-det="${i.empresaId}-${esc(a.ano)}" style="display:none;"><td></td><td colspan="${nCols-1}" style="background:var(--paper);">
             ${a.meses.length?`<table class="data-table" style="margin:0;"><thead><tr><th>Mês</th><th>Situação</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th></tr></thead><tbody>
               ${a.meses.map(m=>`<tr><td class="cd-nw">${esc(mesRef(m.referencia))}</td><td><span class="tag ${/inconsist/i.test(m.status||'')?'bad':'ok'}" style="font-size:10px;">${esc(m.status||'—')}</span>${m.omisso?' <span class="tag warn" style="font-size:10px;">PGDAS omisso</span>':''}</td><td class="cd-nw" style="text-align:right;">${fmtBRL(m.saidas)}</td><td class="cd-nw" style="text-align:right;">${fmtBRL(m.dimp)}</td><td class="cd-nw" style="text-align:right;">${fmtBRL(m.pgdas)}</td><td class="cd-nw" style="text-align:right;${m.divergencia>0?' font-weight:700; color:var(--debit);':''}">${fmtBRL(m.divergencia)}</td></tr>`).join('')}
             </tbody></table>`:'<span style="color:var(--ink-soft); font-size:12px;">Sem o detalhe mês a mês deste ano.</span>'}
