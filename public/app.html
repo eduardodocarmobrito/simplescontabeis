@@ -1350,9 +1350,43 @@ function confirmarReenvioModal(ja){
       + `<div class="modal-actions" style="margin-top:16px; display:flex; gap:8px; justify-content:flex-end;">`
       + `<button class="btn" id="reenvNao">Cancelar</button><button class="btn primary" id="reenvSim">Enviar novamente</button></div>`, '560px');
     let resolvido=false;
-    const fim = v=>{ if(resolvido) return; resolvido=true; closeModal(); resolve(v); };
+    const noFundo = e=>{ if(e.target.id==='modalBg') fim(false); };
+    const fim = v=>{ if(resolvido) return; resolvido=true; document.getElementById('modalBg').removeEventListener('click', noFundo); closeModal(); resolve(v); };
+    document.querySelector('#modalBody .modal-close-x').addEventListener('click', ()=>fim(false));
+    document.getElementById('modalBg').addEventListener('click', noFundo);
     document.getElementById('reenvNao').addEventListener('click', ()=>fim(false));
     document.getElementById('reenvSim').addEventListener('click', ()=>fim(true));
+  });
+}
+// NFS-e › Notas emitidas: escolhe pra quais números (WhatsApp) e e-mails do tomador a nota vai.
+// Devolve { telefones:[], emails:[] } ou null se cancelou. Números vêm marcados; e-mails, desmarcados.
+function nfseEscolherDestinatariosModal(info, canal){
+  return new Promise(resolve=>{
+    const tels = info.telefones||[], emails = info.emails||[];
+    const bloco = (titulo, vazio, linhas) => `<div style="font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--ink-soft); margin:12px 0 4px;">${titulo}</div>`
+      + `<div style="border:1px solid var(--rule); border-radius:8px; padding:8px 12px;">${linhas || `<span style="font-size:12.5px; color:var(--ink-soft);">${vazio}</span>`}</div>`;
+    openModal(`<h3>Enviar NFS-e nº ${esc(String(info.numero||''))}</h3>`
+      + `<div style="font-size:13px; line-height:1.5;">Marque para quem enviar${info.tomadorNome?` — <b>${esc(info.tomadorNome)}</b>`:''}:</div>`
+      + bloco(`WhatsApp — ${canal==='meta'?'número oficial (Meta)':'número de atendimento do escritório'}`, 'Nenhum número com "Receber WhatsApp" no cadastro do tomador.',
+          tels.map(t=>`<label class="checkbox-row"><input type="checkbox" class="nfseDestTel" value="${esc(t.telefone)}" checked> <span>💬 <b>${esc(t.telefone)}</b>${t.nome?` <span style="color:var(--ink-soft);">— ${esc(t.nome)}</span>`:''}</span></label>`).join(''))
+      + bloco('E-mail', 'Nenhum e-mail com "Receber e-mails" no cadastro do tomador.',
+          emails.length && !info.emailOk ? '<span style="font-size:12.5px; color:var(--debit);">E-mail corporativo do escritório não configurado (Configurações › E-mail corporativo).</span>'
+          : emails.map(m=>`<label class="checkbox-row"><input type="checkbox" class="nfseDestEmail" value="${esc(m.email)}"> <span>✉️ <b>${esc(m.email)}</b>${m.nome?` <span style="color:var(--ink-soft);">— ${esc(m.nome)}</span>`:''}</span></label>`).join(''))
+      + `<div class="modal-actions" style="margin-top:16px; display:flex; gap:8px; justify-content:flex-end;">`
+      + `<button class="btn" id="nfseDestNao">Cancelar</button><button class="btn primary" id="nfseDestSim">Enviar</button></div>`, '520px');
+    let done = false;
+    const noFundo = e=>{ if(e.target.id==='modalBg') fim(null); };
+    const fim = v=>{ if(done) return; done = true; document.getElementById('modalBg').removeEventListener('click', noFundo); closeModal(); resolve(v); };
+    // Fechar pelo × ou clicando fora também conta como cancelar (senão o botão da nota ficava travado).
+    document.querySelector('#modalBody .modal-close-x').addEventListener('click', ()=>fim(null));
+    document.getElementById('modalBg').addEventListener('click', noFundo);
+    document.getElementById('nfseDestNao').addEventListener('click', ()=>fim(null));
+    document.getElementById('nfseDestSim').addEventListener('click', ()=>{
+      const telefones = [...document.querySelectorAll('.nfseDestTel:checked')].map(x=>x.value);
+      const emailsSel = [...document.querySelectorAll('.nfseDestEmail:checked')].map(x=>x.value);
+      if(!telefones.length && !emailsSel.length){ toast('Marque pelo menos um número ou e-mail.','err'); return; }
+      fim({ telefones, emails: emailsSel });
+    });
   });
 }
 // Caixa de confirmação de envio de e-mail de um documento da grade Envio de Documentos: mostra pra
@@ -9811,15 +9845,31 @@ async function renderNfseNotasDetalhe(empresaId){
   box.querySelectorAll('[data-act="baixar-pdf"]').forEach(b=>b.addEventListener('click', ()=>{
     window.open('/api/nfse/emissoes/'+b.dataset.id+'/danfse', '_blank');
   }));
+  // Envio manual da nota: 1º avisa se o mesmo documento já foi enviado ("Enviar novamente"); depois lista os
+  // números e e-mails cadastrados do tomador pra marcar quem recebe (pedido do usuário 2026-12-07).
   box.querySelectorAll('[data-act="enviar-whatsapp-nfse"]').forEach(b=>b.addEventListener('click', async ()=>{
     const rotuloOriginal = b.textContent;
-    b.disabled = true; b.textContent = 'Enviando…';
+    const soltar = ()=>{ b.disabled = false; b.textContent = rotuloOriginal; };
+    b.disabled = true; b.textContent = '…';
     try{
-      const r = await enviarWhatsappDocComConfirmacao('/nfse/emissoes/'+b.dataset.id+'/enviar-whatsapp', { canal:b.dataset.canal });
-      if(r && r.cancelado){ b.disabled = false; b.textContent = rotuloOriginal; return; }
-      toast('Enviado por WhatsApp'+(r.falhas?' (algum contato falhou)':'')+'.','ok');
+      const info = await api('/nfse/emissoes/'+b.dataset.id+'/contatos-envio');
+      if(!(info.telefones||[]).length && !(info.emails||[]).length){ toast('O tomador desta nota não tem WhatsApp nem e-mail cadastrado (marque "Receber WhatsApp" / "Receber e-mails" no contato dele, em Empresas).','err'); return soltar(); }
+      let confirmarReenvio = false;
+      if(info.jaEnviado){ if(!(await confirmarReenvioModal(info.jaEnviado))) return soltar(); confirmarReenvio = true; }
+      const sel = await nfseEscolherDestinatariosModal(info, b.dataset.canal);
+      if(!sel) return soltar();
+      b.textContent = 'Enviando…';
+      const corpo = { canal:b.dataset.canal, telefones: sel.telefones, emails: sel.emails };
+      if(confirmarReenvio) corpo.confirmarReenvio = true;
+      const r = await enviarWhatsappDocComConfirmacao('/nfse/emissoes/'+b.dataset.id+'/enviar-whatsapp', corpo);
+      if(r && r.cancelado) return soltar();
+      const partes = [];
+      if(r.enviados) partes.push(`WhatsApp para ${r.enviados} número(s)`);
+      if(r.emailEnviados) partes.push(`e-mail para ${r.emailEnviados} endereço(s)`);
+      const falhas = [r.falhas?`WhatsApp falhou em ${r.falhas}: ${r.erroWhatsapp||''}`:'', r.emailErro?`e-mail falhou: ${r.emailErro}`:''].filter(Boolean);
+      toast('Enviado: '+partes.join(' e ')+'.'+(falhas.length?' Atenção — '+falhas.join(' · '):''), falhas.length?'err':'ok');
       renderNfseNotas();
-    }catch(e){ toast(e.message,'err'); b.disabled = false; b.textContent = rotuloOriginal; }
+    }catch(e){ toast(e.message,'err'); soltar(); }
   }));
   box.querySelectorAll('[data-act="reenviar-cancelamento"]').forEach(b=>b.addEventListener('click', async ()=>{
     b.disabled = true; b.textContent = 'Reenviando…';

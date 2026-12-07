@@ -21999,6 +21999,39 @@ app.get("/api/nfse/emissoes/:id/danfse", blockCliente, requirePermissao("nfse", 
 });
 // Manda o DANFSe já emitido direto pro(s) contato(s) de WhatsApp da empresa — mesmo caminho da
 // Envio de Documentos, só que direto da tela de NFS-e, sem precisar anexar o PDF manualmente lá.
+// Contatos do TOMADOR pra escolher na hora do envio manual da nota (pedido do usuário 2026-12-07): os números
+// com "Receber WhatsApp" e os e-mails com "Receber e-mails" de todas as empresas com o CNPJ/CPF do tomador;
+// sem cadastro, caem o telefone/e-mail avulsos digitados na emissão.
+function nfseContatosDoTomador(row: any): { telefones: { telefone: string; nome: string }[]; emails: { email: string; nome: string }[] } {
+  const ids = empresasClientePorDocumento(row.tomador_documento).map((e) => e.id);
+  const tels = new Map<string, { telefone: string; nome: string }>();
+  const emails = new Map<string, { email: string; nome: string }>();
+  for (const id of ids) {
+    for (const c of sqlite.prepare(`SELECT nome, email, telefone, receber_emails, receber_whatsapp FROM empresa_contatos WHERE empresa_id = ?`).all(id) as any[]) {
+      const dig = String(c.telefone || "").replace(/\D/g, "");
+      if (c.receber_whatsapp && dig.length >= 10 && !tels.has(dig)) tels.set(dig, { telefone: String(c.telefone).trim(), nome: c.nome || "" });
+      const em = String(c.email || "").trim();
+      if (c.receber_emails && em && !emails.has(em.toLowerCase())) emails.set(em.toLowerCase(), { email: em, nome: c.nome || "" });
+    }
+  }
+  const digAvulso = String(row.tomador_telefone || "").replace(/\D/g, "");
+  if (!tels.size && digAvulso.length >= 10) tels.set(digAvulso, { telefone: String(row.tomador_telefone).trim(), nome: "informado na emissão" });
+  const emAvulso = String(row.tomador_email || "").trim();
+  if (!emails.size && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(emAvulso)) emails.set(emAvulso.toLowerCase(), { email: emAvulso, nome: "informado na emissão" });
+  return { telefones: [...tels.values()], emails: [...emails.values()] };
+}
+app.get("/api/nfse/emissoes/:id/contatos-envio", blockCliente, requirePermissao("nfse", "editar"), async (req, res) => {
+  const row = sqlite.prepare(`SELECT * FROM nfse_emissoes WHERE id = ?`).get(Number(req.params.id)) as any;
+  if (!row) return res.status(404).json({ error: "Emissão não encontrada." });
+  const user = (req as any).user;
+  if (!podeAcessarEmpresa(user, row.empresa_id)) return res.status(403).json({ error: "Sem acesso a esta empresa." });
+  if (row.status !== "emitida") return res.status(400).json({ error: "Só é possível enviar uma NFS-e já emitida." });
+  const c = nfseContatosDoTomador(row);
+  // Mesma trava anti-reenvio da rota de envio, só que avisada ANTES de escolher os destinatários.
+  let jaEnviado: any = null;
+  try { const { pdf } = await nfseObterDanfsePdf(row); if (pdf) jaEnviado = whatsappDocAnterior(user.escritorioId, hashDocBuffer(pdf)); } catch { /* sem o PDF agora, a rota de envio avisa */ }
+  res.json({ tomadorNome: row.tomador_nome || "", numero: row.numero_nfse || row.numero_dps, ...c, emailOk: emailConfigurado(user.escritorioId), jaEnviado });
+});
 app.post("/api/nfse/emissoes/:id/enviar-whatsapp", blockCliente, requirePermissao("nfse", "editar"), async (req, res) => {
   const row = sqlite.prepare(`SELECT * FROM nfse_emissoes WHERE id = ?`).get(Number(req.params.id)) as any;
   if (!row) return res.status(404).json({ error: "Emissão não encontrada." });
@@ -22016,8 +22049,19 @@ app.post("/api/nfse/emissoes/:id/enviar-whatsapp", blockCliente, requirePermissa
   const tomadorEmpresas = empresasClientePorDocumento(row.tomador_documento);
   let contatos = whatsappContatosDeEmpresas(tomadorEmpresas.map((e) => e.id));
   if (!contatos.length && row.tomador_telefone) contatos = [{ telefone: row.tomador_telefone }];
-  if (!contatos.length) {
-    return res.status(400).json({ error: 'O tomador desta nota não tem contato de WhatsApp cadastrado (marque "Receber WhatsApp" no contato dele, em Configurações › E-mail corporativo, ou cadastre a empresa em Empresas).' });
+  // Seleção feita na tela (telefones/emails): só vai pra quem foi marcado, e só pra quem está na lista do
+  // tomador. Sem os campos no body = comportamento antigo (todos os WhatsApp, nenhum e-mail).
+  const selecaoNaTela = Array.isArray(req.body?.telefones) || Array.isArray(req.body?.emails);
+  if (Array.isArray(req.body?.telefones)) {
+    const marcados = new Set(req.body.telefones.map((t: any) => String(t).replace(/\D/g, "")));
+    contatos = contatos.filter((c) => marcados.has(String(c.telefone).replace(/\D/g, "")));
+  }
+  const emailsPermitidos = new Map(nfseContatosDoTomador(row).emails.map((e) => [e.email.toLowerCase(), e.email]));
+  const emailsDestino: string[] = Array.isArray(req.body?.emails)
+    ? [...new Set(req.body.emails.map((e: any) => emailsPermitidos.get(String(e).trim().toLowerCase())).filter(Boolean))] as string[]
+    : [];
+  if (!contatos.length && !emailsDestino.length) {
+    return res.status(400).json({ error: selecaoNaTela ? "Marque pelo menos um número ou e-mail." : 'O tomador desta nota não tem contato de WhatsApp cadastrado (marque "Receber WhatsApp" no contato dele, em Configurações › E-mail corporativo, ou cadastre a empresa em Empresas).' });
   }
   const { pdf, erro: erroPdf } = await nfseObterDanfsePdf(row);
   if (!pdf) return res.status(502).json({ error: erroPdf });
@@ -22040,11 +22084,29 @@ app.post("/api/nfse/emissoes/:id/enviar-whatsapp", blockCliente, requirePermissa
     }
   }
   if (enviados > 0) sqlite.prepare(`UPDATE nfse_emissoes SET whatsapp_enviado = 1, whatsapp_erro = NULL WHERE id = ?`).run(row.id);
-  else sqlite.prepare(`UPDATE nfse_emissoes SET whatsapp_erro = ? WHERE id = ?`).run(erros[0] || "Falha desconhecida.", row.id);
-  if (!enviados) {
-    res.status(502).json({ error: erros[0] || "Não consegui enviar por WhatsApp." });
+  else if (contatos.length) sqlite.prepare(`UPDATE nfse_emissoes SET whatsapp_erro = ? WHERE id = ?`).run(erros[0] || "Falha desconhecida.", row.id);
+  // E-mails marcados na tela: a mesma nota (PDF) pelo e-mail corporativo do escritório.
+  let emailEnviados = 0;
+  let emailErro: string | null = null;
+  if (emailsDestino.length) {
+    const prestador = (sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(row.empresa_id) as any)?.nome || "";
+    const numero = row.numero_nfse || row.numero_dps;
+    const assunto = `NFS-e nº ${numero}${prestador ? " — " + prestador : ""}`;
+    const corpo = `Segue em anexo a NFS-e nº ${numero}${row.competencia ? `, competência ${String(row.competencia).slice(5, 7)}/${String(row.competencia).slice(0, 4)}` : ""}${prestador ? `, emitida por ${prestador}` : ""}${row.tomador_nome ? ` para ${row.tomador_nome}` : ""}.`;
+    const empresaLog = tomadorEmpresas[0]?.id ?? row.empresa_id;
+    try {
+      await enviarEmail(user.escritorioId, { to: emailsDestino, subject: assunto, text: corpo, attachments: [{ filename: arquivo.nome, content: arquivo.buffer }] });
+      emailEnviados = emailsDestino.length;
+      sqlite.prepare(`INSERT INTO emails_enviados (empresa_id, destinatarios, assunto, corpo, enviado_por, status) VALUES (?, ?, ?, ?, ?, 'ok')`).run(empresaLog, emailsDestino.join(", "), assunto, corpo, user.id);
+    } catch (e: any) {
+      emailErro = String(e.message || e);
+      sqlite.prepare(`INSERT INTO emails_enviados (empresa_id, destinatarios, assunto, corpo, enviado_por, status, erro) VALUES (?, ?, ?, ?, ?, 'erro', ?)`).run(empresaLog, emailsDestino.join(", "), assunto, corpo, user.id, emailErro.slice(0, 500));
+    }
+  }
+  if (!enviados && !emailEnviados) {
+    res.status(502).json({ error: erros[0] || (emailErro ? `E-mail: ${emailErro}` : "Não consegui enviar.") });
   } else {
-    res.json({ ok: true, enviados, falhas: erros.length });
+    res.json({ ok: true, enviados, falhas: erros.length, erroWhatsapp: erros[0] || null, emailEnviados, emailErro });
   }
 });
 // Download em lote — zip com XML e/ou PDF de várias emissões de uma vez (selecionadas na tela).
