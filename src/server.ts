@@ -23591,6 +23591,7 @@ app.put("/api/nfse/agendamento/itens/:itemId", blockCliente, requirePermissao("c
       b.ativo !== undefined ? (b.ativo ? 1 : 0) : existente.ativo,
       itemId
     );
+  honorarioSincronizarDaNfse(existente.empresa_id);
   res.json({ ok: true });
 });
 app.delete("/api/nfse/agendamento/itens/:itemId", blockCliente, requirePermissao("configuracoes", "editar"), (req, res) => {
@@ -23736,6 +23737,7 @@ app.post("/api/nfse/agendamento/planilha-importar", blockCliente, requirePermiss
       if (!item) item = sqlite.prepare(`SELECT id FROM nfse_agendamento_itens WHERE empresa_id=? AND modelo_id IS NULL AND COALESCE(descricao_servico,'')='' AND COALESCE(valor_servico,0)=0 LIMIT 1`).get(empresa.id) as any;
       if (item) sqlite.prepare(`UPDATE nfse_agendamento_itens SET modelo_id=COALESCE(?,modelo_id), descricao_servico=?, valor_servico=COALESCE(?,valor_servico), ativo=1, updated_at=datetime('now') WHERE id=?`).run(modeloId, descricao || null, valor, item.id);
       else sqlite.prepare(`INSERT INTO nfse_agendamento_itens (empresa_id, modelo_id, descricao_servico, valor_servico, ativo) VALUES (?, ?, ?, ?, 1)`).run(empresa.id, modeloId, descricao || null, valor);
+      honorarioSincronizarDaNfse(empresa.id);
       servicoFeito = true;
       servicosCount++;
     }
@@ -27051,6 +27053,51 @@ app.post("/api/asaas/webhook", (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- Honorário contábil: um valor só no Financeiro e na emissão automática da NFS-e ----------
+// Pedido do usuário (2026-12-08): o valor dos honorários contábeis já estava preenchido em NFS-e › emissão
+// automática (nfse_agendamento_itens) e o Financeiro › Honorários por empresa (honorarios) estava zerado.
+// Agora é o mesmo número nas duas telas: mudou num lado, grava no outro (e o Relatório de empresas lê daqui).
+// "Honorário contábil" da empresa = o serviço da emissão automática cujo MODELO (ou, na falta, a descrição)
+// fala em "contáb…" — os outros serviços (ex.: "Honorários Sistema") não entram.
+function honorarioItemContabil(empresaId: number): any | null {
+  const itens = sqlite
+    .prepare(`SELECT i.*, m.nome as modelo_nome FROM nfse_agendamento_itens i LEFT JOIN nfse_modelos m ON m.id = i.modelo_id WHERE i.empresa_id = ? ORDER BY i.ativo DESC, i.id`)
+    .all(empresaId) as any[];
+  const norm = (v: any) => String(v || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return itens.find((i) => /contab/.test(norm(i.modelo_nome))) || itens.find((i) => /contab/.test(norm(i.descricao_servico))) || null;
+}
+// NFS-e → Financeiro. Cria o honorário (dia 10, cobrança ativa) se ainda não existir; se existir, troca só o valor.
+function honorarioSincronizarDaNfse(empresaId: number): void {
+  try {
+    const item = honorarioItemContabil(empresaId);
+    const valor = Number(item?.valor_servico);
+    if (!item || !(valor > 0)) return;
+    sqlite
+      .prepare(
+        `INSERT INTO honorarios (empresa_id, valor, dia_vencimento, ativo, updated_at) VALUES (?, ?, 10, 1, datetime('now'))
+         ON CONFLICT(empresa_id) DO UPDATE SET valor = excluded.valor, updated_at = datetime('now') WHERE honorarios.valor IS NOT excluded.valor`
+      )
+      .run(empresaId, valor);
+  } catch (e: any) {
+    console.error("[honorários] sincronização a partir da NFS-e:", empresaId, e.message);
+  }
+}
+// Financeiro → NFS-e. Só troca o valor de um serviço que JÁ existe (nunca cria emissão automática por aqui) e
+// só com valor positivo (zerar o honorário no Financeiro não zera a nota).
+function honorarioSincronizarParaNfse(empresaId: number, valor: number): void {
+  try {
+    const item = honorarioItemContabil(empresaId);
+    if (!item || !(valor > 0) || Number(item.valor_servico) === valor) return;
+    sqlite.prepare(`UPDATE nfse_agendamento_itens SET valor_servico = ?, updated_at = datetime('now') WHERE id = ?`).run(valor, item.id);
+  } catch (e: any) {
+    console.error("[honorários] sincronização para a NFS-e:", empresaId, e.message);
+  }
+}
+// Carga inicial (uma vez): traz pro Financeiro o que já estava preenchido na emissão automática.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'honorarios_da_nfse_20261208'`).get()) {
+  for (const r of sqlite.prepare(`SELECT DISTINCT empresa_id FROM nfse_agendamento_itens`).all() as any[]) honorarioSincronizarDaNfse(r.empresa_id);
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('honorarios_da_nfse_20261208')`);
+}
 // ---------- Financeiro (honorários) ----------
 app.get("/api/financeiro/honorarios", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const user = (req as any).user;
@@ -27059,6 +27106,9 @@ app.get("/api/financeiro/honorarios", blockCliente, requirePermissao("financeiro
     .all() as any[];
   const visiveis = empresasVisiveis(user);
   if (visiveis !== null) rows = rows.filter((r) => visiveis.includes(r.empresa_id));
+  // vinculoNfse: este valor é o mesmo do serviço de honorários contábeis da emissão automática da NFS-e.
+  const comItem = new Set((sqlite.prepare(`SELECT DISTINCT empresa_id FROM nfse_agendamento_itens`).all() as any[]).map((r) => r.empresa_id));
+  for (const r of rows) r.vinculoNfse = comItem.has(r.empresa_id) && !!honorarioItemContabil(r.empresa_id);
   res.json({ items: rows });
 });
 app.put("/api/financeiro/honorarios/:empresaId", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
@@ -27071,6 +27121,7 @@ app.put("/api/financeiro/honorarios/:empresaId", blockCliente, requirePermissao(
        ON CONFLICT(empresa_id) DO UPDATE SET valor=excluded.valor, dia_vencimento=excluded.dia_vencimento, ativo=excluded.ativo, observacao=excluded.observacao, updated_at=datetime('now')`
     )
     .run(empresaId, Number(valor) || 0, Number(diaVencimento) || 10, ativo === false ? 0 : 1, observacao || null);
+  honorarioSincronizarParaNfse(empresaId, Number(valor) || 0);
   res.json({ ok: true });
 });
 
