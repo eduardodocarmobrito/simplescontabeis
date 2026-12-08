@@ -30462,14 +30462,24 @@ async function atualizarStatusAssinaturaContrato(row: any, token: string) {
   if (!cols.some((c) => c.name === "acesso_erro")) sqlite.exec(`ALTER TABLE propostas ADD COLUMN acesso_erro TEXT`);
 }
 // O que a rotina faz, uma única vez por proposta (acesso_criado_em):
-//  1. Módulos "reforma" e "nfe-busca" liberados pra todos os CNPJs da proposta. A cobrança inteira fica
-//     na empresa principal, com o preço da proposta (já com desconto) e SEM pular o pagamento — igual
-//     ao contrato de NFS-e: o cliente paga em Assinatura. Item isento e os demais CNPJs do grupo entram
+//  1. Módulos "reforma" e "nfe-busca" liberados pra todos os CNPJs da proposta, JÁ COM ACESSO (pedido
+//     2026-12-08: contrato assinado = módulo liberado) até o primeiro vencimento da mensalidade; daí em
+//     diante a cobrança segue em Assinatura, na empresa principal, com o preço da proposta. Item isento e os demais CNPJs do grupo entram
 //     como cortesia (até 2099), porque a mensalidade do grupo já é cobrada na principal.
 //  2. Usuário Cliente com a senha padrão. E-mail = o que o representante usou pra assinar na Autentique
 //     (quem assinou de fato); sem isso, o e-mail do contrato. Nunca reaproveita e-mail de quem é da
 //     equipe (cadastro de empresa com o e-mail do próprio escritório) — nesse caso grava o erro.
 //  3. Aviso por e-mail com usuário e senha (e WhatsApp, se houver telefone no contrato).
+// Até quando o módulo fica liberado logo após a assinatura: o primeiro vencimento da mensalidade (dia
+// do contrato) que caia pelo menos 15 dias à frente. Depois disso segue a cobrança normal em Assinatura.
+function propostaPrimeiroVencimento(diaVencimento: any, baseIso?: string): string {
+  const dia = Math.min(28, Math.max(1, Math.round(Number(diaVencimento)) || 10));
+  const base = baseIso ? new Date(baseIso.replace(" ", "T") + "Z") : new Date();
+  const minimo = new Date(base.getTime() - 3 * 3600_000 + 15 * 86400_000);
+  let ano = minimo.getUTCFullYear(), mes = minimo.getUTCMonth();
+  if (minimo.getUTCDate() > dia) { mes++; if (mes > 11) { mes = 0; ano++; } }
+  return `${ano}-${String(mes + 1).padStart(2, "0")}-${String(dia).padStart(2, "0")} 23:59:59`;
+}
 async function propostaProcessarContratoAssinado(contratoId: number): Promise<void> {
   const p = sqlite.prepare(`SELECT * FROM propostas WHERE contrato_id = ? AND acesso_criado_em IS NULL`).get(contratoId) as any;
   if (!p) return;
@@ -30502,6 +30512,7 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
       { chave: "nfe-busca", mensal: r.valores.buscaFinal, isento: !!r.config.buscaIsento },
       { chave: "reforma", mensal: r.valores.reformaFinal, isento: !!r.config.reformaIsento },
     ];
+    const liberadoAte = propostaPrimeiroVencimento(dados.dia_vencimento);
     for (const empresaId of empresasIds) {
       for (const it of itens) {
         const ehPrincipal = empresaId === principal;
@@ -30512,10 +30523,10 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
         if (!ja) {
           sqlite
             .prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, assinatura_ativa_ate, valor_mensal_custom, valor_implantacao_custom) VALUES (?, ?, datetime('now'), datetime('now'), ?, ?, ?)`)
-            .run(empresaId, it.chave, cortesia ? "2099-12-31 23:59:59" : null, mensal, implantacao);
+            .run(empresaId, it.chave, cortesia ? "2099-12-31 23:59:59" : liberadoAte, mensal, implantacao);
         } else if (!String(ja.assinatura_ativa_ate || "").startsWith("2099")) {
           // Já tinha o módulo (teste/assinatura): só passa a valer o preço do contrato. Cortesia existente fica como está.
-          sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?${cortesia ? `, assinatura_ativa_ate = '2099-12-31 23:59:59'` : ""} WHERE id = ?`).run(mensal, implantacao, ja.id);
+          sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?, assinatura_ativa_ate = CASE WHEN ? = 1 THEN '2099-12-31 23:59:59' WHEN assinatura_ativa_ate IS NULL OR assinatura_ativa_ate < ? THEN ? ELSE assinatura_ativa_ate END WHERE id = ?`).run(mensal, implantacao, cortesia ? 1 : 0, liberadoAte, liberadoAte, ja.id);
         }
         sqlite.prepare(`DELETE FROM empresa_modulos_preco_previo WHERE empresa_id = ? AND modulo_chave = ?`).run(empresaId, it.chave);
       }
@@ -30533,7 +30544,7 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
       contaNova = true;
       // Usuário novo nasce vendo só o que foi contratado; o escritório amplia em Usuários se quiser.
       const insPag = sqlite.prepare(`INSERT OR IGNORE INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, ?)`);
-      for (const pagina of Object.keys(PAGINA_CLIENTE_MODULO_PAGO)) insPag.run(userId, pagina);
+      for (const pagina of [...Object.keys(PAGINA_CLIENTE_MODULO_PAGO), "minha-assinatura"]) insPag.run(userId, pagina);
     }
     const insCe = sqlite.prepare(`INSERT OR IGNORE INTO cliente_empresas (user_id, empresa_id) VALUES (?, ?)`);
     for (const empresaId of empresasIds) insCe.run(userId, empresaId);
@@ -30562,6 +30573,21 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
     try { await whatsappEnviarBoasVindasModulo(p.escritorio_id, telefone, { nome: nomeCliente, modulo: modulosTxt, link: SITE_URL_PADRAO }); }
     catch (e: any) { console.error(`[proposta-cliente] proposta #${p.id}: falha no WhatsApp de boas-vindas:`, e.message); }
   }
+}
+// Correção única: quem teve o acesso criado pela 1ª versão da rotina ficou com o módulo "aguardando
+// pagamento" (sem acesso) e sem a página Assinatura — libera até o primeiro vencimento e mostra a página.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_liberado_20261208'`).get()) {
+  for (const p of sqlite.prepare(`SELECT p.*, c.dados_preenchidos FROM propostas p JOIN contratos c ON c.id = p.contrato_id WHERE p.acesso_criado_em IS NOT NULL`).all() as any[]) {
+    let dados: any = {};
+    try { dados = JSON.parse(p.dados_preenchidos || "{}"); } catch {}
+    sqlite
+      .prepare(`UPDATE empresa_modulos SET assinatura_ativa_ate = ? WHERE empresa_id = ? AND modulo_chave IN ('reforma', 'nfe-busca') AND assinatura_ativa_ate IS NULL`)
+      .run(propostaPrimeiroVencimento(dados.dia_vencimento, p.acesso_criado_em), p.empresa_id);
+    const u = sqlite.prepare(`SELECT id FROM app_users WHERE lower(email) = ? AND perfil = 'Cliente'`).get(String(p.acesso_email || "").toLowerCase()) as any;
+    if (u && sqlite.prepare(`SELECT 1 FROM cliente_paginas_visiveis WHERE user_id = ?`).get(u.id))
+      sqlite.prepare(`INSERT OR IGNORE INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, 'minha-assinatura')`).run(u.id);
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_acesso_liberado_20261208')`);
 }
 // Situação do acesso do cliente de um contrato vindo de proposta (pra tela mostrar o que aconteceu).
 function propostaAcessoDoContrato(contratoId: number): { email: string | null; criadoEm: string | null; erro: string | null } | null {
