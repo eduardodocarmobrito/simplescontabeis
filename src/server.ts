@@ -30203,6 +30203,7 @@ app.get("/api/contratos/:id", blockCliente, requirePermissao("contratos", "visua
     autentiqueDocumentId: row.autentique_document_id,
     statusAssinatura: row.status_assinatura,
     assinatarios: row.assinatura_detalhe_json ? JSON.parse(row.assinatura_detalhe_json) : null,
+    acessoCliente: propostaAcessoDoContrato(row.id),
   });
 });
 app.put("/api/contratos/:id", blockCliente, requirePermissao("contratos", "editar"), (req, res) => {
@@ -30443,7 +30444,129 @@ async function atualizarStatusAssinaturaContrato(row: any, token: string) {
   } else if (status.algumRejeitou) {
     sqlite.prepare(`UPDATE contratos SET status_assinatura = 'rejeitado' WHERE id = ?`).run(row.id);
   }
+  if (status.todosAssinaram) {
+    // Assinado por todos = contrato em vigor: sai de "Rascunho" sozinho.
+    sqlite.prepare(`UPDATE contratos SET status = 'ativo' WHERE id = ? AND status = 'rascunho' AND tipo = 'contrato'`).run(row.id);
+    // Contrato de proposta Reforma + XML: libera os módulos e cria o usuário do cliente. Idempotente —
+    // roda também num contrato que já estava assinado antes desta rotina existir (botão "Atualizar status").
+    try { await propostaProcessarContratoAssinado(row.id); }
+    catch (e: any) { console.error(`[proposta-cliente] contrato #${row.id}:`, e.message); }
+  }
   return status;
+}
+// ---- Proposta Reforma + XML (cliente): contrato assinado por todos → acesso do cliente ----
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(propostas)`).all() as any[];
+  if (!cols.some((c) => c.name === "acesso_criado_em")) sqlite.exec(`ALTER TABLE propostas ADD COLUMN acesso_criado_em TEXT`);
+  if (!cols.some((c) => c.name === "acesso_email")) sqlite.exec(`ALTER TABLE propostas ADD COLUMN acesso_email TEXT`);
+  if (!cols.some((c) => c.name === "acesso_erro")) sqlite.exec(`ALTER TABLE propostas ADD COLUMN acesso_erro TEXT`);
+}
+// O que a rotina faz, uma única vez por proposta (acesso_criado_em):
+//  1. Módulos "reforma" e "nfe-busca" liberados pra todos os CNPJs da proposta. A cobrança inteira fica
+//     na empresa principal, com o preço da proposta (já com desconto) e SEM pular o pagamento — igual
+//     ao contrato de NFS-e: o cliente paga em Assinatura. Item isento e os demais CNPJs do grupo entram
+//     como cortesia (até 2099), porque a mensalidade do grupo já é cobrada na principal.
+//  2. Usuário Cliente com a senha padrão. E-mail = o que o representante usou pra assinar na Autentique
+//     (quem assinou de fato); sem isso, o e-mail do contrato. Nunca reaproveita e-mail de quem é da
+//     equipe (cadastro de empresa com o e-mail do próprio escritório) — nesse caso grava o erro.
+//  3. Aviso por e-mail com usuário e senha (e WhatsApp, se houver telefone no contrato).
+async function propostaProcessarContratoAssinado(contratoId: number): Promise<void> {
+  const p = sqlite.prepare(`SELECT * FROM propostas WHERE contrato_id = ? AND acesso_criado_em IS NULL`).get(contratoId) as any;
+  if (!p) return;
+  const contrato = sqlite.prepare(`SELECT * FROM contratos WHERE id = ?`).get(contratoId) as any;
+  if (!contrato || contrato.status_assinatura !== "assinado") return;
+  const r = propostaMontarResposta(p);
+  const principal = Number(p.empresa_id);
+  const empresasIds = [...new Set<number>([principal, ...(r.empresasIds as number[])])];
+  const falha = (msg: string) => sqlite.prepare(`UPDATE propostas SET acesso_erro = ?, updated_at = datetime('now') WHERE id = ?`).run(msg.slice(0, 500), p.id);
+
+  // ---- e-mail do usuário ----
+  let dados: Record<string, any> = {};
+  try { dados = JSON.parse(contrato.dados_preenchidos || "{}"); } catch {}
+  const cfgAss = sqlite.prepare(`SELECT * FROM contratos_assinatura_config WHERE escritorio_id = ?`).get(p.escritorio_id) as any;
+  const emailsSocios = new Set(assinaturaSociosDeConfig(cfgAss).map((s) => String(s.email || "").toLowerCase()).filter(Boolean));
+  let signatarios: any[] = [];
+  try { signatarios = JSON.parse(contrato.assinatura_detalhe_json || "[]"); } catch {}
+  const doCliente = signatarios.find((s) => s.acao === "SIGN" && s.assinadoEm && s.email && !emailsSocios.has(String(s.email).toLowerCase()));
+  const ehDaEquipe = (e: string) => !!sqlite.prepare(`SELECT 1 FROM app_users WHERE lower(email) = ? AND perfil <> 'Cliente'`).get(e);
+  const candidatos = [doCliente?.email, dados.email_licenciada].map((e) => String(e || "").trim().toLowerCase()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  const email = candidatos.find((e) => !emailsSocios.has(e) && !ehDaEquipe(e)) || "";
+  if (!email) { falha("Contrato assinado, mas não achei um e-mail do cliente pra criar o usuário (o e-mail do contrato é de alguém da equipe). Crie o usuário em Usuários."); return; }
+  const nomeCliente = String(dados.nome_representante_legal || doCliente?.nome || p.cliente_nome || email).trim();
+
+  let contaNova = false;
+  sqlite.exec("BEGIN");
+  try {
+    // ---- módulos ----
+    const itens: { chave: string; mensal: number; isento: boolean }[] = [
+      { chave: "nfe-busca", mensal: r.valores.buscaFinal, isento: !!r.config.buscaIsento },
+      { chave: "reforma", mensal: r.valores.reformaFinal, isento: !!r.config.reformaIsento },
+    ];
+    for (const empresaId of empresasIds) {
+      for (const it of itens) {
+        const ehPrincipal = empresaId === principal;
+        const cortesia = it.isento || !ehPrincipal;
+        const mensal = cortesia ? 0 : Math.round(it.mensal * 100) / 100;
+        const implantacao = ehPrincipal && it.chave === "reforma" ? Math.round(r.valores.implantacaoFinal * 100) / 100 : 0;
+        const ja = sqlite.prepare(`SELECT id, assinatura_ativa_ate FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(empresaId, it.chave) as any;
+        if (!ja) {
+          sqlite
+            .prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, assinatura_ativa_ate, valor_mensal_custom, valor_implantacao_custom) VALUES (?, ?, datetime('now'), datetime('now'), ?, ?, ?)`)
+            .run(empresaId, it.chave, cortesia ? "2099-12-31 23:59:59" : null, mensal, implantacao);
+        } else if (!String(ja.assinatura_ativa_ate || "").startsWith("2099")) {
+          // Já tinha o módulo (teste/assinatura): só passa a valer o preço do contrato. Cortesia existente fica como está.
+          sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?${cortesia ? `, assinatura_ativa_ate = '2099-12-31 23:59:59'` : ""} WHERE id = ?`).run(mensal, implantacao, ja.id);
+        }
+        sqlite.prepare(`DELETE FROM empresa_modulos_preco_previo WHERE empresa_id = ? AND modulo_chave = ?`).run(empresaId, it.chave);
+      }
+    }
+    // ---- usuário ----
+    let userId: number;
+    const existente = sqlite.prepare(`SELECT id FROM app_users WHERE lower(email) = ?`).get(email) as any;
+    if (existente) {
+      userId = existente.id; // já é Cliente (equipe foi barrada acima): só ganha as empresas do contrato
+    } else {
+      const info = sqlite
+        .prepare(`INSERT INTO app_users (nome, email, perfil, password_hash, escritorio_id, empresa_id) VALUES (?, ?, 'Cliente', ?, ?, ?)`)
+        .run(nomeCliente, email, hashPassword(SENHA_PADRAO_NOVO_CLIENTE), p.escritorio_id, principal);
+      userId = Number(info.lastInsertRowid);
+      contaNova = true;
+      // Usuário novo nasce vendo só o que foi contratado; o escritório amplia em Usuários se quiser.
+      const insPag = sqlite.prepare(`INSERT OR IGNORE INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, ?)`);
+      for (const pagina of Object.keys(PAGINA_CLIENTE_MODULO_PAGO)) insPag.run(userId, pagina);
+    }
+    const insCe = sqlite.prepare(`INSERT OR IGNORE INTO cliente_empresas (user_id, empresa_id) VALUES (?, ?)`);
+    for (const empresaId of empresasIds) insCe.run(userId, empresaId);
+    sqlite.prepare(`UPDATE propostas SET acesso_criado_em = datetime('now'), acesso_email = ?, acesso_erro = NULL, updated_at = datetime('now') WHERE id = ?`).run(email, p.id);
+    sqlite.exec("COMMIT");
+  } catch (e: any) {
+    sqlite.exec("ROLLBACK");
+    falha(`Falha ao liberar o acesso: ${e.message}`);
+    console.error(`[proposta-cliente] proposta #${p.id}: falha ao liberar o acesso:`, e.message);
+    return;
+  }
+
+  // ---- avisos (best-effort) ----
+  const modulosTxt = "Reforma Tributária (IBS/CBS) e Notas de Entradas/Saídas (XML)";
+  try {
+    const corpo = contaNova
+      ? `Olá, ${nomeCliente}!\n\nO contrato foi assinado e o seu acesso ao Simples Contábeis já está liberado, com os módulos ${modulosTxt}.\n\nAcesse: ${SITE_URL_PADRAO}\nUsuário (e-mail): ${email}\nSenha temporária: ${SENHA_PADRAO_NOVO_CLIENTE}\n\nPor segurança, troque a senha assim que entrar pela primeira vez.\n\nQualquer dúvida, é só chamar a gente.`
+      : `Olá, ${nomeCliente}!\n\nO contrato foi assinado e os módulos ${modulosTxt} já estão liberados no Simples Contábeis.\n\nAcesse: ${SITE_URL_PADRAO}\nUse seu e-mail (${email}) e a sua senha de sempre pra entrar.\n\nQualquer dúvida, é só chamar a gente.`;
+    await enviarEmail(p.escritorio_id, { to: [email], subject: "Seu acesso ao Simples Contábeis está liberado", text: corpo });
+  } catch (e: any) {
+    console.error(`[proposta-cliente] proposta #${p.id}: acesso criado, mas falhou o e-mail:`, e.message);
+    falha(`Acesso criado (${email}, senha padrão), mas o e-mail de aviso não foi enviado: ${e.message}`);
+  }
+  const telefone = String(dados.telefone_licenciada || "").trim();
+  if (telefone) {
+    try { await whatsappEnviarBoasVindasModulo(p.escritorio_id, telefone, { nome: nomeCliente, modulo: modulosTxt, link: SITE_URL_PADRAO }); }
+    catch (e: any) { console.error(`[proposta-cliente] proposta #${p.id}: falha no WhatsApp de boas-vindas:`, e.message); }
+  }
+}
+// Situação do acesso do cliente de um contrato vindo de proposta (pra tela mostrar o que aconteceu).
+function propostaAcessoDoContrato(contratoId: number): { email: string | null; criadoEm: string | null; erro: string | null } | null {
+  const p = sqlite.prepare(`SELECT acesso_email, acesso_criado_em, acesso_erro FROM propostas WHERE contrato_id = ?`).get(contratoId) as any;
+  return p ? { email: p.acesso_email || null, criadoEm: p.acesso_criado_em || null, erro: p.acesso_erro || null } : null;
 }
 const SITE_URL_PADRAO = "https://simplescontabeis.com.br";
 const SENHA_PADRAO_NOVO_CLIENTE = "@Simples123";
