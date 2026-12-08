@@ -18872,6 +18872,7 @@ async function propEnviarAssinada(urlBase, P, idInput){
   const fd = new FormData(); fd.append('arquivo', f);
   await api(urlBase+'/assinada', { method:'POST', body: fd });
 }
+let PROP_BUSCA = '';
 async function renderContratosPropostas(){
   if(PROPOSTA_ABERTA) return PROPOSTA_ABERTA.tipo==='escritorio' ? renderPropostaEscritorio(PROPOSTA_ABERTA.id) : renderPropostaEditor(PROPOSTA_ABERTA.id);
   const box = document.getElementById('contratosContent');
@@ -18882,6 +18883,10 @@ async function renderContratosPropostas(){
     <div class="row" style="margin-bottom:12px; justify-content:space-between;">
       <div style="font-size:13px; color:var(--ink-soft); max-width:680px;"><b>Cliente (Reforma + XML):</b> o site audita as notas reais de cada CNPJ e calcula a economia. <b>Escritório contábil:</b> proposta do sistema inteiro para implantar em outro escritório. As duas geram PDF timbrado e, aprovadas, o contrato.</div>
       <div class="row" style="gap:8px;"><button class="btn primary" id="btnNovaProposta">+ Proposta Reforma + XML (cliente)</button><button class="btn primary" id="btnNovaPropostaEsc">+ Proposta do sistema (escritório)</button></div>
+    </div>
+    <div class="row" style="margin-bottom:10px; align-items:flex-end; gap:12px;">
+      <div class="field" style="max-width:380px; flex:1; min-width:240px; margin:0;"><label for="propBusca">Pesquisar proposta</label><input type="text" id="propBusca" placeholder="Nº, cliente, tipo ou situação…" autocomplete="off" value="${esc(PROP_BUSCA)}"></div>
+      <div id="propBuscaInfo" style="font-size:12.5px; color:var(--ink-soft); padding-bottom:8px;"></div>
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
@@ -18899,10 +18904,24 @@ async function renderContratosPropostas(){
               <td style="text-align:right; white-space:nowrap;">
                 ${p.status!=='aprovada' ? `<button class="btn small danger" data-id="${p.id}" data-tipo="${p.tipo}" data-act="excluir">Excluir</button>` : ''}
               </td>
-            </tr>`).join('') : `<tr><td colspan="8"><div class="empty-state">Nenhuma proposta ainda. Clique em "+ Nova proposta".</div></td></tr>`}
+            </tr>`).join('')+`<tr id="propSemResultado" class="hidden"><td colspan="8"><div class="empty-state">Nenhuma proposta encontrada para essa pesquisa.</div></td></tr>` : `<tr><td colspan="8"><div class="empty-state">Nenhuma proposta ainda. Clique em "+ Nova proposta".</div></td></tr>`}
         </tbody>
       </table>
     </div>`;
+  const propFiltrar = ()=>{
+    const termos = normalizaTxt(PROP_BUSCA).split(/\s+/).filter(Boolean);
+    const digitos = PROP_BUSCA.replace(/\D/g,'');
+    let visiveis = 0; const linhas = box.querySelectorAll('tr[data-id]');
+    linhas.forEach(tr=>{
+      const txt = normalizaTxt(tr.textContent);
+      const ok = !termos.length || termos.every(t=>txt.includes(t)) || (digitos.length>=3 && txt.replace(/\D/g,'').includes(digitos));
+      tr.classList.toggle('hidden', !ok); if(ok) visiveis++;
+    });
+    document.getElementById('propSemResultado')?.classList.toggle('hidden', visiveis>0 || !linhas.length);
+    document.getElementById('propBuscaInfo').textContent = termos.length ? `${visiveis} de ${linhas.length} proposta(s)` : `${linhas.length} proposta(s)`;
+  };
+  document.getElementById('propBusca').addEventListener('input', ev=>{ PROP_BUSCA = ev.target.value; propFiltrar(); });
+  propFiltrar();
   document.getElementById('btnNovaProposta').addEventListener('click', novaPropostaModal);
   document.getElementById('btnNovaPropostaEsc').addEventListener('click', novaPropostaEscritorio);
   box.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click', ev=>{
