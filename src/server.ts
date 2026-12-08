@@ -26093,6 +26093,11 @@ function nfseModulosDaEmpresa(empresaId: number) {
   // graça, ficam fora da tela de assinatura pra não confundir (o envio funciona do mesmo jeito).
   return catalogo
     .filter((m) => !((m.chave === "envio_notas_email" || m.chave === "envio_notas_whatsapp") && !porChave.get(m.chave) && !(precoModuloEfetivo(m.valor_mensal, precoLinha(m.chave)) > 0)))
+    // Os canais de envio servem pra mandar a NFS-e emitida. A cortesia deles foi dada em massa a TODA
+    // empresa que já existia quando o preço foi ligado (28/11/2026) — numa empresa sem o módulo NFS-e
+    // ela não libera nada e só aparecia na Assinatura como se fizesse parte do que o cliente contratou.
+    // Sem NFS-e, a cortesia fica fora da Assinatura do CLIENTE (canalSemNfse → moduloVisivelProCliente);
+    // o escritório continua vendo e podendo tirar. Volta a aparecer se a empresa contratar NFS-e.
     .map((m) => {
     const contratado = porChave.get(m.chave);
     let { status, acesso } = isento ? { status: "isento", acesso: true } : moduloStatusParaEmpresa(m, contratado);
@@ -26118,6 +26123,7 @@ function nfseModulosDaEmpresa(empresaId: number) {
       // Só valem enquanto não há contrato (ver empresa_modulos_preco_previo).
       semTeste: !contratado && !!previos.get(m.chave)?.sem_teste,
       oculto: !contratado && !!previos.get(m.chave)?.oculto,
+      canalSemNfse: (m.chave === "envio_notas_email" || m.chave === "envio_notas_whatsapp") && !porChave.get("nfse") && String(contratado?.assinatura_ativa_ate || "").startsWith("2099"),
     };
   });
 }
@@ -26132,7 +26138,7 @@ function empresaEhClienteDireto(empresaId: number): boolean {
 // pro pagamento"). Módulo de catálogo puro, nunca contratado nem oferecido, NÃO aparece pro cliente —
 // o escritório controla o que cada um pode contratar (nada de upsell automático na tela deles).
 function moduloVisivelProCliente(m: any): boolean {
-  return !m.oculto && (m.status !== "nao_contratado" || !!m.semTeste);
+  return !m.oculto && !m.canalSemNfse && (m.status !== "nao_contratado" || !!m.semTeste);
 }
 app.get("/api/financeiro/minha-empresa/modulos", requireCliente, async (req, res) => {
   const empresaId = (req as any).user.empresaId;
