@@ -74,6 +74,14 @@ export interface AutentiqueStatusSignatario {
   // Só vem preenchido pra signatário enviado com somenteLink (delivery_method LINK) — link direto
   // pra página de assinatura, pra copiar e mandar manualmente (WhatsApp, e-mail, etc.).
   link: string | null;
+  // Como a Autentique entrega o pedido: "email", "whatsapp" ou "link" (só link = ela NÃO manda nada,
+  // quem enviou copia o link e manda). E o rastreio do e-mail, quando há: enviado/entregue/aberto/recusado.
+  entrega?: "email" | "whatsapp" | "link" | null;
+  emailEnviadoEm?: string | null;
+  emailEntregueEm?: string | null;
+  emailAbertoEm?: string | null;
+  emailRecusadoEm?: string | null;
+  emailMotivo?: string | null;
 }
 
 export async function consultarDocumento(token: string, id: string): Promise<{
@@ -86,7 +94,7 @@ export async function consultarDocumento(token: string, id: string): Promise<{
   const query = `query ConsultarDocumento($id: UUID!) {
     document(id: $id) {
       id name
-      signatures { public_id name email action { name } viewed { created_at } signed { created_at } rejected { created_at } link { short_link } }
+      signatures { public_id name email delivery_method action { name } viewed { created_at } signed { created_at } rejected { created_at } link { short_link } email_events { sent opened delivered refused reason } }
       files { signed pades }
     }
   }`;
@@ -109,6 +117,12 @@ export async function consultarDocumento(token: string, id: string): Promise<{
     assinadoEm: s.signed?.created_at || null,
     rejeitadoEm: s.rejected?.created_at || null,
     link: s.link?.short_link || null,
+    entrega: /LINK/.test(s.delivery_method || "") ? "link" : /WHATSAPP/.test(s.delivery_method || "") ? "whatsapp" : /EMAIL/.test(s.delivery_method || "") ? "email" : null,
+    emailEnviadoEm: s.email_events?.sent || null,
+    emailEntregueEm: s.email_events?.delivered || null,
+    emailAbertoEm: s.email_events?.opened || null,
+    emailRecusadoEm: s.email_events?.refused || null,
+    emailMotivo: s.email_events?.reason || null,
   }));
   // A Autentique inclui sozinha, em TODO documento, a linha da conta dona do token (sem "action" —
   // achado real, 2026-11-12) — nunca precisa assinar. Contar ela em "todosAssinaram" travaria o

@@ -20206,7 +20206,7 @@ function asValorCampoTestemunha(chave){
   return el ? el.value.trim() : '';
 }
 function asSomenteLinkCheckboxHtml(id){
-  return `<label class="checkbox-row" style="margin:-4px 0 10px;"><input type="checkbox" id="${id}"> <span>Não enviar e-mail/WhatsApp automático — só gerar o link, para copiar e mandar manualmente</span></label>`;
+  return `<label class="checkbox-row" style="margin:-4px 0 10px;"><input type="checkbox" id="${id}"> <span>Não enviar e-mail/WhatsApp automático — só gerar o link, para copiar e mandar manualmente <b>(marcado = a pessoa NÃO recebe e-mail)</b></span></label>`;
 }
 function assinaturaFormularioEnvioHtml(c, dados){
   return `
@@ -20251,6 +20251,21 @@ function ligarEnvioAssinatura(c, botaoId){
     }catch(e){ toast(e.message,'err'); }
   });
 }
+// Coluna "Envio" do card de assinatura: mostra o que a Autentique fez com o pedido de cada pessoa —
+// só link (ela não manda e-mail), e-mail enviado/entregue/aberto ou recusado pelo provedor.
+function asEnvioCelula(s){
+  const h = v=>{ const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(v||'')); return m ? `${m[3]}/${m[2]} ${m[4]}:${m[5]}` : ''; };
+  if(s.entrega==='link') return `<span class="tag warn">Só link</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">A Autentique não manda e-mail pra esta pessoa — copie o link e envie você.</div>`;
+  if(s.entrega==='whatsapp') return `<span class="tag muted">WhatsApp</span>`;
+  if(s.entrega==='email'){
+    if(s.emailRecusadoEm) return `<span class="tag bad">E-mail recusado</span><div style="font-size:11.5px; color:var(--debit); margin-top:3px;">${h(s.emailRecusadoEm)}${s.emailMotivo?' — '+esc(s.emailMotivo):''}. Confira o endereço ou mande o link.</div>`;
+    if(s.emailAbertoEm) return `<span class="tag ok">E-mail aberto</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${h(s.emailAbertoEm)}</div>`;
+    if(s.emailEntregueEm) return `<span class="tag ok">E-mail entregue</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${h(s.emailEntregueEm)} · ainda não abriu — peça pra olhar o spam/lixo eletrônico.</div>`;
+    if(s.emailEnviadoEm) return `<span class="tag muted">E-mail enviado</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${h(s.emailEnviadoEm)} · sem confirmação de entrega${s.emailMotivo?' ('+esc(s.emailMotivo)+')':''}</div>`;
+    return `<span class="tag warn">E-mail ainda não saiu</span>`;
+  }
+  return '<span style="color:var(--ink-soft);">— clique em Atualizar status</span>';
+}
 async function renderAssinaturaCard(c){
   const box = document.getElementById('drwAssinaturaCard');
   if(!box) return;
@@ -20283,7 +20298,7 @@ async function renderAssinaturaCard(c){
     <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-4px;">Se alguém não receber o e-mail da Autentique (ou travar no código de confirmação — e-mail errado, caixa de spam etc.), use o botão <b>Gerar link</b>/<b>Copiar link</b> da linha da pessoa e mande por WhatsApp, outro e-mail etc. Esse link abre a assinatura direto, sem passar pela confirmação de e-mail.</p>
     ${assinatarios.length?`
       <table class="data-table" style="margin-bottom:8px;">
-        <thead><tr><th>Nome</th><th>E-mail</th><th>Status</th><th>Link</th></tr></thead>
+        <thead><tr><th>Nome</th><th>E-mail</th><th>Envio</th><th>Status</th><th>Link</th></tr></thead>
         <tbody>
           ${assinatarios.map(s=>{
             const pendente = !s.assinadoEm && !s.rejeitadoEm;
@@ -20293,7 +20308,7 @@ async function renderAssinaturaCard(c){
             const editarEmail = (s.publicId && pendente)
               ? ` <button class="btn small asCorrigirEmailBtn" data-public-id="${esc(s.publicId)}" title="E-mail errado? Corrija aqui — a Autentique trava a assinatura no e-mail cadastrado, mesmo pelo link direto.">✎ corrigir</button>`
               : '';
-            return `<tr><td>${esc(s.nome||'')}</td><td>${esc(s.email||'')}${editarEmail}</td><td>${s.assinadoEm?'Assinado':s.rejeitadoEm?'Rejeitado':s.visualizadoEm?'Visualizou':'Pendente'}</td><td>${acaoLink}</td></tr>`;
+            return `<tr><td>${esc(s.nome||'')}</td><td>${esc(s.email||'')}${editarEmail}</td><td style="max-width:230px;">${asEnvioCelula(s)}</td><td>${s.assinadoEm?'Assinado':s.rejeitadoEm?'Rejeitado':s.visualizadoEm?'Visualizou':'Pendente'}</td><td>${acaoLink}</td></tr>`;
           }).join('')}
         </tbody>
       </table>
