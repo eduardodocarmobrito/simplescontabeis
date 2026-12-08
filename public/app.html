@@ -17750,7 +17750,7 @@ function assinaturaModuloCardHtml(item, semTesteGratis){
 }
 async function renderMinhaAssinatura(moduloFiltro){
   if(ASSINATURA_POLL){ clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null; }
-  const { items, semTesteGratis } = await api('/financeiro/minha-empresa/modulos');
+  const { items, semTesteGratis, cobrancaPendente } = await api('/financeiro/minha-empresa/modulos');
   const itemsFiltrados = moduloFiltro ? items.filter(i=>i.chave===moduloFiltro) : items;
   const itemsExibidos = itemsFiltrados.length ? itemsFiltrados : items;
   const box = document.getElementById('assinaturaContent');
@@ -17782,6 +17782,59 @@ async function renderMinhaAssinatura(moduloFiltro){
     btnPagar.disabled = marcados.length===0;
   }
   box.querySelectorAll('.assinaturaCheck').forEach(c=>c.addEventListener('change', recomputarTotal));
+  // Painel do pagamento (Pix, cartão, boleto) + acompanhamento até confirmar. Usado tanto ao clicar em
+  // "Pagar agora" quanto ao VOLTAR pra tela com uma cobrança ainda dentro do prazo (restaurada=true).
+  const boletoHtml = b=>`
+    <div style="text-align:center;">
+      ${b.bankSlipUrl?`<a class="btn primary" href="${esc(b.bankSlipUrl)}" target="_blank" rel="noopener">Abrir boleto (PDF)</a>`:''}
+      ${b.linhaDigitavel?`<div style="font-size:12px; color:var(--ink-soft); margin:10px 0 4px;">Linha digitável (copie e cole no app do banco)</div>
+        <input readonly value="${esc(b.linhaDigitavel)}" class="inp" style="width:100%; font-family:'IBM Plex Mono',monospace; font-size:11px; text-align:center;" onclick="this.select()">`:''}
+      ${!b.bankSlipUrl&&!b.linhaDigitavel?'<div class="mut" style="font-size:12px;">O boleto ainda está sendo registrado no banco — tente de novo em alguns segundos.</div>':''}
+    </div>`;
+  function mostrarPagamento(r, chaves, antes, restaurada){
+    const resultado = document.getElementById('assinaturaPagamentoResultado');
+    const temBoleto = !!(r.bankSlipUrl || r.linhaDigitavel);
+    resultado.innerHTML = `
+      <div class="card" style="background:var(--paper);">
+        ${restaurada?`<div style="text-align:center; font-size:13px; margin-bottom:12px;"><span class="tag warn">Pagamento em aberto</span> Cobrança de <b>${fmtMoney(r.valorTotal)}</b> já gerada${r.vencimento?` — vale até <b>${fmtDateIso(r.vencimento)}</b>`:''}. Pague por Pix, cartão ou boleto abaixo.</div>`:(r.vencimento?`<div style="text-align:center; font-size:12.5px; color:var(--ink-soft); margin-bottom:10px;">Esta cobrança vale até <b>${fmtDateIso(r.vencimento)}</b> e fica guardada aqui até lá.</div>`:'')}
+        ${r.pixImagemBase64?`
+          <div style="text-align:center;">
+            <img src="data:image/png;base64,${r.pixImagemBase64}" alt="QR Code Pix" style="width:200px; height:200px;">
+            <div style="font-size:12px; color:var(--ink-soft); margin:8px 0 4px;">Pix copia e cola</div>
+            <input readonly value="${esc(r.pixPayload||'')}" style="width:100%; font-family:'IBM Plex Mono',monospace; font-size:11px; text-align:center;" onclick="this.select()">
+          </div>
+        `:''}
+        ${r.invoiceUrl?`<div style="text-align:center; margin-top:12px;"><a class="btn primary" href="${esc(r.invoiceUrl)}" target="_blank" rel="noopener">Pagar com cartão de crédito</a></div>`:''}
+        <div style="text-align:center; margin-top:10px;${temBoleto?' display:none;':''}"><button class="btn" id="assinaturaBoletoBtn">🧾 Gerar boleto</button></div>
+        <div id="assinaturaBoletoBox" style="margin-top:12px;">${temBoleto?boletoHtml(r):''}</div>
+        <div style="text-align:center; margin-top:12px; font-size:12px; color:var(--ink-soft);">Assim que o pagamento confirmar, o acesso libera sozinho aqui.</div>
+      </div>
+    `;
+    const btnBoleto = document.getElementById('assinaturaBoletoBtn');
+    if(btnBoleto) btnBoleto.addEventListener('click', async ()=>{
+      btnBoleto.disabled = true; const rotulo = btnBoleto.textContent; btnBoleto.textContent = 'Gerando boleto…';
+      try{
+        const b = await api('/financeiro/minha-empresa/modulos/boleto', { method:'POST', body:{ modulos: chaves } });
+        document.getElementById('assinaturaBoletoBox').innerHTML = boletoHtml(b);
+        if(b.bankSlipUrl||b.linhaDigitavel){ btnBoleto.style.display='none'; } else { btnBoleto.disabled=false; btnBoleto.textContent=rotulo; }
+      }catch(e){ toast(e.message,'err'); btnBoleto.disabled=false; btnBoleto.textContent=rotulo; }
+    });
+    if(ASSINATURA_POLL){ clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null; }
+    ASSINATURA_POLL = setInterval(async ()=>{
+      // Saiu da tela: para de consultar (a cobrança continua guardada e volta a aparecer ao retornar).
+      if(!document.getElementById('assinaturaPagamentoResultado')){ clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null; return; }
+      try{
+        const { items: atualizados } = await api('/financeiro/minha-empresa/modulos');
+        const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); if(!m || m.status!=='ativo') return false; const a0=antes[ch]; return !a0 || a0.status!=='ativo' || String(m.assinaturaAtivaAte||'') > a0.ate; });
+        if(todosLiberados){
+          clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null;
+          toast('Pagamento confirmado!','ok');
+          await atualizarMenuAposPagamento();
+          renderMinhaAssinatura();
+        }
+      }catch(e){ /* ignora falha pontual de rede no polling */ }
+    }, 5000);
+  }
   btnPagar.addEventListener('click', async ()=>{
     const chaves = [...box.querySelectorAll('.assinaturaCheck:checked')].map(c=>c.dataset.chave);
     if(!chaves.length) return;
@@ -17793,52 +17846,22 @@ async function renderMinhaAssinatura(moduloFiltro){
       const antes = {};
       try{ (await api('/financeiro/minha-empresa/modulos')).items.forEach(i=>{ antes[i.chave] = { status:i.status, ate:i.assinaturaAtivaAte||'' }; }); }catch(e){}
       const r = await api('/financeiro/minha-empresa/modulos/pagar', { method:'POST', body:{ modulos: chaves } });
-      resultado.innerHTML = `
-        <div class="card" style="background:var(--paper);">
-          ${r.pixImagemBase64?`
-            <div style="text-align:center;">
-              <img src="data:image/png;base64,${r.pixImagemBase64}" alt="QR Code Pix" style="width:200px; height:200px;">
-              <div style="font-size:12px; color:var(--ink-soft); margin:8px 0 4px;">Pix copia e cola</div>
-              <input readonly value="${esc(r.pixPayload||'')}" style="width:100%; font-family:'IBM Plex Mono',monospace; font-size:11px; text-align:center;" onclick="this.select()">
-            </div>
-          `:''}
-          ${r.invoiceUrl?`<div style="text-align:center; margin-top:12px;"><a class="btn primary" href="${esc(r.invoiceUrl)}" target="_blank" rel="noopener">Pagar com cartão de crédito</a></div>`:''}
-          <div style="text-align:center; margin-top:10px;"><button class="btn" id="assinaturaBoletoBtn">🧾 Gerar boleto</button></div>
-          <div id="assinaturaBoletoBox" style="margin-top:12px;"></div>
-          <div style="text-align:center; margin-top:12px; font-size:12px; color:var(--ink-soft);">Assim que o pagamento confirmar, o acesso libera sozinho aqui.</div>
-        </div>
-      `;
-      const btnBoleto = document.getElementById('assinaturaBoletoBtn');
-      if(btnBoleto) btnBoleto.addEventListener('click', async ()=>{
-        btnBoleto.disabled = true; const rotulo = btnBoleto.textContent; btnBoleto.textContent = 'Gerando boleto…';
-        try{
-          const b = await api('/financeiro/minha-empresa/modulos/boleto', { method:'POST', body:{ modulos: chaves } });
-          document.getElementById('assinaturaBoletoBox').innerHTML = `
-            <div style="text-align:center;">
-              ${b.bankSlipUrl?`<a class="btn primary" href="${esc(b.bankSlipUrl)}" target="_blank" rel="noopener">Abrir boleto (PDF)</a>`:''}
-              ${b.linhaDigitavel?`<div style="font-size:12px; color:var(--ink-soft); margin:10px 0 4px;">Linha digitável (copie e cole no app do banco)</div>
-                <input readonly value="${esc(b.linhaDigitavel)}" class="inp" style="width:100%; font-family:'IBM Plex Mono',monospace; font-size:11px; text-align:center;" onclick="this.select()">`:''}
-              ${!b.bankSlipUrl&&!b.linhaDigitavel?'<div class="mut" style="font-size:12px;">O boleto ainda está sendo registrado no banco — tente de novo em alguns segundos.</div>':''}
-            </div>`;
-          if(b.bankSlipUrl||b.linhaDigitavel){ btnBoleto.style.display='none'; } else { btnBoleto.disabled=false; btnBoleto.textContent=rotulo; }
-        }catch(e){ toast(e.message,'err'); btnBoleto.disabled=false; btnBoleto.textContent=rotulo; }
-      });
-      ASSINATURA_POLL = setInterval(async ()=>{
-        try{
-          const { items: atualizados } = await api('/financeiro/minha-empresa/modulos');
-          const todosLiberados = chaves.every(ch=>{ const m=atualizados.find(i=>i.chave===ch); if(!m || m.status!=='ativo') return false; const a0=antes[ch]; return !a0 || a0.status!=='ativo' || String(m.assinaturaAtivaAte||'') > a0.ate; });
-          if(todosLiberados){
-            clearInterval(ASSINATURA_POLL); ASSINATURA_POLL=null;
-            toast('Pagamento confirmado!','ok');
-            await atualizarMenuAposPagamento();
-            renderMinhaAssinatura();
-          }
-        }catch(e){ /* ignora falha pontual de rede no polling */ }
-      }, 5000);
+      mostrarPagamento(r, chaves, antes, false);
     }catch(e){
       resultado.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Não consegui gerar a cobrança</span>${esc(e.message)}</div>`;
     }
   });
+  // Voltou pra tela com cobrança ainda dentro do prazo: marca os módulos dela e mostra o pagamento de novo.
+  if(cobrancaPendente && Array.isArray(cobrancaPendente.modulos) && cobrancaPendente.modulos.length){
+    const chavesPend = cobrancaPendente.modulos.filter(ch=>box.querySelector('.assinaturaCheck[data-chave="'+ch+'"]'));
+    if(chavesPend.length === cobrancaPendente.modulos.length){
+      chavesPend.forEach(ch=>{ box.querySelector('.assinaturaCheck[data-chave="'+ch+'"]').checked = true; });
+      recomputarTotal();
+      const antes = {};
+      items.forEach(i=>{ antes[i.chave] = { status:i.status, ate:i.assinaturaAtivaAte||'' }; });
+      mostrarPagamento(cobrancaPendente, chavesPend, antes, true);
+    }
+  }
 }
 
 // ===================== Financeiro =====================

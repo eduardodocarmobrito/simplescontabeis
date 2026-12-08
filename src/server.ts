@@ -26140,10 +26140,36 @@ function empresaEhClienteDireto(empresaId: number): boolean {
 function moduloVisivelProCliente(m: any): boolean {
   return !m.oculto && !m.canalSemNfse && (m.status !== "nao_contratado" || !!m.semTeste);
 }
+// Cobrança já gerada e ainda dentro do prazo (boleto/Pix/link do cartão valem até o vencimento): a tela
+// de Assinatura mostra ela de novo sempre que o cliente volta, em vez de pedir pra marcar tudo e gerar
+// outra vez (pedido 2026-12-08). O boleto fica guardado na 1ª vez que é gerado.
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(financeiro_licenca_cobrancas)`).all() as any[];
+  if (!cols.some((c) => c.name === "boleto_url")) sqlite.exec(`ALTER TABLE financeiro_licenca_cobrancas ADD COLUMN boleto_url TEXT`);
+  if (!cols.some((c) => c.name === "boleto_linha")) sqlite.exec(`ALTER TABLE financeiro_licenca_cobrancas ADD COLUMN boleto_linha TEXT`);
+}
+function licencaHojeBrasilia(): string {
+  return new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
+}
+function licencaCobrancaPendenteDaEmpresa(empresaId: number) {
+  const c = sqlite
+    .prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE empresa_id = ? AND status = 'pendente' AND asaas_payment_id IS NOT NULL AND vencimento >= ? ORDER BY id DESC LIMIT 1`)
+    .get(empresaId, licencaHojeBrasilia()) as any;
+  if (!c) return null;
+  const itens = sqlite
+    .prepare(`SELECT i.modulo_chave as chave, i.valor, i.tipo, m.nome FROM financeiro_licenca_cobranca_itens i LEFT JOIN modulos_catalogo m ON m.chave = i.modulo_chave WHERE i.cobranca_id = ?`)
+    .all(c.id) as any[];
+  return {
+    id: c.id, valorTotal: c.valor_total, vencimento: c.vencimento, criadoEm: c.criado_em,
+    invoiceUrl: c.invoice_url || null, pixPayload: c.pix_qrcode || null, pixImagemBase64: c.pix_qrcode_imagem || null,
+    bankSlipUrl: c.boleto_url || null, linhaDigitavel: c.boleto_linha || null,
+    itens, modulos: [...new Set(itens.map((i) => i.chave))],
+  };
+}
 app.get("/api/financeiro/minha-empresa/modulos", requireCliente, async (req, res) => {
   const empresaId = (req as any).user.empresaId;
   await asaasConferirCobrancasPendentes({ empresaId }).catch(() => 0);
-  res.json({ items: nfseModulosDaEmpresa(empresaId).filter(moduloVisivelProCliente), semTesteGratis: empresaEhClienteDireto(empresaId) });
+  res.json({ items: nfseModulosDaEmpresa(empresaId).filter(moduloVisivelProCliente), semTesteGratis: empresaEhClienteDireto(empresaId), cobrancaPendente: licencaCobrancaPendenteDaEmpresa(empresaId) });
 });
 app.post("/api/financeiro/minha-empresa/modulos/:chave/iniciar-teste", requireCliente, (req, res) => {
   const empresaId = (req as any).user.empresaId;
@@ -26189,7 +26215,8 @@ app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (r
   // Reaproveita uma cobrança pendente já gerada com exatamente o mesmo conjunto de itens (módulo +
   // tipo), pra não duplicar cobrança no Asaas se o cliente clicar "Pagar" mais de uma vez.
   const chaveItens = (lista: { chave: string; tipo: string }[]) => [...lista].map((i) => `${i.chave}:${i.tipo}`).sort().join(",");
-  const pendentes = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE empresa_id = ? AND status = 'pendente' ORDER BY id DESC`).all(empresaId) as any[];
+  // Só reaproveita cobrança ainda dentro do vencimento — vencida, gera uma nova.
+  const pendentes = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE empresa_id = ? AND status = 'pendente' AND vencimento >= ? ORDER BY id DESC`).all(empresaId, licencaHojeBrasilia()) as any[];
   let cobranca = pendentes.find((c) => {
     const itensCobranca = sqlite.prepare(`SELECT modulo_chave, tipo FROM financeiro_licenca_cobranca_itens WHERE cobranca_id = ?`).all(c.id) as any[];
     // Se o preço mudou (ex.: SuperAdmin ajustou o valor desta empresa), não reaproveita a cobrança antiga.
@@ -26228,7 +26255,7 @@ app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (r
     if (pix) {
       sqlite.prepare(`UPDATE financeiro_licenca_cobrancas SET pix_qrcode = ?, pix_qrcode_imagem = ? WHERE id = ?`).run(pix.payload, pix.imagemBase64, cobranca.id);
     }
-    res.json({ invoiceUrl: cobranca.invoice_url, pixPayload: pix?.payload || null, pixImagemBase64: pix?.imagemBase64 || null, valorTotal });
+    res.json({ invoiceUrl: cobranca.invoice_url, pixPayload: pix?.payload || cobranca.pix_qrcode || null, pixImagemBase64: pix?.imagemBase64 || cobranca.pix_qrcode_imagem || null, valorTotal, vencimento: cobranca.vencimento, bankSlipUrl: cobranca.boleto_url || null, linhaDigitavel: cobranca.boleto_linha || null });
   } catch (e: any) {
     res.status(502).json({ error: e.message });
   }
@@ -26248,6 +26275,9 @@ app.post("/api/financeiro/minha-empresa/modulos/boleto", requireCliente, async (
   if (!cobranca || !cobranca.asaas_payment_id) return res.status(400).json({ error: "Gere o pagamento primeiro (clique em Pagar agora)." });
   try {
     const boleto = await asaas.obterBoleto(cobranca.asaas_payment_id);
+    if (boleto.bankSlipUrl || boleto.linhaDigitavel) {
+      sqlite.prepare(`UPDATE financeiro_licenca_cobrancas SET boleto_url = COALESCE(?, boleto_url), boleto_linha = COALESCE(?, boleto_linha) WHERE id = ?`).run(boleto.bankSlipUrl, boleto.linhaDigitavel, cobranca.id);
+    }
     res.json(boleto);
   } catch (e: any) {
     res.status(502).json({ error: e.message });
