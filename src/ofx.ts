@@ -29,6 +29,23 @@ function parseDataOfx(raw: string | null): string | null {
   const m = /^(\d{4})(\d{2})(\d{2})/.exec(raw);
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
+// O arquivo do banco quase nunca vem em UTF-8 (o padrão brasileiro é Windows-1252): lido como UTF-8,
+// "CRÉDITO" virava "CR�DITO" e o nome do pagador com acento deixava de bater com o cadastro. Tenta
+// UTF-8 estrito; se o arquivo não for UTF-8 válido, lê como Windows-1252.
+export function decodificarOfx(buf: Buffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return new TextDecoder("windows-1252").decode(buf);
+  }
+}
+// Alguns bancos mandam os acentos como entidade HTML ("CR&#201;DITO", "&amp;").
+export function decodificarEntidades(s: string): string {
+  return s
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d{1,7});/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&apos;/gi, "'");
+}
 export function parseOfx(conteudo: string): OfxExtrato {
   const blocos = conteudo.match(/<STMTTRN>[\s\S]*?<\/STMTTRN>/gi) || [];
   const transacoes: OfxTransacao[] = [];
@@ -39,8 +56,8 @@ export function parseOfx(conteudo: string): OfxExtrato {
     if (!fitid || !data || trnAmtRaw == null) continue; // sem isso não dá pra identificar/conciliar a transação
     const valor = Number(trnAmtRaw.replace(",", "."));
     if (!Number.isFinite(valor)) continue;
-    const memo = extrairTag(bloco, "MEMO") || "";
-    const name = extrairTag(bloco, "NAME") || "";
+    const memo = decodificarEntidades(extrairTag(bloco, "MEMO") || "").trim();
+    const name = decodificarEntidades(extrairTag(bloco, "NAME") || "").trim();
     transacoes.push({
       fitid,
       data,

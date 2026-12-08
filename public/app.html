@@ -16191,10 +16191,10 @@ async function finRenderConciliacao(basePath, containerId){
     try{
       const r = await api(basePath+'/contas/'+FIN_CONCIL_CONTA+'/ofx/importar', { method:'POST', body: fd });
       document.getElementById('concilInput').value='';
-      resEl.innerHTML = `<div class="card" style="margin:0 0 10px; background:var(--paper);"><b>${r.novas}</b> nova(s) · <b style="color:#059669;">${r.conciliadasAuto} baixada(s) automaticamente</b> · <b>${r.pendentes}</b> pra revisar${r.duplicadas?` · ${r.duplicadas} já existia(m)`:''}.</div>`;
+      resEl.innerHTML = `<div class="card" style="margin:0 0 10px; background:var(--paper);"><b>${r.novas}</b> nova(s) · <b style="color:#059669;">${r.conciliadasAuto} baixada(s) automaticamente</b> · <b>${r.pendentes}</b> pra revisar${r.duplicadas?` · ${r.duplicadas} já existia(m)`:''}${r.conciliadasAntigas?` · <b style="color:#059669;">${r.conciliadasAntigas} de extratos anteriores também baixada(s)</b>`:''}.</div>`;
       FIN_CONCIL_STATUS = 'pendente'; marcarTab();
       carregar();
-      toast(r.conciliadasAuto?`✓ ${r.conciliadasAuto} baixada(s) automaticamente!`:'Extrato importado.','ok');
+      { const baixadas=(r.conciliadasAuto||0)+(r.conciliadasAntigas||0); toast(baixadas?`✓ ${baixadas} baixada(s) automaticamente!`:'Extrato importado.','ok'); }
     }catch(e){ resEl.innerHTML=''; toast(e.message,'err'); }
   });
   box.querySelectorAll('#concilTabs .tab').forEach(t=>t.addEventListener('click', ()=>{ FIN_CONCIL_STATUS = t.dataset.status; marcarTab(); carregar(); }));

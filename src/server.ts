@@ -24852,9 +24852,14 @@ app.get("/api/financeiro/minha-empresa/relatorios/csv", requireCliente, requireM
 // valor (exato, sem tolerância — evita casar errado) e vencimento dentro de uma janela de 15 dias.
 // Não aplica sozinho: só sugere, quem concilia de fato é o usuário clicando (ver /conciliar abaixo).
 const OFX_JANELA_DIAS_MATCH = 15;
+// Pagamento atrasado é o caso comum (honorário vence dia 1º e o cliente paga dia 20): o título continua
+// candidato até 60 dias DEPOIS do vencimento. Antes do vencimento vale a janela normal de 15 dias.
+const OFX_JANELA_DIAS_ATRASO = 60;
+// Condição SQL (1 parâmetro: a data do banco) — vencimento de 15 dias à frente até 60 dias atrás.
+const OFX_SQL_JANELA = `(julianday(?) - julianday(vencimento)) BETWEEN -${OFX_JANELA_DIAS_MATCH} AND ${OFX_JANELA_DIAS_ATRASO}`;
 // ---- Conciliação inteligente: normalização + similaridade de texto + aprendizado ----
 function ofxNorm(s: string | null): string {
-  return (s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  return ofx.decodificarEntidades(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 }
 // Chave "estável": igual à normalizada, mas sem sequências de 5+ dígitos (nº de boleto/documento que
 // muda a cada transação) — mantém códigos curtos. Usada pro auto-cadastro reconhecer tarifas recorrentes.
@@ -24891,8 +24896,21 @@ function ofxTerceirosAprendidos(empresaId: number, descBanco: string): Map<strin
 }
 // Score de um candidato (0..~1.6): similaridade texto-do-banco × (descrição+terceiro do título) +
 // bônus de aprendizado quando o terceiro do título já foi casado antes com esse texto de banco.
+// Quanto do NOME do cliente/fornecedor aparece no texto do banco (0..1). "PIX CREDITO DE: LEVI TESSARI"
+// × cliente "LEVI TESSARI" = 1, mesmo com a descrição do título cheia de outras palavras (a similaridade
+// geral ficava baixa e o PIX com o nome certo não era reconhecido). Aceita nome cortado pelo banco
+// ("LIM" × "LIMA"); exige ao menos 2 palavras batendo (ou o nome inteiro, se só tiver uma).
+const OFX_NOME_IGNORAR = new Set(["ltda", "eireli", "epp", "dos", "das", "del", "cia"]);
+function ofxCoberturaNome(descBanco: string | null, terceiro: string | null): number {
+  const tb = ofxTokens(descBanco);
+  const tn = [...new Set(ofxTokens(terceiro))].filter((w) => !OFX_NOME_IGNORAR.has(w));
+  if (!tb.length || !tn.length) return 0;
+  const hits = tn.filter((w) => tb.some((b) => b === w || w.startsWith(b) || b.startsWith(w))).length;
+  if (hits < Math.min(2, tn.length)) return 0;
+  return hits / tn.length;
+}
 function ofxScoreCandidato(descBanco: string, descricao: string | null, terceiro: string | null, aprendidos: Map<string, number>): number {
-  const base = ofxSimilaridade(descBanco, `${descricao || ""} ${terceiro || ""}`);
+  const base = Math.max(ofxSimilaridade(descBanco, `${descricao || ""} ${terceiro || ""}`), ofxCoberturaNome(descBanco, terceiro));
   const bonus = terceiro ? aprendidos.get(ofxNorm(terceiro)) || 0 : 0;
   return base + bonus;
 }
@@ -24903,9 +24921,9 @@ function financeiroOfxSugerirMatch(empresaId: number, valor: number, data: strin
     .prepare(
       `SELECT id, descricao, ${campoTerceiro} as terceiro, vencimento, valor FROM ${tabela}
        WHERE empresa_id = ? AND status = 'pendente' AND ABS(valor - ?) < 0.01
-         AND ABS(julianday(vencimento) - julianday(?)) <= ?`
+         AND ${OFX_SQL_JANELA}`
     )
-    .all(empresaId, Math.abs(valor), data, OFX_JANELA_DIAS_MATCH) as any[];
+    .all(empresaId, Math.abs(valor), data) as any[];
   const aprendidos = ofxTerceirosAprendidos(empresaId, descBanco);
   return rows
     .map((r) => ({ tabela, id: r.id, descricao: r.descricao, terceiro: r.terceiro, vencimento: r.vencimento, valor: r.valor, _score: ofxScoreCandidato(descBanco, r.descricao, r.terceiro, aprendidos), _dist: Math.abs(julianDiasDesde(r.vencimento, data)) }))
@@ -24927,10 +24945,10 @@ function financeiroOfxSugerirGrupo(empresaId: number, valor: number, data: strin
   const cand = (sqlite
     .prepare(
       `SELECT id, descricao, ${campoTerceiro} as terceiro, vencimento, valor FROM ${tabela}
-       WHERE empresa_id = ? AND status = 'pendente' AND ABS(valor) <= ? AND ABS(julianday(vencimento) - julianday(?)) <= ?
+       WHERE empresa_id = ? AND status = 'pendente' AND ABS(valor) <= ? AND ${OFX_SQL_JANELA}
        ORDER BY ABS(julianday(vencimento) - julianday(?)) LIMIT 14`
     )
-    .all(empresaId, Math.abs(valor) + 0.01, data, OFX_JANELA_DIAS_MATCH, data) as any[]).map((c) => ({ ...c, cent: Math.round(Math.abs(c.valor) * 100) }));
+    .all(empresaId, Math.abs(valor) + 0.01, data, data) as any[]).map((c) => ({ ...c, cent: Math.round(Math.abs(c.valor) * 100) }));
   const grupos: any[] = [];
   const n = cand.length;
   const fmt = (idxs: number[]) => idxs.map((i) => ({ tabela, id: cand[i].id, descricao: cand[i].descricao, terceiro: cand[i].terceiro, vencimento: cand[i].vencimento, valor: cand[i].valor }));
@@ -25051,16 +25069,43 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
     const tabela: "financeiro_pagar" | "financeiro_receber" = t.valor >= 0 ? "financeiro_receber" : "financeiro_pagar";
     const campoTerceiro = tabela === "financeiro_pagar" ? "fornecedor" : "cliente_nome";
     const matches = sqlite
-      .prepare(`SELECT * FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND ABS(valor - ?) < 0.01 AND ABS(julianday(vencimento) - julianday(?)) <= ?`)
-      .all(empresaId, Math.abs(t.valor), t.data, OFX_JANELA_DIAS_MATCH) as any[];
-    if (matches.length === 1) { financeiroOfxConciliarTitulo(t, tabela, matches[0]); n++; continue; }
+      .prepare(`SELECT * FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND ABS(valor - ?) < 0.01 AND ${OFX_SQL_JANELA}`)
+      .all(empresaId, Math.abs(t.valor), t.data) as any[];
+    // Boleto emitido pelo próprio escritório ("crédito títulos cobrança própria"): o banco não diz quem
+    // pagou, mas um boleto de valor exato é pagamento de cliente — vale como evidência por si só.
+    const ehCobranca = /cobran/.test(ofxNorm(t.descricao));
+    // O texto do boleto é igual pra todo cliente (só muda o número), então o "aprendizado" de uma baixa
+    // anterior não identifica quem pagou esta — não pode desempatar entre clientes diferentes.
+    const aprendidos = matches.length && !ehCobranca ? ofxTerceirosAprendidos(empresaId, t.descricao) : new Map<string, number>();
+    if (matches.length === 1) {
+      // Dentro da janela normal (15 dias) baixa direto, como sempre. Na janela estendida (pagamento
+      // atrasado) só baixa com evidência: nome/aprendizado batendo ou crédito de boleto — um PIX de
+      // outra pessoa com o mesmo valor de um título antigo não pode dar baixa sozinho.
+      const m = matches[0];
+      const perto = Math.abs(julianDiasDesde(m.vencimento, t.data)) <= OFX_JANELA_DIAS_MATCH;
+      if (perto || ehCobranca || ofxScoreCandidato(t.descricao, m.descricao, m[campoTerceiro], aprendidos) >= 0.5) {
+        financeiroOfxConciliarTitulo(t, tabela, m); n++;
+      }
+      continue;
+    }
     if (matches.length > 1) {
-      const aprendidos = ofxTerceirosAprendidos(empresaId, t.descricao);
       const scored = matches
         .map((m) => ({ m, s: ofxScoreCandidato(t.descricao, m.descricao, m[campoTerceiro], aprendidos) }))
         .sort((a, b) => b.s - a.s);
-      if (scored[0].s >= 0.6 && scored[0].s - (scored[1]?.s || 0) >= 0.25) { financeiroOfxConciliarTitulo(t, tabela, scored[0].m); n++; continue; }
+      // Grupo da frente = quem está a menos de 0,25 do melhor. Se o grupo é todo do MESMO cliente
+      // (mensalidades de meses diferentes com o mesmo valor), baixa a mais antiga. Vale quando o nome
+      // bate forte, ou quando é boleto e todos os candidatos são desse mesmo cliente.
+      const frente = scored.filter((x) => scored[0].s - x.s < 0.25);
+      const nomes = new Set(frente.map((x) => ofxNorm(x.m[campoTerceiro])));
+      if (nomes.size === 1 && !nomes.has("") && (scored[0].s >= 0.6 || (ehCobranca && frente.length === matches.length))) {
+        const maisAntigo = frente.map((x) => x.m).sort((a, b) => String(a.vencimento).localeCompare(String(b.vencimento)) || a.id - b.id)[0];
+        financeiroOfxConciliarTitulo(t, tabela, maisAntigo); n++;
+      }
+      continue;
     }
+    // Crédito cuja SOMA de 2 a 4 títulos pendentes bate (um boleto/PIX quitando várias notas): fica pra
+    // revisão com a sugestão de grupo, em vez de virar um recebimento avulso e as notas ficarem em aberto.
+    if (tabela === "financeiro_receber" && financeiroOfxSugerirGrupo(empresaId, t.valor, t.data).length) continue;
     if (matches.length === 0) {
       // Nenhum título pendente bate — mas se esse MESMO texto do banco já foi "Cadastrado no
       // Financeiro" antes (aprendizado exato, igual caractere por caractere depois de normalizado),
@@ -25118,7 +25163,7 @@ app.post("/api/financeiro/minha-empresa/contas/:contaId/ofx/importar", requireCl
   if (!req.file) return res.status(400).json({ error: "Selecione o arquivo .ofx exportado do internet banking." });
   let extrato: ofx.OfxExtrato;
   try {
-    extrato = ofx.parseOfx(req.file.buffer.toString("utf8"));
+    extrato = ofx.parseOfx(ofx.decodificarOfx(req.file.buffer));
   } catch (e: any) {
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
@@ -25133,7 +25178,8 @@ app.post("/api/financeiro/minha-empresa/contas/:contaId/ofx/importar", requireCl
     if (r.changes > 0) { novas++; novasIds.push(Number(r.lastInsertRowid)); }
   }
   const conciliadasAuto = financeiroOfxAutoConciliar(user.empresaId, novasIds);
-  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, pendentes: novas - conciliadasAuto });
+  const conciliadasAntigas = financeiroOfxReaplicarAprendizado(user.empresaId);
+  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto });
 });
 app.get("/api/financeiro/minha-empresa/contas/:contaId/ofx", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
@@ -25249,7 +25295,7 @@ app.post("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx/importar", blo
   if (!req.file) return res.status(400).json({ error: "Selecione o arquivo .ofx exportado do internet banking." });
   let extrato: ofx.OfxExtrato;
   try {
-    extrato = ofx.parseOfx(req.file.buffer.toString("utf8"));
+    extrato = ofx.parseOfx(ofx.decodificarOfx(req.file.buffer));
   } catch (e: any) {
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
@@ -25264,7 +25310,9 @@ app.post("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx/importar", blo
     if (r.changes > 0) { novas++; novasIds.push(Number(r.lastInsertRowid)); }
   }
   const conciliadasAuto = financeiroOfxAutoConciliar(empresaId, novasIds);
-  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, pendentes: novas - conciliadasAuto });
+  // Reavalia também o que já estava pendente de importações anteriores (título emitido depois, regra nova).
+  const conciliadasAntigas = financeiroOfxReaplicarAprendizado(empresaId);
+  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto });
 });
 app.get("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const user = (req as any).user;
