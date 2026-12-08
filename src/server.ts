@@ -30462,9 +30462,10 @@ async function atualizarStatusAssinaturaContrato(row: any, token: string) {
   if (!cols.some((c) => c.name === "acesso_erro")) sqlite.exec(`ALTER TABLE propostas ADD COLUMN acesso_erro TEXT`);
 }
 // O que a rotina faz, uma única vez por proposta (acesso_criado_em):
-//  1. Módulos "reforma" e "nfe-busca" liberados pra todos os CNPJs da proposta, JÁ COM ACESSO (pedido
-//     2026-12-08: contrato assinado = módulo liberado) até o primeiro vencimento da mensalidade; daí em
-//     diante a cobrança segue em Assinatura, na empresa principal, com o preço da proposta. Item isento e os demais CNPJs do grupo entram
+//  1. Módulos "reforma" e "nfe-busca" CONTRATADOS pra todos os CNPJs da proposta, mas SEM ACESSO até
+//     o pagamento (decisão do Eduardo, 2026-12-08): o cliente entra, cai direto em Assinatura (é a única
+//     página dele enquanto não paga — ver boot() no front) e paga ali, na empresa principal, com o
+//     preço da proposta. Item isento e os demais CNPJs do grupo entram
 //     como cortesia (até 2099), porque a mensalidade do grupo já é cobrada na principal.
 //  2. Usuário Cliente com a senha padrão. E-mail = o que o representante usou pra assinar na Autentique
 //     (quem assinou de fato); sem isso, o e-mail do contrato. Nunca reaproveita e-mail de quem é da
@@ -30512,7 +30513,6 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
       { chave: "nfe-busca", mensal: r.valores.buscaFinal, isento: !!r.config.buscaIsento },
       { chave: "reforma", mensal: r.valores.reformaFinal, isento: !!r.config.reformaIsento },
     ];
-    const liberadoAte = propostaPrimeiroVencimento(dados.dia_vencimento);
     for (const empresaId of empresasIds) {
       for (const it of itens) {
         const ehPrincipal = empresaId === principal;
@@ -30523,10 +30523,10 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
         if (!ja) {
           sqlite
             .prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, assinatura_ativa_ate, valor_mensal_custom, valor_implantacao_custom) VALUES (?, ?, datetime('now'), datetime('now'), ?, ?, ?)`)
-            .run(empresaId, it.chave, cortesia ? "2099-12-31 23:59:59" : liberadoAte, mensal, implantacao);
+            .run(empresaId, it.chave, cortesia ? "2099-12-31 23:59:59" : null, mensal, implantacao);
         } else if (!String(ja.assinatura_ativa_ate || "").startsWith("2099")) {
           // Já tinha o módulo (teste/assinatura): só passa a valer o preço do contrato. Cortesia existente fica como está.
-          sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?, assinatura_ativa_ate = CASE WHEN ? = 1 THEN '2099-12-31 23:59:59' WHEN assinatura_ativa_ate IS NULL OR assinatura_ativa_ate < ? THEN ? ELSE assinatura_ativa_ate END WHERE id = ?`).run(mensal, implantacao, cortesia ? 1 : 0, liberadoAte, liberadoAte, ja.id);
+          sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?${cortesia ? `, assinatura_ativa_ate = '2099-12-31 23:59:59'` : ""} WHERE id = ?`).run(mensal, implantacao, ja.id);
         }
         sqlite.prepare(`DELETE FROM empresa_modulos_preco_previo WHERE empresa_id = ? AND modulo_chave = ?`).run(empresaId, it.chave);
       }
@@ -30576,18 +30576,20 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
 }
 // Correção única: quem teve o acesso criado pela 1ª versão da rotina ficou com o módulo "aguardando
 // pagamento" (sem acesso) e sem a página Assinatura — libera até o primeiro vencimento e mostra a página.
-if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_liberado_20261208'`).get()) {
+// Desfaz a liberação antecipada aplicada por engano em 2026-12-08 (o combinado é pagar antes de acessar):
+// só mexe em quem ficou exatamente com a data que aquela correção gravou e ainda não pagou nada.
+if (sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_liberado_20261208'`).get() && !sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_aguarda_pagamento_20261208'`).get()) {
   for (const p of sqlite.prepare(`SELECT p.*, c.dados_preenchidos FROM propostas p JOIN contratos c ON c.id = p.contrato_id WHERE p.acesso_criado_em IS NOT NULL`).all() as any[]) {
     let dados: any = {};
     try { dados = JSON.parse(p.dados_preenchidos || "{}"); } catch {}
     sqlite
-      .prepare(`UPDATE empresa_modulos SET assinatura_ativa_ate = ? WHERE empresa_id = ? AND modulo_chave IN ('reforma', 'nfe-busca') AND assinatura_ativa_ate IS NULL`)
-      .run(propostaPrimeiroVencimento(dados.dia_vencimento, p.acesso_criado_em), p.empresa_id);
-    const u = sqlite.prepare(`SELECT id FROM app_users WHERE lower(email) = ? AND perfil = 'Cliente'`).get(String(p.acesso_email || "").toLowerCase()) as any;
-    if (u && sqlite.prepare(`SELECT 1 FROM cliente_paginas_visiveis WHERE user_id = ?`).get(u.id))
-      sqlite.prepare(`INSERT OR IGNORE INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, 'minha-assinatura')`).run(u.id);
+      .prepare(`UPDATE empresa_modulos SET assinatura_ativa_ate = NULL WHERE empresa_id = ? AND modulo_chave IN ('reforma', 'nfe-busca') AND assinatura_ativa_ate = ? AND implantacao_paga_em IS NULL AND reajuste_base_em IS NULL`)
+      .run(p.empresa_id, propostaPrimeiroVencimento(dados.dia_vencimento, p.acesso_criado_em));
   }
-  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_acesso_liberado_20261208')`);
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_acesso_aguarda_pagamento_20261208')`);
+}
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_liberado_20261208'`).get()) {
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_acesso_liberado_20261208'), ('proposta_acesso_aguarda_pagamento_20261208')`);
 }
 // Situação do acesso do cliente de um contrato vindo de proposta (pra tela mostrar o que aconteceu).
 function propostaAcessoDoContrato(contratoId: number): { email: string | null; criadoEm: string | null; erro: string | null } | null {
