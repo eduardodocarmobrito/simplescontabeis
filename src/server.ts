@@ -24517,6 +24517,18 @@ function naturezaCriar(empresaId: number, body: any): { id?: number; error?: str
   const info = sqlite.prepare(`INSERT INTO financeiro_naturezas (empresa_id, nome) VALUES (?, ?)`).run(empresaId, nome);
   return { id: Number(info.lastInsertRowid) };
 }
+// Renomear mantém o id: todo lançamento e todo aprendizado da conciliação que já usa a natureza passa a
+// mostrar o nome novo, sem precisar mexer em nada.
+function naturezaRenomear(empresaId: number, id: number, body: any): { ok?: boolean; nome?: string; error?: string; status?: number } {
+  const nome = String(body?.nome || "").trim();
+  if (!nome) return { error: "Informe o nome da natureza.", status: 400 };
+  const existe = sqlite.prepare(`SELECT id FROM financeiro_naturezas WHERE id=? AND empresa_id=? AND ativo=1`).get(id, empresaId) as any;
+  if (!existe) return { error: "Natureza não encontrada.", status: 404 };
+  const outra = sqlite.prepare(`SELECT id FROM financeiro_naturezas WHERE empresa_id=? AND ativo=1 AND lower(nome)=lower(?) AND id<>?`).get(empresaId, nome, id) as any;
+  if (outra) return { error: "Já existe outra natureza com esse nome.", status: 409 };
+  sqlite.prepare(`UPDATE financeiro_naturezas SET nome=? WHERE id=?`).run(nome, id);
+  return { ok: true, nome };
+}
 function naturezaExcluir(empresaId: number, id: number): { ok?: boolean; error?: string } {
   const existe = sqlite.prepare(`SELECT id FROM financeiro_naturezas WHERE id=? AND empresa_id=?`).get(id, empresaId) as any;
   if (!existe) return { error: "Natureza não encontrada." };
@@ -26359,6 +26371,11 @@ app.post("/api/financeiro/minha-empresa/naturezas", requireCliente, requireModul
   if (r.error) return res.status(400).json({ error: r.error });
   res.json(r);
 });
+app.put("/api/financeiro/minha-empresa/naturezas/:id", requireCliente, requireModuloAtivo("financeiro"), (req, res) => {
+  const r = naturezaRenomear((req as any).user.empresaId, Number(req.params.id), req.body);
+  if (r.error) return res.status(r.status || 400).json({ error: r.error });
+  res.json(r);
+});
 app.delete("/api/financeiro/minha-empresa/naturezas/:id", requireCliente, requireModuloAtivo("financeiro"), (req, res) => {
   const r = naturezaExcluir((req as any).user.empresaId, Number(req.params.id));
   if (r.error) return res.status(404).json({ error: r.error });
@@ -26374,6 +26391,13 @@ app.post("/api/financeiro/empresas/:empresaId/naturezas", blockCliente, requireP
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   const r = naturezaCriar(empresaId, req.body);
   if (r.error) return res.status(400).json({ error: r.error });
+  res.json(r);
+});
+app.put("/api/financeiro/empresas/:empresaId/naturezas/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const empresaId = Number(req.params.empresaId);
+  if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const r = naturezaRenomear(empresaId, Number(req.params.id), req.body);
+  if (r.error) return res.status(r.status || 400).json({ error: r.error });
   res.json(r);
 });
 app.delete("/api/financeiro/empresas/:empresaId/naturezas/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {

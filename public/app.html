@@ -17770,8 +17770,24 @@ async function finRenderNaturezas(basePath, containerId, podeEditar){
     const termo = normalizaTxt((document.getElementById('naturezaBusca')||{}).value||'').trim();
     const visiveis = termo ? naturezas.filter(n=>normalizaTxt(n.nome).includes(termo)) : naturezas;
     cont.innerHTML = naturezas.length && !visiveis.length ? `<span style="font-size:12px; color:var(--ink-soft);">Nenhuma natureza com esse nome.</span>` : naturezas.length? visiveis.map(n=>`
-      <span class="tag muted" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:4px 8px;">${esc(n.nome)}${podeEditar?`<button type="button" data-natureza="${n.id}" title="Remover" style="border:0; background:none; cursor:pointer; color:var(--ink-soft); font-size:14px; line-height:1; padding:0;">×</button>`:''}</span>
+      <span class="tag muted" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:4px 8px;">${podeEditar?`<span data-natureza-editar="${n.id}" title="Editar o nome" style="cursor:pointer;">${esc(n.nome)} ✎</span>`:esc(n.nome)}${podeEditar?`<button type="button" data-natureza="${n.id}" title="Remover" style="border:0; background:none; cursor:pointer; color:var(--ink-soft); font-size:14px; line-height:1; padding:0;">×</button>`:''}</span>
     `).join('') : `<span style="font-size:12px; color:var(--ink-soft);">Nenhuma natureza cadastrada.</span>`;
+    if(podeEditar) cont.querySelectorAll('[data-natureza-editar]').forEach(el=>el.addEventListener('click', ()=>{
+      const n = naturezas.find(x=>String(x.id)===String(el.dataset.naturezaEditar)); if(!n) return;
+      openModal(`<h3 style="margin:0 0 6px;">Editar natureza</h3>
+        <div style="font-size:12px; color:var(--ink-soft); margin-bottom:12px;">Os lançamentos que já usam esta natureza passam a mostrar o nome novo.</div>
+        <div class="field"><label>Nome da natureza</label><input id="natEditNome" type="text" value="${esc(n.nome)}" maxlength="80"></div>
+        <div class="row" style="justify-content:flex-end; gap:8px; margin-top:14px;"><button type="button" class="btn" onclick="closeModal()">Cancelar</button><button type="button" class="btn primary" id="natEditSalvar">Salvar</button></div>`, '420px');
+      const inp = document.getElementById('natEditNome'); inp.focus(); inp.select();
+      const salvar = async ()=>{
+        const nome = inp.value.trim(); if(!nome){ toast('Informe o nome da natureza.','err'); return; }
+        if(nome===n.nome){ closeModal(); return; }
+        try{ await api(basePath+'/naturezas/'+n.id, { method:'PUT', body:{ nome } }); n.nome = nome; naturezas.sort((a,b)=>String(a.nome).localeCompare(String(b.nome),'pt-BR')); closeModal(); pintar(); toast('Natureza atualizada.','ok'); }
+        catch(e){ toast(e.message,'err'); }
+      };
+      document.getElementById('natEditSalvar').addEventListener('click', salvar);
+      inp.addEventListener('keydown', ev=>{ if(ev.key==='Enter') salvar(); });
+    }));
     if(podeEditar) cont.querySelectorAll('[data-natureza]').forEach(b=>b.addEventListener('click', async ()=>{
       if(!confirm('Remover esta natureza? Lançamentos antigos que já usam ela continuam como estão.')) return;
       try{ await api(basePath+'/naturezas/'+b.dataset.natureza, { method:'DELETE' }); naturezas = naturezas.filter(n=>String(n.id)!==String(b.dataset.natureza)); pintar(); toast('Natureza removida.','ok'); }
