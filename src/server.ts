@@ -15482,8 +15482,8 @@ app.post("/api/nfe/comparativo-dominio", blockCliente, requirePermissao("nfe-bus
   res.json({ ...resultado, empresaId: empresa.id, empresaNome: empresa.nome, empresaDiferenteDaTela: !!(telaEmpresaId && telaEmpresaId !== empresa.id) });
 });
 // Conciliação de fornecedores: Balancete (PDF do Domínio) × planilha de contas a pagar do financeiro do cliente
-// (Excel) × Razão (PDF do Domínio, opcional) — motor em balancete-comparativo.ts. Nada é gravado: os três
-// arquivos são lidos na memória e o resultado volta pra tela. SÓ ESCRITÓRIO, como o comparativo acima.
+// (Excel) × Razão (PDF do Domínio, opcional) — motor em balancete-comparativo.ts. Os arquivos são lidos na
+// memória (não ficam guardados); o RESULTADO fica salvo por empresa + período. SÓ ESCRITÓRIO, como o comparativo acima.
 app.post("/api/nfe/conciliar-fornecedores", blockCliente, requirePermissao("nfe-busca", "visualizar"),
   upload.fields([{ name: "balancete", maxCount: 1 }, { name: "planilha", maxCount: 1 }, { name: "razao", maxCount: 1 }]), async (req, res) => {
   const arqs = ((req as any).files || {}) as Record<string, Express.Multer.File[]>;
@@ -15497,10 +15497,104 @@ app.post("/api/nfe/conciliar-fornecedores", blockCliente, requirePermissao("nfe-
     const bal = await balanceteComparativo.lerBalancete(fBal.buffer);
     const plan = balanceteComparativo.lerPlanilhaFinanceiro(fPlan.buffer);
     const razao = fRaz?.buffer?.length ? await balanceteComparativo.lerRazao(fRaz.buffer) : null;
-    res.json(balanceteComparativo.conciliarFornecedores(bal, plan, razao));
+    const resultado = balanceteComparativo.conciliarFornecedores(bal, plan, razao);
+    // Grava a análise do período (uma por empresa + data final do balancete): enviar os arquivos de novo
+    // depois das correções ATUALIZA a mesma análise. A empresa vem do CNPJ impresso no balancete.
+    const user = (req as any).user;
+    const empresa = resultado.cnpj ? (sqlite
+      .prepare(`SELECT * FROM empresas WHERE escritorio_id = ? AND REPLACE(REPLACE(REPLACE(cnpj,'.',''),'/',''),'-','') = ?`)
+      .all(user.escritorioId, resultado.cnpj) as any[]).find((e) => podeAcessarEmpresa(user, e.id)) : null;
+    if (!empresa) return res.json({ ...resultado, analise: null, naoSalvaMotivo: `A empresa do balancete (${resultado.empresaNome || "CNPJ " + resultado.cnpj}) não está cadastrada no escritório ou você não tem acesso a ela — a análise não foi salva.` });
+    resultado.empresaNome = empresa.nome;
+    const t = resultado.totais, agora = new Date().toISOString();
+    const arquivos = JSON.stringify({ balancete: fBal.originalname || "", planilha: fPlan.originalname || "", razao: fRaz?.originalname || "" });
+    const existia = sqlite.prepare(`SELECT id FROM conciliacao_fornecedores WHERE escritorio_id = ? AND empresa_id = ? AND data_corte = ?`).get(user.escritorioId, empresa.id, resultado.dataCorte) as any;
+    sqlite.prepare(
+      `INSERT INTO conciliacao_fornecedores (escritorio_id, empresa_id, data_corte, periodo_de, pendentes, conferem, diferenca, tem_razao, arquivos, resultado, criado_em, criado_por, atualizado_em, atualizado_por)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(escritorio_id, empresa_id, data_corte) DO UPDATE SET periodo_de = excluded.periodo_de, pendentes = excluded.pendentes, conferem = excluded.conferem,
+         diferenca = excluded.diferenca, tem_razao = excluded.tem_razao, arquivos = excluded.arquivos, resultado = excluded.resultado, atualizado_em = excluded.atualizado_em, atualizado_por = excluded.atualizado_por`
+    ).run(user.escritorioId, empresa.id, resultado.dataCorte, resultado.periodo.de, t.divergentes + t.soBalancete + t.soPlanilha, t.conferem, t.diferenca, resultado.temRazao ? 1 : 0, arquivos, JSON.stringify(resultado), agora, user.nome || user.email || "", agora, user.nome || user.email || "");
+    const linha = sqlite.prepare(`SELECT * FROM conciliacao_fornecedores WHERE escritorio_id = ? AND empresa_id = ? AND data_corte = ?`).get(user.escritorioId, empresa.id, resultado.dataCorte) as any;
+    res.json({ ...resultado, analise: concFornMeta(linha, empresa.nome), atualizou: !!existia });
   } catch (e: any) {
     res.status(400).json({ error: e.message || "Não consegui ler os arquivos." });
   }
+});
+// Análises salvas da conciliação de fornecedores: lista, abre, exporta (PDF/Excel) e exclui.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS conciliacao_fornecedores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    empresa_id INTEGER NOT NULL,
+    data_corte TEXT NOT NULL,
+    periodo_de TEXT,
+    pendentes INTEGER NOT NULL DEFAULT 0,
+    conferem INTEGER NOT NULL DEFAULT 0,
+    diferenca REAL NOT NULL DEFAULT 0,
+    tem_razao INTEGER NOT NULL DEFAULT 0,
+    arquivos TEXT,
+    resultado TEXT NOT NULL,
+    criado_em TEXT NOT NULL,
+    criado_por TEXT,
+    atualizado_em TEXT NOT NULL,
+    atualizado_por TEXT,
+    UNIQUE (escritorio_id, empresa_id, data_corte)
+  );
+`);
+function concFornMeta(l: any, empresaNome: string) {
+  let arquivos: any = {};
+  try { arquivos = JSON.parse(l.arquivos || "{}"); } catch { /* fica vazio */ }
+  return { id: l.id, empresaId: l.empresa_id, empresaNome, rotulo: balanceteComparativo.rotuloAnalise(l.data_corte), dataCorte: l.data_corte, periodoDe: l.periodo_de,
+    pendentes: l.pendentes, conferem: l.conferem, diferenca: l.diferenca, temRazao: !!l.tem_razao, arquivos, criadoEm: l.criado_em, criadoPor: l.criado_por, atualizadoEm: l.atualizado_em, atualizadoPor: l.atualizado_por };
+}
+function concFornCarregar(req: any, comResultado: boolean): any | null {
+  const user = req.user;
+  const l = sqlite.prepare(`SELECT c.${comResultado ? "*" : "id, c.empresa_id"}, e.nome as empresa_nome, e.cnpj as empresa_cnpj FROM conciliacao_fornecedores c JOIN empresas e ON e.id = c.empresa_id WHERE c.id = ? AND c.escritorio_id = ?`).get(Number(req.params.id), user.escritorioId) as any;
+  return l && podeAcessarEmpresa(user, l.empresa_id) ? l : null;
+}
+app.get("/api/nfe/conciliacoes-fornecedores", blockCliente, requirePermissao("nfe-busca", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const linhas = sqlite.prepare(
+    `SELECT c.id, c.empresa_id, c.data_corte, c.periodo_de, c.pendentes, c.conferem, c.diferenca, c.tem_razao, c.arquivos, c.criado_em, c.criado_por, c.atualizado_em, c.atualizado_por, e.nome as empresa_nome
+     FROM conciliacao_fornecedores c JOIN empresas e ON e.id = c.empresa_id WHERE c.escritorio_id = ? ORDER BY e.nome COLLATE NOCASE, c.data_corte DESC`
+  ).all(user.escritorioId) as any[];
+  res.json(linhas.filter((l) => podeAcessarEmpresa(user, l.empresa_id)).map((l) => concFornMeta(l, l.empresa_nome)));
+});
+app.get("/api/nfe/conciliacoes-fornecedores/:id", blockCliente, requirePermissao("nfe-busca", "visualizar"), (req, res) => {
+  const l = concFornCarregar(req, true);
+  if (!l) return res.status(404).json({ error: "Análise não encontrada." });
+  res.json({ ...JSON.parse(l.resultado), analise: concFornMeta(l, l.empresa_nome) });
+});
+app.get("/api/nfe/conciliacoes-fornecedores/:id/relatorio", blockCliente, requirePermissao("nfe-busca", "visualizar"), async (req, res) => {
+  const l = concFornCarregar(req, true);
+  if (!l) return res.status(404).json({ error: "Análise não encontrada." });
+  const resultado = JSON.parse(l.resultado) as balanceteComparativo.ResultadoFornecedores;
+  const escopo: balanceteComparativo.EscopoRelatorio = req.query.escopo === "completo" ? "completo" : "pendencias";
+  const cnpj = fmtCnpjRelatorio(l.empresa_cnpj);
+  const mes = `${l.data_corte.slice(5, 7)}-${l.data_corte.slice(0, 4)}`;
+  const nome = `Conciliacao Fornecedores ${mes} - ${escopo === "completo" ? "Completo" : "Pendencias"} - ${String(l.empresa_nome).replace(/[^\w .-]+/g, "_").slice(0, 60)}`;
+  try {
+    if (req.query.formato === "xlsx") {
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      res.setHeader("Content-Disposition", `attachment; filename="${nome}.xlsx"`);
+      return res.send(balanceteComparativo.relatorioFornecedoresXlsx(resultado, escopo, cnpj));
+    }
+    const dataHora = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    const html = balanceteComparativo.relatorioFornecedoresHtml(resultado, escopo, cnpj, `${balanceteComparativo.rotuloAnalise(l.data_corte)} — arquivos conferidos em ${dataHora(l.atualizado_em)}${l.atualizado_por ? " por " + l.atualizado_por : ""}.`);
+    const pdf = await contratos.gerarPdfDeHtml(html, `Conciliação de Fornecedores - ${l.empresa_nome}`, { landscape: true });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${nome}.pdf"`);
+    res.send(pdf);
+  } catch (e: any) {
+    res.status(500).json({ error: "Falha ao gerar o relatório: " + e.message });
+  }
+});
+app.delete("/api/nfe/conciliacoes-fornecedores/:id", blockCliente, requirePermissao("nfe-busca", "editar"), (req, res) => {
+  const l = concFornCarregar(req, false);
+  if (!l) return res.status(404).json({ error: "Análise não encontrada." });
+  sqlite.prepare(`DELETE FROM conciliacao_fornecedores WHERE id = ?`).run(l.id);
+  res.json({ ok: true });
 });
 
 // ---------- Exportação de XML pro OneDrive (direto da nuvem, sem agente local) ----------

@@ -261,7 +261,19 @@ export interface AnaliseRazao {
   pagosNaContabilidade: { lanc: LancRazao; titulo: TituloItem }[]; // débito no razão com o mesmo valor de um título ainda aberto na planilha
   anteriores: { contabilidade: number | null; planilha: number; diferenca: number | null };
   resumo: string[];
+  pontos: PontoRazao[];                 // o mesmo do resumo, estruturado (tipo, documento, data, valor) — alimenta os relatórios
 }
+export type TipoPonto = "so_contabilidade" | "so_planilha" | "valor_diferente" | "paga_com_diferenca" | "pago_contabilidade" | "pagamento_sem_nota" | "saldo_anterior";
+export interface PontoRazao { tipo: TipoPonto; ref: string; data: string | null; valor: number; texto: string }
+export const ROTULO_PONTO: Record<TipoPonto, string> = {
+  so_contabilidade: "Consta na contabilidade, não consta na planilha do financeiro",
+  so_planilha: "Consta na planilha do financeiro, não consta na contabilidade",
+  valor_diferente: "Valor em aberto diferente entre contabilidade e planilha",
+  paga_com_diferenca: "Paga com valor diferente do lançado",
+  pago_contabilidade: "Baixado na contabilidade, em aberto na planilha do financeiro",
+  pagamento_sem_nota: "Pagamento sem nota correspondente no razão",
+  saldo_anterior: "Diferença no saldo anterior ao razão",
+};
 export interface ItemFornecedor {
   situacao: SituacaoFornecedor; nome: string; saldoDevedor: boolean; nomeAproximado: boolean;
   conta: ContaBalancete | null; adiantamento: { conta: string; saldo: number } | null;
@@ -365,25 +377,26 @@ function analisarRazao(rz: ContaRazao, conta: ContaBalancete, titulos: TituloIte
   const saldoFinal = rz.saldoAnterior === null ? null : r2(rz.saldoAnterior + totalCredito - totalDebito);
   const contabAnt = rz.saldoAnterior === null ? null : r2(rz.saldoAnterior - debSoltos.reduce((a, l) => a + l.debito, 0));
   const planAnt = somaT(antigos);
-  const resumo: string[] = [];
+  const pontos: PontoRazao[] = [];
+  const resumo = { push: (texto: string, tipo: TipoPonto, ref: string, data: string | null, valor: number) => { pontos.push({ tipo, ref, data, valor: r2(valor), texto }); } };
   for (const g of semTitulo) {
     const c = g.lancs[0];
-    resumo.push(`${g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº")} de ${fmtData(g.data)}, R$ ${fmt(g.total)}${perto(g.restante, g.total) ? "" : ` (resta R$ ${fmt(g.restante)})`}: em aberto na contabilidade e a planilha não tem título em aberto desse valor — conferir se já foi paga e falta a baixa na contabilidade (lançamento ${g.lancs.map((x) => x.numero || "s/nº").join(", ")}).`);
+    resumo.push(`${g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº")} de ${fmtData(g.data)}, R$ ${fmt(g.total)}${perto(g.restante, g.total) ? "" : ` (resta R$ ${fmt(g.restante)})`}: em aberto na contabilidade e a planilha não tem título em aberto desse valor — conferir se já foi paga e falta a baixa na contabilidade (lançamento ${g.lancs.map((x) => x.numero || "s/nº").join(", ")}).`, "so_contabilidade", g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº"), g.data, g.restante);
   }
-  for (const v of valorDiferente) resumo.push(`Nota ${v.g.nota} de ${fmtData(v.g.data)}: na contabilidade resta R$ ${fmt(v.resta)} e a planilha tem ${v.n} título(s) do doc ${v.g.nota} em aberto somando R$ ${fmt(v.naPlanilha)} — diferença de R$ ${fmt(v.resta - v.naPlanilha)} (parcela paga sem baixa na contabilidade, ou baixada a mais).`);
-  if (comDiferenca.length) resumo.push(`${comDiferenca.length} nota(s) paga(s) com valor diferente do lançado (${comDiferenca.map((x) => `${x.g.nota ? "nota " + x.g.nota : "lançamento " + (x.g.lancs[0].numero || "s/nº")}: R$ ${fmt(x.dif)}`).join("; ")}) — a diferença somada, R$ ${fmt(comDiferenca.reduce((a, x) => a + x.dif, 0))}, fica no saldo da conta até ser ajustada (juros, desconto ou retenção).`);
-  for (const t of titulosSoPlanilha) resumo.push(`Título doc ${t.doc || "s/nº"} de ${fmtData(t.faturamento)}, R$ ${fmt(t.valor)} (${t.historico || "sem histórico"}): em aberto na planilha e sem nota em aberto desse valor no razão — conferir se a nota foi lançada.`);
-  for (const p of pagos) resumo.push(`Pagamento de R$ ${fmt(p.lanc.debito)} em ${fmtData(p.lanc.data)} (lançamento ${p.lanc.numero || "s/nº"}): a planilha ainda mostra em aberto o título doc ${p.titulo.doc || "s/nº"} desse valor.`);
+  for (const v of valorDiferente) resumo.push(`Nota ${v.g.nota} de ${fmtData(v.g.data)}: na contabilidade resta R$ ${fmt(v.resta)} e a planilha tem ${v.n} título(s) do doc ${v.g.nota} em aberto somando R$ ${fmt(v.naPlanilha)} — diferença de R$ ${fmt(v.resta - v.naPlanilha)} (parcela paga sem baixa na contabilidade, ou baixada a mais).`, "valor_diferente", "Nota " + v.g.nota, v.g.data, v.resta - v.naPlanilha);
+  if (comDiferenca.length) resumo.push(`${comDiferenca.length} nota(s) paga(s) com valor diferente do lançado (${comDiferenca.map((x) => `${x.g.nota ? "nota " + x.g.nota : "lançamento " + (x.g.lancs[0].numero || "s/nº")}: R$ ${fmt(x.dif)}`).join("; ")}) — a diferença somada, R$ ${fmt(comDiferenca.reduce((a, x) => a + x.dif, 0))}, fica no saldo da conta até ser ajustada (juros, desconto ou retenção).`, "paga_com_diferenca", `${comDiferenca.length} nota(s)`, null, comDiferenca.reduce((a, x) => a + x.dif, 0));
+  for (const t of titulosSoPlanilha) resumo.push(`Título doc ${t.doc || "s/nº"} de ${fmtData(t.faturamento)}, R$ ${fmt(t.valor)} (${t.historico || "sem histórico"}): em aberto na planilha e sem nota em aberto desse valor no razão — conferir se a nota foi lançada.`, "so_planilha", "Doc " + (t.doc || "s/nº"), t.faturamento, t.valor);
+  for (const p of pagos) resumo.push(`Pagamento de R$ ${fmt(p.lanc.debito)} em ${fmtData(p.lanc.data)} (lançamento ${p.lanc.numero || "s/nº"}): a planilha ainda mostra em aberto o título doc ${p.titulo.doc || "s/nº"} desse valor.`, "pago_contabilidade", "Doc " + (p.titulo.doc || "s/nº"), p.lanc.data, p.lanc.debito);
   const soltos = debSoltos.filter((d) => !pagos.some((p) => p.lanc === d));
   if (soltos.length && rz.saldoAnterior !== null && r2(soltos.reduce((a, d) => a + d.debito, 0)) > rz.saldoAnterior + 0.009) {
-    resumo.push(`Há ${soltos.length} pagamento(s) sem nota correspondente somando R$ ${fmt(soltos.reduce((a, d) => a + d.debito, 0))}, mais do que o saldo que vinha de antes (R$ ${fmt(rz.saldoAnterior)}) — conferir os lançamentos ${soltos.slice(0, 12).map((d) => d.numero || "s/nº").join(", ")}${soltos.length > 12 ? "…" : ""}.`);
+    resumo.push(`Há ${soltos.length} pagamento(s) sem nota correspondente somando R$ ${fmt(soltos.reduce((a, d) => a + d.debito, 0))}, mais do que o saldo que vinha de antes (R$ ${fmt(rz.saldoAnterior)}) — conferir os lançamentos ${soltos.slice(0, 12).map((d) => d.numero || "s/nº").join(", ")}${soltos.length > 12 ? "…" : ""}.`, "pagamento_sem_nota", `${soltos.length} lançamento(s)`, null, soltos.reduce((a, d) => a + d.debito, 0));
   } else if (contabAnt !== null && !perto(contabAnt, planAnt)) {
-    resumo.push(`Saldo de antes de ${fmtData(inicioRazao)}: a contabilidade ficou com R$ ${fmt(contabAnt)} e a planilha tem R$ ${fmt(planAnt)} em títulos faturados antes dessa data — diferença de R$ ${fmt(contabAnt - planAnt)}, que vem de antes deste razão.`);
+    resumo.push(`Saldo de antes de ${fmtData(inicioRazao)}: a contabilidade ficou com R$ ${fmt(contabAnt)} e a planilha tem R$ ${fmt(planAnt)} em títulos faturados antes dessa data — diferença de R$ ${fmt(contabAnt - planAnt)}, que vem de antes deste razão.`, "saldo_anterior", "Saldo anterior", inicioRazao, contabAnt - planAnt);
   }
   return {
     saldoAnterior: rz.saldoAnterior, totalDebito, totalCredito, saldoFinal, bateComBalancete: saldoFinal !== null && perto(saldoFinal, conta.saldoAtual),
     lancamentos: lancs, notasSoContabilidade, titulosSoPlanilha, pagosNaContabilidade: pagos,
-    anteriores: { contabilidade: contabAnt, planilha: planAnt, diferenca: contabAnt === null ? null : r2(contabAnt - planAnt) }, resumo,
+    anteriores: { contabilidade: contabAnt, planilha: planAnt, diferenca: contabAnt === null ? null : r2(contabAnt - planAnt) }, resumo: pontos.map((x) => x.texto), pontos,
   };
 }
 
@@ -478,4 +491,122 @@ export function conciliarFornecedores(bal: Balancete, plan: PlanilhaFinanceiro, 
     totais: { balancete: somaContas, planilhaAberto, diferenca: r2(somaContas - planilhaAberto), conferem: n("ok"), divergentes: n("divergente"), soBalancete: n("so_balancete"), soPlanilha: n("so_planilha") },
     avisos, itens,
   };
+}
+
+// ---------------------------------------------------------------- 5) Relatórios (PDF e Excel)
+// escopo "pendencias" = só os fornecedores a conferir; "completo" = pendências + os que conferem.
+export type EscopoRelatorio = "pendencias" | "completo";
+export const ROTULO_SITUACAO_FORN: Record<SituacaoFornecedor, string> = { ok: "Confere", divergente: "Saldo diferente", so_balancete: "Só no balancete", so_planilha: "Só na planilha" };
+const escH = (s: any) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const saldoTxt = (v: number) => `${fmt(Math.abs(v))}${v < -0.009 ? " D" : ""}`;
+export const rotuloAnalise = (dataCorte: string) => `Análise ${dataCorte.slice(5, 7)}/${dataCorte.slice(0, 4)}`;
+
+// Ocorrências de um fornecedor: os pontos do razão; sem razão, a própria constatação do saldo.
+function ocorrenciasDe(i: ItemFornecedor): { tipo: string; ref: string; data: string | null; valor: number; texto: string }[] {
+  if (i.razao && i.razao.pontos && i.razao.pontos.length) return i.razao.pontos.map((p) => ({ ...p, tipo: ROTULO_PONTO[p.tipo] || p.tipo }));
+  if (i.situacao === "ok") return [];
+  const tipo = i.situacao === "so_balancete" ? "Saldo na contabilidade, fornecedor não consta na planilha do financeiro"
+    : i.situacao === "so_planilha" ? "Em aberto na planilha do financeiro, fornecedor não consta no balancete" : "Saldo diferente entre contabilidade e planilha";
+  return [{ tipo, ref: i.conta ? "Conta " + i.conta.codigo : "—", data: null, valor: i.diferenca, texto: i.motivo }];
+}
+
+export function relatorioFornecedoresHtml(r: ResultadoFornecedores, escopo: EscopoRelatorio, cnpjFmt: string, rodape: string): string {
+  const pend = r.itens.filter((i) => i.situacao !== "ok"), oks = r.itens.filter((i) => i.situacao === "ok");
+  const t = r.totais;
+  const tag = (s: SituacaoFornecedor) => `<span class="tag t-${s === "ok" ? "ok" : s === "divergente" ? "err" : "warn"}">${escH(ROTULO_SITUACAO_FORN[s])}</span>`;
+  const linhaResumo = (i: ItemFornecedor) => `<tr><td>${tag(i.situacao)}</td><td><b>${escH(i.nome)}</b>${i.nomeAproximado && i.planilha ? `<div class="det">Na planilha: ${escH(i.planilha.nomes.join(" · "))}</div>` : ""}</td><td>${escH(i.conta ? i.conta.codigo : "—")}</td>
+    <td class="n">${i.conta ? saldoTxt(i.saldoBalancete) : "—"}</td><td class="n">${i.planilha ? fmt(i.abertoPlanilha) : "—"}</td><td class="n ${i.situacao !== "ok" ? "neg" : ""}">${fmt(i.diferenca)}</td></tr>`;
+  const tabelaResumo = (lista: ItemFornecedor[]) => `<table class="rep"><colgroup><col style="width:13%"><col style="width:45%"><col style="width:8%"><col style="width:11.5%"><col style="width:11.5%"><col style="width:11%"></colgroup>
+    <thead><tr><th>Situação</th><th>Fornecedor</th><th>Conta</th><th class="n">Saldo no balancete</th><th class="n">Em aberto na planilha</th><th class="n">Diferença</th></tr></thead><tbody>${lista.map(linhaResumo).join("")}</tbody></table>`;
+  const bloco = (i: ItemFornecedor) => {
+    const oc = ocorrenciasDe(i);
+    const abertos = i.planilha ? i.planilha.titulos.filter((x) => x.aberto) : [];
+    return `<div class="forn"><div class="forn-head"><span><b>${escH(i.nome)}</b>${i.conta ? ` &nbsp;·&nbsp; conta ${escH(i.conta.codigo)} (${escH(i.conta.classificacao)})` : ""}</span>${tag(i.situacao)}</div>
+      <div class="nums">Saldo no balancete: <b>${i.conta ? "R$ " + saldoTxt(i.saldoBalancete) : "—"}</b> &nbsp;·&nbsp; Em aberto na planilha: <b>${i.planilha ? "R$ " + fmt(i.abertoPlanilha) : "—"}</b> &nbsp;·&nbsp; Diferença: <b class="neg">R$ ${fmt(i.diferenca)}</b>${i.planilha && i.nomeAproximado ? ` &nbsp;·&nbsp; nome na planilha: ${escH(i.planilha.nomes.join(" · "))}` : ""}</div>
+      ${i.motivo ? `<div class="det">${escH(i.motivo)}</div>` : ""}
+      ${oc.length ? `<table class="rep"><colgroup><col style="width:25%"><col style="width:11%"><col style="width:8%"><col style="width:10%"><col style="width:46%"></colgroup><thead><tr><th>Ocorrência</th><th>Documento</th><th>Data</th><th class="n">Valor</th><th>Detalhe</th></tr></thead><tbody>
+        ${oc.map((o) => `<tr><td><b>${escH(o.tipo)}</b></td><td>${escH(o.ref)}</td><td style="white-space:nowrap;">${o.data ? fmtData(o.data) : "—"}</td><td class="n">${fmt(o.valor)}</td><td>${escH(o.texto)}</td></tr>`).join("")}</tbody></table>` : ""}
+      ${abertos.length ? `<div class="sub">Títulos em aberto na planilha do financeiro em ${fmtData(r.dataCorte)}</div><table class="rep"><colgroup><col style="width:13%"><col style="width:10%"><col style="width:10%"><col style="width:10%"><col style="width:45%"><col style="width:12%"></colgroup><thead><tr><th>Nº Doc</th><th>Faturamento</th><th>Vencimento</th><th>Baixa</th><th>Histórico</th><th class="n">Valor</th></tr></thead><tbody>
+        ${abertos.map((x) => `<tr><td>${escH(x.doc || "—")}${x.parcela ? ` (${escH(x.parcela)})` : ""}</td><td>${fmtData(x.faturamento)}</td><td>${fmtData(x.vencimento)}</td><td>${fmtData(x.baixa)}</td><td>${escH(x.historico || "—")}</td><td class="n">${fmt(x.valor)}</td></tr>`).join("")}
+        <tr><td colspan="5" class="n"><b>Total em aberto</b></td><td class="n"><b>${fmt(i.abertoPlanilha)}</b></td></tr></tbody></table>` : ""}</div>`;
+  };
+  const status = pend.length
+    ? `<div class="st bad">${pend.length} fornecedor(es) com pendência: ${t.divergentes} com saldo diferente, ${t.soBalancete} só no balancete e ${t.soPlanilha} só na planilha do financeiro. ${t.conferem} conferem.</div>`
+    : `<div class="st ok">O saldo de fornecedores do balancete confere com a planilha do financeiro. ${t.conferem} fornecedor(es) conferidos.</div>`;
+  return `<style>
+    body { font-family: 'Helvetica Neue', Arial, sans-serif !important; font-size: 9px; color:#2b2b2b; }
+    h1, h2, h3, table, td, th, div, span, p, b { font-family: 'Helvetica Neue', Arial, sans-serif !important; }
+    .cab { border-bottom: 2.5px solid #159873; padding-bottom: 7px; margin-bottom: 8px; }
+    h1 { font-size: 16px; margin: 0 0 3px; color:#0E6B52; }
+    h2 { font-size: 12px; color:#0E6B52; margin: 14px 0 5px; border-left:4px solid #159873; padding-left:7px; }
+    .cab p { margin: 1px 0; color:#555; font-size: 9.5px; } .cab p b { color:#222; }
+    .st { padding:9px 12px; border-radius:7px; font-weight:700; font-size:11px; margin:8px 0; }
+    .st.ok { background:#DFF7EC; color:#0E6B52; border:1px solid #9fe3c6; } .st.bad { background:#fdecec; color:#9b1c1c; border:1px solid #f3c0c0; }
+    .cards { display:flex; gap:8px; margin:6px 0 4px; } .card { flex:1; border:1px solid #cdeee1; background:#fbfffd; border-radius:7px; padding:6px 9px; }
+    .card .l { font-size:8px; color:#3b8268; text-transform:uppercase; letter-spacing:.3px; } .card .v { font-size:12.5px; font-weight:700; color:#0E6B52; white-space:nowrap; }
+    table.rep { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 3px 0 6px; }
+    table.rep th, table.rep td { border: 1px solid #cdeee1; padding: 3px 5px; vertical-align: top; overflow-wrap:break-word; font-size: 8.6px; }
+    table.rep th { background:#DFF7EC; color:#0E6B52; text-align:left; font-size: 7.6px; font-weight:700; text-transform:uppercase; }
+    table.rep tr { page-break-inside: avoid; } .n { text-align:right !important; white-space:nowrap; } .neg { color:#b91c1c; font-weight:700; }
+    .tag { display:inline-block; border-radius:9px; padding:1px 7px; font-size:7.8px; font-weight:700; white-space:nowrap; }
+    .t-err { background:#fdecec; color:#9b1c1c; } .t-ok { background:#DFF7EC; color:#0E6B52; } .t-warn { background:#fff3d6; color:#7a5a00; }
+    .det { color:#444; margin:3px 0; } .sub { font-weight:700; color:#0E6B52; margin-top:5px; font-size:8.5px; }
+    .forn { border:1px solid #cdeee1; border-radius:6px; padding:6px 8px; margin:0 0 8px; }
+    .forn-head { display:flex; justify-content:space-between; align-items:baseline; background:#DFF7EC; border-left:4px solid #159873; border-radius:3px; padding:4px 8px; font-size:10px; color:#0E6B52; page-break-after: avoid; }
+    .nums { margin:4px 0 2px; page-break-after: avoid; }
+    .avisos { background:#fff8e6; border:1px solid #f0d58a; border-radius:7px; padding:6px 10px; color:#7a5a00; margin:6px 0; }
+    .rod { margin-top:12px; color:#777; font-size:8px; }
+  </style>
+  <div class="cab">
+    <h1>${escH(r.empresaNome)} — Conciliação de Fornecedores: Balancete x Planilha do Financeiro</h1>
+    <p><b>CNPJ:</b> ${escH(cnpjFmt)} &nbsp;·&nbsp; <b>Balancete:</b> ${fmtData(r.periodo.de)} a ${fmtData(r.periodo.ate)} &nbsp;·&nbsp; <b>Posição em:</b> ${fmtData(r.dataCorte)} &nbsp;·&nbsp; <b>${escopo === "completo" ? "Relatório completo" : "Relatório de pendências"}</b></p>
+    <p><b>Planilha do financeiro:</b> ${escH(r.planilha.titulo)}${r.planilha.emissaoTexto ? " — " + escH(r.planilha.emissaoTexto) : ""}${r.planilha.periodoTexto ? " — " + escH(r.planilha.periodoTexto) : ""}, ${r.planilha.titulos} título(s) a pagar &nbsp;·&nbsp; <b>Razão:</b> ${r.temRazao && r.razaoPeriodo ? `${fmtData(r.razaoPeriodo.de)} a ${fmtData(r.razaoPeriodo.ate)}` : "não enviado"}</p>
+  </div>
+  ${status}
+  ${r.avisos.length ? `<div class="avisos"><b>Leitura dos arquivos:</b><br>${r.avisos.map(escH).join("<br>")}</div>` : ""}
+  <div class="cards">
+    <div class="card"><div class="l">Fornecedores no balancete</div><div class="v">R$ ${fmt(t.balancete)}</div></div>
+    <div class="card"><div class="l">Em aberto na planilha (na data)</div><div class="v">R$ ${fmt(t.planilhaAberto)}</div></div>
+    <div class="card"><div class="l">Diferença (balancete − planilha)</div><div class="v" style="color:${Math.abs(t.diferenca) > 0.009 ? "#b91c1c" : "#0E6B52"}">R$ ${fmt(t.diferenca)}</div></div>
+    <div class="card"><div class="l">Conferem</div><div class="v">${t.conferem}</div></div>
+    <div class="card"><div class="l">A conferir</div><div class="v" style="color:${pend.length ? "#b91c1c" : "#0E6B52"}">${pend.length}</div></div>
+  </div>
+  <div style="font-size:8.5px; color:#555;">Em aberto na data = título faturado até ${fmtData(r.dataCorte)} e sem baixa até esse dia. Saldo seguido de "D" = saldo devedor na contabilidade. Diferença = saldo no balancete − em aberto na planilha.</div>
+  ${pend.length ? `<h2>1. Fornecedores com pendência (${pend.length})</h2>${tabelaResumo(pend)}<h2>2. Detalhe das pendências por fornecedor</h2>${pend.map(bloco).join("")}` : ""}
+  ${escopo === "completo" ? `<h2>${pend.length ? "3. " : ""}Fornecedores que conferem (${oks.length})</h2>${oks.length ? tabelaResumo(oks) : '<div class="det">Nenhum fornecedor confere.</div>'}` : ""}
+  <div class="rod">${escH(rodape)}</div>`;
+}
+
+export function relatorioFornecedoresXlsx(r: ResultadoFornecedores, escopo: EscopoRelatorio, cnpjFmt: string): Buffer {
+  const XLSX: any = require("xlsx");
+  const itens = escopo === "completo" ? r.itens : r.itens.filter((i) => i.situacao !== "ok");
+  const t = r.totais, d = (iso: string | null) => (iso ? fmtData(iso) : "");
+  const wb = XLSX.utils.book_new();
+  const aba = (nome: string, linhas: any[][], larguras: number[]) => { const ws = XLSX.utils.aoa_to_sheet(linhas); ws["!cols"] = larguras.map((wch) => ({ wch })); XLSX.utils.book_append_sheet(wb, ws, nome); };
+  aba("Resumo", [
+    ["Conciliação de Fornecedores — Balancete x Planilha do Financeiro"], [escopo === "completo" ? "Relatório completo" : "Relatório de pendências"], [],
+    ["Empresa", r.empresaNome], ["CNPJ", cnpjFmt], ["Balancete", `${fmtData(r.periodo.de)} a ${fmtData(r.periodo.ate)}`], ["Posição em", fmtData(r.dataCorte)],
+    ["Planilha do financeiro", [r.planilha.titulo, r.planilha.emissaoTexto, r.planilha.periodoTexto].filter(Boolean).join(" — ")], ["Títulos a pagar na planilha", r.planilha.titulos],
+    ["Razão", r.temRazao && r.razaoPeriodo ? `${fmtData(r.razaoPeriodo.de)} a ${fmtData(r.razaoPeriodo.ate)}` : "não enviado"], [],
+    ["Fornecedores no balancete", t.balancete], ["Em aberto na planilha (na data)", t.planilhaAberto], ["Diferença (balancete − planilha)", t.diferenca], [],
+    ["Conferem", t.conferem], ["Saldo diferente", t.divergentes], ["Só no balancete", t.soBalancete], ["Só na planilha", t.soPlanilha],
+    ...(r.avisos.length ? [[], ["Leitura dos arquivos"], ...r.avisos.map((a) => [a])] : []),
+  ], [34, 70]);
+  aba("Fornecedores", [
+    ["Situação", "Fornecedor", "Conta", "Classificação", "Nome na planilha", "Saldo no balancete", "Em aberto na planilha", "Diferença", "Constatação"],
+    ...itens.map((i) => [ROTULO_SITUACAO_FORN[i.situacao], i.nome, i.conta ? i.conta.codigo : "", i.conta ? i.conta.classificacao : "", i.planilha ? i.planilha.nomes.join(" · ") : "", i.conta ? i.saldoBalancete : "", i.planilha ? i.abertoPlanilha : "", i.diferenca, i.motivo]),
+  ], [16, 46, 8, 16, 40, 18, 20, 14, 100]);
+  aba("Ocorrências", [
+    ["Fornecedor", "Conta", "Ocorrência", "Documento", "Data", "Valor", "Detalhe"],
+    ...itens.flatMap((i) => ocorrenciasDe(i).map((o) => [i.nome, i.conta ? i.conta.codigo : "", o.tipo, o.ref, d(o.data), o.valor, o.texto])),
+  ], [46, 8, 56, 18, 12, 14, 120]);
+  aba("Títulos da planilha", [
+    ["Fornecedor", "Nome na planilha", "Nº Doc", "Parcela", "Faturamento", "Vencimento", "Baixa", "Histórico", "Valor", "Na data do balancete"],
+    ...itens.flatMap((i) => (i.planilha ? i.planilha.titulos : []).map((x) => [i.nome, x.nome, x.doc, x.parcela, d(x.faturamento), d(x.vencimento), d(x.baixa), x.historico, x.valor, x.aberto ? "Em aberto" : x.motivoFora])),
+  ], [46, 40, 14, 9, 12, 12, 12, 50, 14, 28]);
+  if (r.temRazao) aba("Razão", [
+    ["Fornecedor", "Conta", "Data", "Lançamento", "Nota", "Histórico", "Débito", "Crédito", "Situação"],
+    ...itens.flatMap((i) => (i.razao ? i.razao.lancamentos : []).map((l) => [i.nome, i.conta ? i.conta.codigo : "", d(l.data), l.numero, l.nota, [l.contrapartida, l.historico].filter(Boolean).join(" — "), l.debito || "", l.credito || "", l.marca])),
+  ], [46, 8, 12, 12, 12, 70, 14, 14, 70]);
+  return XLSX.write(wb, { type: "buffer", bookType: "xlsx", compression: true }) as Buffer;
 }

@@ -12398,22 +12398,80 @@ async function nfeCompDominioPdf(){
   finally{ if(btn){ btn.disabled = false; btn.textContent = '📄 Baixar relatório PDF'; } }
 }
 // ---------- Conciliação de fornecedores: Balancete (Domínio) × planilha do financeiro × Razão (opcional) ----------
-// Os três arquivos vão pro servidor (motor em balancete-comparativo.ts), nada fica gravado; a tela mostra
+// Os três arquivos vão pro servidor (motor em balancete-comparativo.ts); os arquivos não ficam guardados, mas o
+// resultado fica salvo por empresa + mês do balancete ("Análise 11/2026") e pode ser recarregado. A tela mostra
 // fornecedor a fornecedor o saldo do balancete × o em aberto da planilha na data final do balancete.
-let BAL_FIN = null; // { nomes, r, filtro, busca, abertos:Set }
+let BAL_FIN = null; // { r (resultado + r.analise = dados da análise salva), filtro, busca, abertos:Set }
 const BAL_FIN_ROTULO = { ok:'Confere', divergente:'Saldo diferente', so_balancete:'Só no balancete', so_planilha:'Só na planilha' };
 const balFinData = iso => iso && /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0,10).split('-').reverse().join('/') : '—';
 const balFinSaldo = v => fmtMoney(Math.abs(v)) + (v < -0.009 ? ' <span title="Saldo devedor" style="color:#d64545; font-weight:700;">D</span>' : '');
-function balFinAbrir(){
-  openModal(`<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>
-    <div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 14px;">Confere o <b>Saldo Atual</b> de cada conta de fornecedor do balancete com o que a planilha do financeiro tem <b>em aberto na data final do balancete</b> (faturado até a data e ainda não baixado nela). Com o razão, aponta em qual nota está a diferença. Nada é gravado.</div>
+const BAL_FIN_TIT = `<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>`;
+const balFinDataHora = iso => { try{ return new Date(iso).toLocaleString('pt-BR',{ day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit' }); }catch(_){ return '—'; } };
+let BAL_FIN_SALVAS = [];      // análises salvas (uma por empresa + mês do balancete)
+let BAL_FIN_RECARREGA = null; // análise que está sendo recarregada com arquivos novos
+// Entrada do botão: lista as análises já salvas (clicar abre) e oferece "Nova análise". Sem nenhuma salva, vai direto pros arquivos.
+async function balFinAbrir(){
+  BAL_FIN_RECARREGA = null;
+  openModal(BAL_FIN_TIT + rtWaterBarIndetHtml('Carregando as análises salvas…', ''), '860px');
+  try{ BAL_FIN_SALVAS = await api('/nfe/conciliacoes-fornecedores'); }
+  catch(e){ BAL_FIN_SALVAS = []; toast(e.message,'err'); }
+  if(!BAL_FIN_SALVAS.length){ balFinNovo(); return; }
+  openModal(BAL_FIN_TIT + `
+    <div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 12px;">Cada análise fica salva pelo mês do balancete. Clique para abrir. Depois de corrigir a contabilidade ou a planilha, abra a análise e use <b>Recarregar arquivos</b> para atualizar.</div>
+    <div style="display:flex; gap:10px; align-items:flex-end; margin-bottom:10px;">
+      <div class="field" style="margin:0; flex:1;"><label>Buscar análise</label><input id="bfSalvasBusca" placeholder="Empresa ou mês (ex.: 11/2026)…"></div>
+      <button class="btn primary" onclick="balFinNovo()">➕ Nova análise</button>
+    </div>
+    <div id="bfSalvasLista" style="max-height:calc(100vh - 300px); overflow:auto; border:1px solid var(--rule,#e5eae7); border-radius:10px;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn" onclick="closeModal()">Fechar</button></div>`, '860px');
+  const b = document.getElementById('bfSalvasBusca');
+  b.addEventListener('input', ()=>balFinSalvasLista(b.value));
+  balFinSalvasLista('');
+}
+function balFinSalvasLista(busca){
+  const box = document.getElementById('bfSalvasLista'); if(!box) return;
+  const q = normalizaTxt(busca||'');
+  const lista = BAL_FIN_SALVAS.filter(a=>!q || normalizaTxt(a.empresaNome+' '+a.rotulo).includes(q));
+  box.innerHTML = lista.length ? `<table class="data-table" style="font-size:12.5px; margin:0;"><thead><tr><th>Análise</th><th>Empresa</th><th>Situação</th><th>Atualizada em</th><th></th></tr></thead><tbody>
+    ${lista.map(a=>`<tr style="cursor:pointer;" onclick="balFinAbrirSalva(${a.id})">
+      <td class="cd-nw"><b>${esc(a.rotulo)}</b>${a.temRazao?'':' <span class="tag muted" style="font-size:10px;">sem razão</span>'}</td>
+      <td style="white-space:normal;">${esc(a.empresaNome)}</td>
+      <td class="cd-nw">${a.pendentes?`<span style="color:#d64545; font-weight:700;">${a.pendentes} a conferir</span>`:'<span style="color:#159873; font-weight:700;">Tudo confere</span>'} <span style="color:var(--ink-soft);">· ${a.conferem} conferem</span></td>
+      <td class="cd-nw">${esc(balFinDataHora(a.atualizadoEm))}${a.atualizadoPor?` <span style="color:var(--ink-soft);">· ${esc(a.atualizadoPor)}</span>`:''}</td>
+      <td class="cd-nw" style="text-align:right;"><button class="btn small" onclick="event.stopPropagation(); balFinAbrirSalva(${a.id})">Abrir</button> <button class="btn small danger" onclick="event.stopPropagation(); balFinExcluir(${a.id})" title="Excluir esta análise salva">Excluir</button></td></tr>`).join('')}
+    </tbody></table>` : '<div class="empty-state">Nenhuma análise encontrada.</div>';
+}
+async function balFinAbrirSalva(id){
+  openModal(BAL_FIN_TIT + rtWaterBarIndetHtml('Abrindo a análise salva…', ''), '640px');
+  try{
+    const r = await api('/nfe/conciliacoes-fornecedores/'+id);
+    const pend = r.totais.divergentes + r.totais.soBalancete + r.totais.soPlanilha;
+    BAL_FIN = { r, filtro: pend ? 'conferir' : 'ok', busca:'', abertos:new Set() };
+    balFinRender();
+  }catch(e){ toast(e.message,'err'); balFinAbrir(); }
+}
+async function balFinExcluir(id){
+  const a = BAL_FIN_SALVAS.find(x=>x.id===id);
+  if(!confirmar(`Excluir a ${a?a.rotulo+' de '+a.empresaNome:'análise'}? Os arquivos podem ser enviados de novo depois.`)) return;
+  try{ await api('/nfe/conciliacoes-fornecedores/'+id, { method:'DELETE' }); toast('Análise excluída.','ok'); }
+  catch(e){ toast(e.message,'err'); }
+  balFinAbrir();
+}
+// Formulário dos arquivos. Com "recarrega" (análise aberta), os arquivos novos atualizam a mesma análise.
+function balFinNovo(recarrega){
+  BAL_FIN_RECARREGA = recarrega || null;
+  const aviso = BAL_FIN_RECARREGA
+    ? `<div style="padding:10px 12px; border-radius:10px; background:rgba(46,204,143,.14); border:1px solid rgba(46,204,143,.5); font-size:13px; margin-bottom:12px;">🔄 Recarregando a <b>${esc(BAL_FIN_RECARREGA.rotulo)}</b> de <b>${esc(BAL_FIN_RECARREGA.empresaNome)}</b>. Envie os arquivos gerados de novo depois das correções — a análise salva é atualizada.</div>`
+    : `<div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 14px;">Confere o <b>Saldo Atual</b> de cada conta de fornecedor do balancete com o que a planilha do financeiro tem <b>em aberto na data final do balancete</b> (faturado até a data e ainda não baixado nela). Com o razão, aponta em qual nota está a diferença. A análise fica salva pelo mês do balancete.</div>`;
+  openModal(BAL_FIN_TIT + aviso + `
     <div class="field"><label>1. Balancete do Domínio (PDF)</label><input type="file" id="bfBalancete" accept="application/pdf,.pdf"></div>
     <div class="field"><label>2. Planilha de contas a pagar do financeiro (Excel)</label><input type="file" id="bfPlanilha" accept=".xls,.xlsx,.xlt,.xlsm,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div>
     <div class="field"><label>3. Razão do Domínio (PDF) — opcional, aponta a nota</label><input type="file" id="bfRazao" accept="application/pdf,.pdf">
       <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">Gere o razão das contas de fornecedores terminando na mesma data do balancete. Pode começar antes (o ano todo) — quanto mais longo, mais notas ele identifica.</div></div>
     <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+      ${BAL_FIN_RECARREGA ? `<button class="btn" onclick="balFinRender()">Voltar à análise</button>` : (BAL_FIN_SALVAS.length ? `<button class="btn" onclick="balFinAbrir()">Análises salvas</button>` : '')}
       <button class="btn" onclick="closeModal()">Cancelar</button>
-      <button class="btn primary" id="bfRodar" onclick="balFinRodar()">Conciliar</button>
+      <button class="btn primary" id="bfRodar" onclick="balFinRodar()">${BAL_FIN_RECARREGA?'Atualizar análise':'Conciliar e salvar'}</button>
     </div>`, '640px');
 }
 async function balFinRodar(){
@@ -12422,17 +12480,37 @@ async function balFinRodar(){
   if(!bal){ toast('Escolha o PDF do balancete.','err'); return; }
   if(!plan){ toast('Escolha a planilha do financeiro.','err'); return; }
   const fd = new FormData(); fd.append('balancete', bal, bal.name); fd.append('planilha', plan, plan.name); if(raz) fd.append('razao', raz, raz.name);
-  const titulo = `<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>`;
-  openModal(titulo + rtWaterBarIndetHtml('🤖 Lendo o balancete, a planilha'+(raz?' e o razão':'')+' e conferindo fornecedor a fornecedor…', esc(bal.name)), '640px');
+  const era = BAL_FIN_RECARREGA;
+  openModal(BAL_FIN_TIT + rtWaterBarIndetHtml('🤖 Lendo o balancete, a planilha'+(raz?' e o razão':'')+' e conferindo fornecedor a fornecedor…', esc(bal.name)), '640px');
   try{
     const r = await api('/nfe/conciliar-fornecedores', { method:'POST', body: fd });
     const pend = r.totais.divergentes + r.totais.soBalancete + r.totais.soPlanilha;
-    BAL_FIN = { nomes:{ bal:bal.name, plan:plan.name, raz:raz?raz.name:'' }, r, filtro: pend ? 'conferir' : 'ok', busca:'', abertos:new Set() };
+    BAL_FIN = { r, filtro: pend ? 'conferir' : 'ok', busca:'', abertos:new Set() };
+    BAL_FIN_RECARREGA = null;
     balFinRender();
+    if(!r.analise) toast(r.naoSalvaMotivo || 'A análise não foi salva.','err');
+    else if(era && era.id !== r.analise.id) toast(`O balancete enviado é de outro período: ficou salvo como ${r.analise.rotulo} de ${r.analise.empresaNome}. A ${era.rotulo} não foi alterada.`,'err');
+    else toast(`${r.analise.rotulo} ${r.atualizou?'atualizada':'salva'}.`,'ok');
   }catch(e){
-    openModal(titulo + `<div class="card" style="border-left:4px solid #d64545;"><b>Não deu pra conciliar.</b><div style="margin-top:6px;">${esc(e.message)}</div></div>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn" onclick="balFinAbrir()">Escolher os arquivos de novo</button><button class="btn" onclick="closeModal()">Fechar</button></div>`, '640px');
+    openModal(BAL_FIN_TIT + `<div class="card" style="border-left:4px solid #d64545;"><b>Não deu pra conciliar.</b><div style="margin-top:6px;">${esc(e.message)}</div></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn" onclick="balFinNovo(BAL_FIN_RECARREGA)">Escolher os arquivos de novo</button><button class="btn" onclick="closeModal()">Fechar</button></div>`, '640px');
   }
+}
+// Relatório da análise salva: escopo 'pendencias' (só o que falta conferir, com o detalhe) ou 'completo' (pendências + o que confere); PDF ou Excel.
+async function balFinExportar(escopo, formato, btn){
+  const a = BAL_FIN && BAL_FIN.r && BAL_FIN.r.analise; if(!a) return;
+  const rot = btn ? btn.textContent : '';
+  if(btn){ btn.disabled = true; btn.textContent = 'Gerando…'; }
+  try{
+    const resp = await fetch(`/api/nfe/conciliacoes-fornecedores/${a.id}/relatorio?escopo=${escopo}&formato=${formato}`, { credentials:'include' });
+    if(!resp.ok){ let m = 'Erro '+resp.status; try{ m = (await resp.json()).error || m; }catch(_){} throw new Error(m); }
+    const url = URL.createObjectURL(await resp.blob());
+    const el = document.createElement('a');
+    el.href = url; el.download = `Conciliacao Fornecedores ${a.rotulo.replace('Análise ','').replace('/','-')} - ${escopo==='completo'?'Completo':'Pendencias'} - ${(a.empresaNome||'empresa').replace(/[\\/:*?"<>|]/g,'_')}.${formato}`;
+    document.body.appendChild(el); el.click(); el.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 60000);
+  }catch(e){ toast(e.message,'err'); }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = rot; } }
 }
 function balFinFiltrar(f){ if(BAL_FIN){ BAL_FIN.filtro = f; balFinRender(); } }
 function balFinAlternar(k){ if(!BAL_FIN) return; BAL_FIN.abertos.has(k) ? BAL_FIN.abertos.delete(k) : BAL_FIN.abertos.add(k); balFinLista(); }
@@ -12485,7 +12563,12 @@ function balFinRender(){
   const avisos = r.avisos.length ? `<div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(240,180,40,.14); border:1px solid rgba(240,180,40,.55); font-size:12.5px;"><b>Leitura dos arquivos:</b><br>${r.avisos.map(esc).join('<br>')}</div>` : '';
   const card = (rot, val, cor) => `<div style="flex:1; min-width:150px; border:1px solid var(--rule,#e5eae7); border-radius:10px; padding:8px 12px;"><div style="font-size:11px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.3px;">${rot}</div><div style="font-size:16px; font-weight:700; white-space:nowrap; ${cor?'color:'+cor+';':''}">${val}</div></div>`;
   const chip = (f, rot, n) => `<button class="btn small${BAL_FIN.filtro===f?' primary':''}" onclick="balFinFiltrar('${f}')">${rot} (${n})</button>`;
-  openModal(`<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>
+  const an = r.analise;
+  const salva = an
+    ? `<span class="tag" style="font-size:12px; font-weight:700; margin-left:8px; vertical-align:middle; background:rgba(46,204,143,.18); color:#0E6B52;">${esc(an.rotulo)}</span> <span style="font-size:12px; font-weight:normal; color:var(--ink-soft);">salva · atualizada em ${esc(balFinDataHora(an.atualizadoEm))}${an.atualizadoPor?' por '+esc(an.atualizadoPor):''}</span>`
+    : `<span class="tag warn" style="font-size:12px; margin-left:8px; vertical-align:middle;">não salva</span>`;
+  openModal(`<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores ${salva}</h3>
+    ${an?'':`<div style="padding:10px 12px; border-radius:10px; background:rgba(240,180,40,.14); border:1px solid rgba(240,180,40,.55); font-size:12.5px; margin-bottom:10px;">${esc(r.naoSalvaMotivo||'Esta análise não foi salva.')} Os relatórios só ficam disponíveis para análise salva.</div>`}
     <div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 10px;"><b style="color:var(--ink);">${esc(r.empresaNome||'Empresa')}</b> · Balancete ${balFinData(r.periodo.de)} a ${balFinData(r.periodo.ate)} · posição em <b>${balFinData(r.dataCorte)}</b> · planilha: ${esc(r.planilha.titulo)}${r.planilha.emissaoTexto?' — '+esc(r.planilha.emissaoTexto):''}, ${r.planilha.titulos} título(s) a pagar${r.temRazao?` · razão ${balFinData(r.razaoPeriodo.de)} a ${balFinData(r.razaoPeriodo.ate)}`:' · <b>sem razão</b> (envie o razão para apontar a nota)'}</div>
     ${banner}${avisos}
     <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:12px;">
@@ -12497,8 +12580,12 @@ function balFinRender(){
       <div class="field" style="margin:0 0 0 auto; width:300px;"><label>Buscar fornecedor</label><input id="bfBusca" placeholder="Nome ou código da conta…" value="${esc(BAL_FIN.busca)}"></div>
     </div>
     <div id="bfLista" style="max-height:calc(100vh - 420px); min-height:220px; overflow:auto; border:1px solid var(--rule,#e5eae7); border-radius:10px;"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
-      <button class="btn" onclick="balFinAbrir()">Conciliar outros arquivos</button>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px; flex-wrap:wrap;">
+      ${an?`<button class="btn" onclick="balFinNovo(BAL_FIN.r.analise)" title="Enviar de novo o balancete, a planilha e o razão depois das correções — atualiza esta análise">🔄 Recarregar arquivos</button>
+      <button class="btn" onclick="balFinExportar('pendencias','pdf',this)" title="PDF só com os fornecedores a conferir e o detalhe de cada pendência (nota, título, valor)">📄 Relatório de pendências (PDF)</button>
+      <button class="btn" onclick="balFinExportar('completo','pdf',this)" title="PDF com as pendências detalhadas e também os fornecedores que conferem">📄 Relatório completo (PDF)</button>
+      <button class="btn" onclick="balFinExportar('completo','xlsx',this)" title="Excel com todos os fornecedores, as ocorrências, os títulos da planilha e os lançamentos do razão">📊 Exportar tudo (Excel)</button>`:''}
+      <button class="btn" onclick="balFinAbrir()">Análises salvas</button>
       <button class="btn" onclick="closeModal()">Fechar</button>
     </div>`, '100vw');
   document.getElementById('modalBody').style.maxHeight = 'calc(100vh - 24px)';
