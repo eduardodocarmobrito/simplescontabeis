@@ -18098,6 +18098,7 @@ async function pageFinanceiro(){
       <div class="tab" data-tab="pagar">A Pagar</div>
       <div class="tab" data-tab="lancamentos">Lançamentos</div>
       <div class="tab" data-tab="honorarios">Honorários por empresa</div>
+      <div class="tab" data-tab="avulsas">Cobranças avulsas</div>
       <div class="tab" data-tab="adiantamentos">Adiantamentos</div>
       <div class="tab" data-tab="contas">Contas</div>
       <div class="tab" data-tab="conciliacao">Conciliação</div>
@@ -18115,6 +18116,7 @@ async function pageFinanceiro(){
 function renderFinTabs(){
   main().querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.tab===FIN_TAB));
   if(FIN_TAB==='honorarios') renderHonorarios();
+  else if(FIN_TAB==='avulsas') renderHonorariosAvulsas();
   else if(FIN_TAB==='robo-boletos') renderHonorariosRobo();
   else if(FIN_TAB==='assinaturas' && STATE.user.perfil==='Administrador') renderAssinaturas();
   else if(FIN_TAB==='receber'||FIN_TAB==='pagar'||FIN_TAB==='adiantamentos'||FIN_TAB==='contas'||FIN_TAB==='conciliacao'||FIN_TAB==='naturezas'||FIN_TAB==='relatorios'||FIN_TAB==='cadastro') renderFinEmpresaScoped(FIN_TAB);
@@ -18225,7 +18227,9 @@ async function renderLancamentos(){
     <div class="row" style="margin-bottom:14px;">
       <div class="field" style="margin-bottom:0;"><label>Competência</label>${monthInputHtml('finComp', compDefault, 'max-width:200px;')}</div>
       ${podePostar?`<button class="btn primary" id="btnGerarLanc">Gerar lançamentos do mês</button>`:''}
+      ${podePostar?`<button class="btn" id="btnGerarBoletosAsaas" style="display:none;" title="Gera no Asaas do escritório o boleto de todo lançamento em aberto deste mês que ainda não tem boleto">🏦 Gerar boletos do mês (Asaas)</button>`:''}
     </div>
+    <div id="finAsaasAviso"></div>
     <div class="kpi-grid" id="finResumo"></div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
@@ -18234,6 +18238,35 @@ async function renderLancamentos(){
       </table>
     </div>
   `;
+  let asaasCfg = { conectada:false };
+  try{ asaasCfg = await api('/financeiro/honorarios-asaas/config'); }catch(_){}
+  if(!document.getElementById('finComp')) return;
+  const btnLote = document.getElementById('btnGerarBoletosAsaas');
+  if(btnLote && asaasCfg.conectada) btnLote.style.display = '';
+  if(!asaasCfg.conectada) document.getElementById('finAsaasAviso').innerHTML = `<div style="font-size:12.5px; color:var(--ink-soft); margin:0 0 12px;">Para gerar os boletos de honorários direto por aqui, conecte a conta Asaas do escritório em <a href="#" onclick="FIN_TAB='robo-boletos'; renderFinTabs(); return false;">Configuração envio de boletos</a>.</div>`;
+  // Acompanha a geração em lote (roda no servidor, um boleto por vez) e recarrega a lista no fim.
+  async function acompanharLote(){
+    const box = document.getElementById('finAsaasAviso'); if(!box) return;
+    let st; try{ st = await api('/financeiro/lancamentos/boletos-asaas/status'); }catch(_){ return; }
+    if(!document.getElementById('finAsaasAviso')) return;
+    if(st.rodando){
+      box.innerHTML = `<div class="card" style="padding:10px 14px; margin-bottom:12px;">🏦 Gerando boletos no Asaas… <b>${st.gerados + st.erros.length}</b> de <b>${st.total}</b></div>`;
+      setTimeout(acompanharLote, 2500); return;
+    }
+    if(st.total){
+      box.innerHTML = `<div class="card" style="padding:10px 14px; margin-bottom:12px; ${st.erros.length?'border-left:4px solid #d64545;':''}">🏦 <b>${st.gerados}</b> boleto(s) gerado(s) no Asaas${st.erros.length?` · <b style="color:#d64545;">${st.erros.length} não gerado(s):</b><ul style="margin:6px 0 0 18px; padding:0; font-size:12.5px;">${st.erros.map(e=>`<li><b>${esc(e.empresa)}</b> — ${esc(e.erro)}</li>`).join('')}</ul>`:'.'}</div>`;
+      carregar();
+    }
+  }
+  if(btnLote) btnLote.addEventListener('click', async ()=>{
+    const comp = document.getElementById('finComp').value;
+    if(!confirmar(`Gerar no Asaas o boleto de todos os lançamentos em aberto de ${comp.slice(5,7)}/${comp.slice(0,4)} que ainda não têm boleto?`)) return;
+    try{
+      const r = await api('/financeiro/lancamentos/boletos-asaas/gerar', { method:'POST', body:{ competencia: comp } });
+      if(!r.total){ toast('Nenhum lançamento em aberto sem boleto neste mês.','ok'); return; }
+      acompanharLote();
+    }catch(e){ toast(e.message,'err'); }
+  });
   async function carregar(){
     const comp = document.getElementById('finComp').value;
     const [{items}, {resumo}] = await Promise.all([ api('/financeiro/lancamentos?competencia='+comp), api('/financeiro/resumo?competencia='+comp) ]);
@@ -18248,7 +18281,8 @@ async function renderLancamentos(){
         <td>${fmtMoney(l.valor)}</td>
         <td>${fmtDate(l.vencimento)}</td>
         <td><span class="tag ${l.status==='pago'?'ok':l.status==='atrasado'?'bad':l.status==='cancelado'?'muted':'warn'}">${l.status}</span></td>
-        <td>${l.boleto_path?`<a class="btn small" href="/api/financeiro/lancamentos/${l.id}/boleto" target="_blank" rel="noopener">Ver</a>`:'<span class="tag muted">Sem boleto</span>'}${podeEditar?`<label class="btn small" style="margin-left:4px; cursor:pointer;">${l.boleto_path?'Trocar':'Anexar'}<input type="file" accept="application/pdf" data-boleto="${l.id}" style="display:none;"></label>`:''}</td>
+        <td style="white-space:nowrap;">${l.asaas_payment_id ? honAsaasCelulaHtml(l, '/api/financeiro/lancamentos/'+l.id+'/boleto', podeEditar)
+          : `${l.boleto_path?`<a class="btn small" href="/api/financeiro/lancamentos/${l.id}/boleto" target="_blank" rel="noopener">Ver</a>`:'<span class="tag muted">Sem boleto</span>'}${podePostar && asaasCfg.conectada && l.status!=='pago' && l.status!=='cancelado'?`<button class="btn small" style="margin-left:4px;" data-asaas-gerar="${l.id}" title="Gera o boleto deste lançamento na conta Asaas do escritório">🏦 Gerar boleto</button>`:''}${podeEditar?`<label class="btn small" style="margin-left:4px; cursor:pointer;">${l.boleto_path?'Trocar':'Anexar'}<input type="file" accept="application/pdf" data-boleto="${l.id}" style="display:none;"></label>`:''}${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`}</td>
         <td style="text-align:right;">${podeEditar?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}</td>
       </tr>
     `).join('') : `<tr><td colspan="6"><div class="empty-state">Nenhum lançamento nesta competência.</div></td></tr>`;
@@ -18257,6 +18291,7 @@ async function renderLancamentos(){
       await api('/financeiro/lancamentos/'+id, { method:'PUT', body:{ status:'pago', dataPagamento: new Date().toISOString().slice(0,10) } });
       carregar();
     }));
+    honAsaasLigarAcoes(document.getElementById('lancBody'), '/financeiro/lancamentos', carregar);
     if(podeEditar) document.getElementById('lancBody').querySelectorAll('[data-boleto]').forEach(inp=>inp.addEventListener('change', async e=>{
       const arquivo = e.target.files[0]; if(!arquivo) return;
       const id = e.target.dataset.boleto;
@@ -18602,6 +18637,164 @@ function assinaturaPagarModal(i, comp, aoSalvar){
     }catch(e){ toast(e.message,'err'); }
   });
 }
+// ---- Boleto de honorários no Asaas do escritório: célula e ações compartilhadas por Lançamentos e Cobranças avulsas ----
+const HON_ASAAS_STATUS = { PENDING:'Aguardando pagamento', OVERDUE:'Vencido', RECEIVED:'Pago', CONFIRMED:'Pago', RECEIVED_IN_CASH:'Baixado (recebido direto)', REFUNDED:'Estornado' };
+function honAsaasCelulaHtml(l, urlPdf, podeEditar){
+  const pago = ['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(l.asaas_status);
+  return `<span class="tag ${pago?'ok':l.asaas_status==='OVERDUE'?'bad':'warn'}" title="Boleto gerado na conta Asaas do escritório${l.asaas_vencimento?' — vencimento do boleto: '+l.asaas_vencimento.split('-').reverse().join('/'):''}">🏦 ${esc(HON_ASAAS_STATUS[l.asaas_status]||'Asaas')}</span>
+    ${l.boleto_path?`<a class="btn small" style="margin-left:4px;" href="${urlPdf}" target="_blank" rel="noopener">PDF</a>`:''}
+    ${l.asaas_linha_digitavel?`<button class="btn small" style="margin-left:4px;" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">Copiar código</button>`:''}
+    ${l.asaas_invoice_url?`<button class="btn small" style="margin-left:4px;" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">Copiar link</button>`:''}
+    ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" style="margin-left:4px;" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">Cancelar boleto</button>`:''}
+    ${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`;
+}
+function honAsaasLigarAcoes(raiz, basePath, recarregar){
+  raiz.querySelectorAll('[data-asaas-gerar]').forEach(b=>b.addEventListener('click', async ()=>{
+    b.disabled = true; b.textContent = 'Gerando…';
+    try{ const r = await api(`${basePath}/${b.dataset.asaasGerar}/boleto-asaas`, { method:'POST' }); toast(r.item && r.item.asaas_erro ? 'Boleto gerado, mas o PDF ainda não veio: '+r.item.asaas_erro : 'Boleto gerado no Asaas.', r.item && r.item.asaas_erro ? 'err' : 'ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  raiz.querySelectorAll('[data-asaas-cancelar]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!confirmar('Cancelar este boleto no Asaas? O cliente não consegue mais pagar por ele.')) return;
+    try{ await api(`${basePath}/${b.dataset.asaasCancelar}/boleto-asaas`, { method:'DELETE' }); toast('Boleto cancelado.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  raiz.querySelectorAll('[data-asaas-copiar]').forEach(b=>b.addEventListener('click', async ()=>{
+    try{ await navigator.clipboard.writeText(b.dataset.asaasCopiar); toast((b.dataset.asaasOque||'Linha digitável')+' copiado(a).','ok'); }
+    catch(_){ toast('Não consegui copiar.','err'); }
+  }));
+}
+// ---- Cobranças avulsas de honorários: serviço extra, fora da mensalidade, com boleto pelo Asaas do escritório ----
+async function renderHonorariosAvulsas(){
+  const podePostar = can('financeiro','postar'), podeEditar = can('financeiro','editar');
+  const box = document.getElementById('finContent');
+  box.innerHTML = `
+    <div class="row" style="margin-bottom:10px; align-items:flex-end;">
+      ${podePostar?`<button class="btn primary" id="avNova">+ Nova cobrança avulsa</button>`:''}
+    </div>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Cobrança de honorários fora da mensalidade (abertura de empresa, alteração contratual, declaração, serviço extra). O boleto sai pela conta Asaas do escritório e a baixa entra sozinha quando o cliente paga.</p>
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table">
+        <thead><tr><th>Empresa</th><th>Descrição</th><th>Valor</th><th>Vencimento</th><th>Status</th><th>Boleto</th><th></th></tr></thead>
+        <tbody id="avBody"><tr><td colspan="7"><div class="empty-state">Carregando…</div></td></tr></tbody>
+      </table>
+    </div>`;
+  let asaasCfg = { conectada:false }, itens = [];
+  try{ asaasCfg = await api('/financeiro/honorarios-asaas/config'); }catch(_){}
+  async function carregar(){
+    try{ itens = (await api('/financeiro/honorarios-avulsas')).items; }
+    catch(e){ toast(e.message,'err'); return; }
+    const body = document.getElementById('avBody'); if(!body) return;
+    body.innerHTML = itens.length ? itens.map(a=>`
+      <tr data-id="${a.id}">
+        <td>${esc(a.empresaNome)}</td>
+        <td style="white-space:normal;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
+        <td>${fmtMoney(a.valor)}</td>
+        <td>${a.vencimento.split('-').reverse().join('/')}</td>
+        <td><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.status==='pago'&&a.data_pagamento?`<div style="font-size:11px; color:var(--ink-soft);">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}</td>
+        <td style="white-space:nowrap;">${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar)
+          : (podePostar && asaasCfg.conectada && a.status!=='pago' && a.status!=='cancelado' ? `<button class="btn small" data-asaas-gerar="${a.id}">🏦 Gerar boleto</button>` : '<span class="tag muted">Sem boleto</span>')+(a.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(a.asaas_erro)}</div>`:'')}</td>
+        <td style="text-align:right; white-space:nowrap;">${podeEditar?`${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button> `:''}<button class="btn small" data-act="edit">Editar</button> <button class="btn small danger" data-act="del">Excluir</button>`:''}</td>
+      </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nenhuma cobrança avulsa.</div></td></tr>`;
+    honAsaasLigarAcoes(body, '/financeiro/honorarios-avulsas', carregar);
+    body.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click', async ()=>{
+      const a = itens.find(x=>x.id===Number(b.closest('tr').dataset.id)); if(!a) return;
+      try{
+        if(b.dataset.act==='pago'){ await api('/financeiro/honorarios-avulsas/'+a.id, { method:'PUT', body:{ status:'pago', dataPagamento:new Date().toISOString().slice(0,10) } }); toast('Marcada como paga.','ok'); carregar(); }
+        else if(b.dataset.act==='del'){ if(!confirmar(`Excluir a cobrança "${a.descricao}" de ${a.empresaNome}?${a.asaas_payment_id&&a.status!=='pago'?' O boleto no Asaas é cancelado junto.':''}`)) return; await api('/financeiro/honorarios-avulsas/'+a.id, { method:'DELETE' }); toast('Cobrança excluída.','ok'); carregar(); }
+        else honAvulsaModal(a, asaasCfg, carregar);
+      }catch(e){ toast(e.message,'err'); }
+    }));
+  }
+  if(podePostar) document.getElementById('avNova').addEventListener('click', ()=>honAvulsaModal(null, asaasCfg, carregar));
+  carregar();
+}
+async function honAvulsaModal(a, asaasCfg, aoSalvar){
+  const empresas = a ? [] : await empresasAtivas();
+  const venc = a ? a.vencimento : new Date(Date.now()+5*86400000).toISOString().slice(0,10);
+  openModal(`
+    <h3>${a?'Editar cobrança avulsa':'Nova cobrança avulsa'}</h3>
+    ${a?`<div class="field"><label>Empresa</label><input value="${esc(a.empresaNome)}" disabled></div>`:`<div class="field"><label>Empresa</label>${comboSelectHtml('avEmpresa','Buscar empresa…')}</div>`}
+    <div class="field"><label>Descrição (aparece no boleto)</label><input id="avDesc" maxlength="300" value="${a?esc(a.descricao):''}" placeholder="Ex.: Honorários — alteração contratual"></div>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="avValor" inputmode="decimal" value="${a?fmtMoedaCampo(a.valor):''}"></div>
+      <div class="field" style="flex:1;"><label>Vencimento</label>${dateInputHtml('avVenc', venc)}</div>
+    </div>
+    <div class="field"><label>Observação interna</label><input id="avObs" maxlength="500" value="${a&&a.observacao?esc(a.observacao):''}"></div>
+    ${a ? (a.asaas_payment_id && a.status!=='pago' ? '<div style="font-size:12px; color:var(--ink-soft);">Esta cobrança tem boleto em aberto no Asaas: se o valor ou o vencimento mudar, o boleto atual é cancelado e é preciso gerar outro.</div>' : '')
+        : `<label class="checkbox-row"><input type="checkbox" id="avGerar" ${asaasCfg.conectada?'checked':'disabled'}> Gerar o boleto no Asaas do escritório ao salvar${asaasCfg.conectada?'':' (conta Asaas ainda não conectada)'}</label>`}
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="avSalvar">Salvar</button>
+    </div>`);
+  ligarMascaraMoeda(document.getElementById('avValor'), 'R$ ');
+  setupDatePicker('avVenc','avVenc_text');
+  if(!a) setupComboSelect('avEmpresa', empresas.map(e=>({id:e.id,label:e.nome})), ()=>{});
+  document.getElementById('avSalvar').addEventListener('click', async ev=>{
+    const body = { descricao: document.getElementById('avDesc').value.trim(), valor: moedaInputParaNumero(document.getElementById('avValor')), vencimento: document.getElementById('avVenc').value, observacao: document.getElementById('avObs').value.trim() };
+    if(!a){ body.empresaId = Number(document.querySelector('#avEmpresa .combo-value').value)||null; body.gerarBoleto = document.getElementById('avGerar').checked; }
+    const btn = ev.currentTarget; btn.disabled = true; btn.textContent = 'Salvando…';
+    try{
+      const r = await api('/financeiro/honorarios-avulsas'+(a?'/'+a.id:''), { method: a?'PUT':'POST', body });
+      closeModal();
+      if(r.erroBoleto) toast('Cobrança salva, mas o boleto não foi gerado: '+r.erroBoleto,'err'); else toast(a?'Cobrança atualizada.':(body.gerarBoleto?'Cobrança criada e boleto gerado.':'Cobrança criada.'),'ok');
+      aoSalvar();
+    }catch(e){ toast(e.message,'err'); btn.disabled = false; btn.textContent = 'Salvar'; }
+  });
+}
+// ---- Conta Asaas do escritório (honorários): conectar a chave e regras dos boletos ----
+async function honAsaasCardRender(){
+  const box = document.getElementById('honAsaasCard'); if(!box) return;
+  const podeEditar = can('financeiro','editar'), admin = STATE.user.perfil==='Administrador';
+  let c;
+  try{ c = await api('/financeiro/honorarios-asaas/config?saldo=1'); }
+  catch(e){ box.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
+  if(!document.getElementById('honAsaasCard')) return;
+  const cnpj = d => d && d.length===14 ? d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/,'$1.$2.$3/$4-$5') : (d||'');
+  const dis = podeEditar ? '' : 'disabled';
+  box.innerHTML = `
+    <h3 style="margin-top:0;">🏦 Conta Asaas do escritório — boletos de honorários</h3>
+    <p class="subtitle" style="margin-bottom:12px;">Os boletos de honorários contábeis (mensalidade e cobranças avulsas) saem por esta conta, em nome do escritório. A cobrança dos módulos do sistema continua na conta da plataforma — lá nada muda.</p>
+    ${c.conectada ? `<div style="padding:10px 12px; border-radius:10px; background:rgba(46,204,143,.14); border:1px solid rgba(46,204,143,.5); font-size:13px;">
+        ✅ Conectada: <b>${esc(c.contaNome)}</b>${c.contaCnpj?' · '+esc(cnpj(c.contaCnpj)):''}${c.saldo!=null?` · saldo na conta: <b>${fmtMoney(c.saldo)}</b>`:''}
+        <div style="margin-top:4px;">${c.avisoPagamentoOk ? 'Aviso de pagamento ligado: quando o cliente paga, a baixa entra sozinha em Lançamentos.' : `<span style="color:#b9770e;">O aviso automático de pagamento não foi ligado no Asaas${c.avisoPagamentoErro?' ('+esc(c.avisoPagamentoErro)+')':''}. A baixa continua entrando sozinha, pela conferência a cada 15 minutos.</span>`}</div>
+      </div>` : `<div style="padding:10px 12px; border-radius:10px; background:rgba(240,180,40,.14); border:1px solid rgba(240,180,40,.55); font-size:13px;">Nenhuma conta conectada. No Asaas do escritório, abra <b>Integrações › Chaves de API</b>, gere uma chave e cole abaixo.</div>`}
+    ${admin ? `<div class="row" style="gap:10px; align-items:flex-end; margin-top:12px;">
+        <div class="field" style="flex:1; margin-bottom:0;"><label>${c.conectada?'Trocar a chave de API':'Chave de API do Asaas'}</label><input id="haChave" type="password" autocomplete="off" placeholder="$aact_prod_…"></div>
+        <button class="btn primary" id="haConectar">${c.conectada?'Trocar chave':'Conectar'}</button>
+      </div>` : ''}
+    <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--rule); ${c.conectada?'':'opacity:.55;'}">
+      <label class="checkbox-row"><input type="checkbox" id="haAuto" ${c.geracaoAutomatica?'checked':''} ${dis}> Gerar sozinho, todo mês, os lançamentos e os boletos de honorários</label>
+      <div class="row" style="gap:12px; margin-top:8px; flex-wrap:wrap;">
+        <div class="field" style="width:190px;"><label>Dia do mês da geração</label><input id="haDia" type="number" min="1" max="28" value="${c.diaGeracao}" ${dis}></div>
+        <div class="field" style="width:190px;"><label>Multa por atraso (%)</label><input id="haMulta" inputmode="decimal" value="${String(c.multaPercentual).replace('.',',')}" ${dis}></div>
+        <div class="field" style="width:190px;"><label>Juros ao mês (%)</label><input id="haJuros" inputmode="decimal" value="${String(c.jurosPercentual).replace('.',',')}" ${dis}></div>
+      </div>
+      <label class="checkbox-row"><input type="checkbox" id="haAviso" ${c.avisoAsaas?'checked':''} ${dis}> Deixar o Asaas avisar o cliente por e-mail/SMS (vale para clientes cadastrados no Asaas a partir de agora; o Asaas pode cobrar pelos avisos)</label>
+      <div style="font-size:12px; color:var(--ink-soft); margin-top:8px;">A geração automática cria os lançamentos do mês (empresas com cobrança ativa em Honorários por empresa) e o boleto de cada um, com o vencimento do cadastro. Multa de até 2% e juros de até 1% ao mês valem para os boletos gerados depois de salvar.${c.ultimaGeracao?` Última geração automática: ${c.ultimaGeracao.slice(5,7)}/${c.ultimaGeracao.slice(0,4)}.`:''}</div>
+      ${podeEditar?`<div class="row" style="margin-top:10px;"><button class="btn primary" id="haSalvar">Salvar regras dos boletos</button></div>`:''}
+    </div>`;
+  const conectar = document.getElementById('haConectar');
+  if(conectar) conectar.addEventListener('click', async ()=>{
+    const chave = document.getElementById('haChave').value.trim();
+    if(!chave){ toast('Cole a chave de API do Asaas.','err'); return; }
+    conectar.disabled = true; conectar.textContent = 'Validando…';
+    try{ const r = await api('/financeiro/honorarios-asaas/config', { method:'PUT', body:{ apiKey: chave } }); toast('Conta conectada: '+r.contaNome,'ok'); }
+    catch(e){ toast(e.message,'err'); }
+    honAsaasCardRender();
+  });
+  const salvar = document.getElementById('haSalvar');
+  if(salvar) salvar.addEventListener('click', async ()=>{
+    if(document.getElementById('haAuto').checked && !c.geracaoAutomatica && !confirmar('Ligar a geração automática? A partir do dia escolhido, o sistema cria os lançamentos do mês e emite os boletos no Asaas sem ninguém clicar.')) return;
+    try{
+      await api('/financeiro/honorarios-asaas/config', { method:'PUT', body:{ geracaoAutomatica: document.getElementById('haAuto').checked, diaGeracao: Number(document.getElementById('haDia').value)||1, multaPercentual: document.getElementById('haMulta').value, jurosPercentual: document.getElementById('haJuros').value, avisoAsaas: document.getElementById('haAviso').checked } });
+      toast('Regras salvas.','ok');
+    }catch(e){ toast(e.message,'err'); }
+    honAsaasCardRender();
+  });
+}
 // ---- Robô de cobrança de honorários pelo WhatsApp: liga/desliga + quais empresas participam ----
 async function renderHonorariosRobo(){
   const podeEditar = can('financeiro','editar');
@@ -18609,10 +18802,11 @@ async function renderHonorariosRobo(){
   const [cfg, { items: empresas }] = await Promise.all([ api('/financeiro/honorarios-robo/config'), api('/financeiro/honorarios-robo/empresas') ]);
   const selecionados = empresas.filter(e=>e.participa).map(e=>e.id);
   box.innerHTML = `
+    <div class="card" style="max-width:820px; margin-bottom:16px;" id="honAsaasCard"><div class="empty-state">Carregando…</div></div>
     <div class="card" style="max-width:820px;">
       <h3 style="margin-top:0;">Cobrança automática de honorários pelo WhatsApp</h3>
       <p class="subtitle" style="margin-bottom:12px;">Quando um cliente marcado abaixo manda mensagem com honorários em atraso, o robô responde
-        sozinho com o aviso de cobrança (e o boleto, se estiver anexado em Lançamentos) e segura a conversa — ela some da fila do
+        sozinho com o aviso de cobrança (e o boleto do lançamento — o gerado no Asaas ou o anexado à mão) e segura a conversa — ela some da fila do
         atendimento até o pagamento ser marcado. Os dois interruptores nascem <b>desligados</b>; ligue só depois de validar.</p>
       <label class="checkbox-row"><input type="checkbox" id="hrValidacao" ${cfg.validacaoAtiva?'checked':''} ${podeEditar?'':'disabled'}> Validar inadimplência (responde e segura a conversa de quem está em atraso)</label>
       <label class="checkbox-row"><input type="checkbox" id="hrBoletoAuto" ${cfg.envioBoletoAutomatico?'checked':''} ${podeEditar?'':'disabled'}> Enviar o boleto automaticamente junto com o aviso (se estiver anexado)</label>
@@ -18624,6 +18818,7 @@ async function renderHonorariosRobo(){
     </div>
   `;
   setupChecklistFiltro('hrEmp');
+  honAsaasCardRender();
   if(podeEditar){
     const salvarToggle = async (id, chave)=>{
       try{ await api('/financeiro/honorarios-robo/config', { method:'PUT', body:{ [chave]: document.getElementById(id).checked } }); toast('Salvo.','ok'); }

@@ -32,9 +32,15 @@ interface RespostaAsaas {
   ok: boolean;
   corpo: any;
 }
-function chamarAsaas(metodo: "GET" | "POST", caminho: string, corpo?: object): Promise<RespostaAsaas> {
+// DUAS CONTAS: sem "cred", fala com a conta da PLATAFORMA (ASAAS_API_KEY do .env — venda de módulos do
+// sistema, nada muda). Com "cred", fala com a conta DO ESCRITÓRIO (chave salva em Financeiro ›
+// Configuração envio de boletos) — é por ela que saem os boletos de honorários contábeis. O ambiente
+// da conta do escritório vem do prefixo da própria chave ($aact_prod_… = produção).
+export interface CredAsaas { apiKey: string }
+export const ambienteDaChave = (k: string): AmbienteAsaas => (/^\$aact_hmlg_/.test(k) ? "sandbox" : "producao");
+function chamarAsaas(metodo: "GET" | "POST" | "PUT" | "DELETE", caminho: string, corpo?: object, cred?: CredAsaas): Promise<RespostaAsaas> {
   return new Promise((resolve, reject) => {
-    const base = new URL(ASAAS_BASE_URL[ambienteAtual()] + caminho);
+    const base = new URL(ASAAS_BASE_URL[cred ? ambienteDaChave(cred.apiKey) : ambienteAtual()] + caminho);
     const bodyBuffer = corpo ? Buffer.from(JSON.stringify(corpo), "utf8") : undefined;
     const req = https.request(
       {
@@ -44,7 +50,7 @@ function chamarAsaas(metodo: "GET" | "POST", caminho: string, corpo?: object): P
         headers: {
           "Content-Type": "application/json",
           "User-Agent": "SimplesContabeis",
-          access_token: apiKey(),
+          access_token: cred ? cred.apiKey : apiKey(),
           ...(bodyBuffer ? { "Content-Length": String(bodyBuffer.length) } : {}),
         },
         timeout: 20000,
@@ -78,24 +84,25 @@ function mensagemErroAsaas(resposta: RespostaAsaas): string {
 
 // Busca um cliente Asaas já cadastrado pelo CPF/CNPJ; cria um novo se não existir. Devolve o
 // customerId do Asaas (formato "cus_xxx"), pra reaproveitar nas cobranças seguintes.
-export async function obterOuCriarCliente(params: { cpfCnpj: string; nome: string; email?: string | null; telefone?: string | null }): Promise<string> {
+export async function obterOuCriarCliente(params: { cpfCnpj: string; nome: string; email?: string | null; telefone?: string | null; semAvisoDoAsaas?: boolean }, cred?: CredAsaas): Promise<string> {
   if (!params.cpfCnpj || !params.cpfCnpj.trim()) throw new Error("CPF/CNPJ não cadastrado — preencha antes de gerar a cobrança.");
   const cpfCnpj = params.cpfCnpj.replace(/\D/g, "");
-  const busca = await chamarAsaas("GET", `/customers?cpfCnpj=${cpfCnpj}`);
+  const busca = await chamarAsaas("GET", `/customers?cpfCnpj=${cpfCnpj}`, undefined, cred);
   if (busca.ok && Array.isArray(busca.corpo?.data) && busca.corpo.data.length) return busca.corpo.data[0].id;
   const criacao = await chamarAsaas("POST", "/customers", {
     name: params.nome,
     cpfCnpj,
     email: params.email || undefined,
     mobilePhone: params.telefone ? params.telefone.replace(/\D/g, "") : undefined,
-  });
+    ...(params.semAvisoDoAsaas ? { notificationDisabled: true } : {}),
+  }, cred);
   if (!criacao.ok) throw new Error(`Não consegui cadastrar o cliente no Asaas: ${mensagemErroAsaas(criacao)}`);
   return criacao.corpo.id;
 }
 
 // Saldo disponível na conta (GET /finance/balance → { balance }).
-export async function consultarSaldo(): Promise<number> {
-  const r = await chamarAsaas("GET", "/finance/balance");
+export async function consultarSaldo(cred?: CredAsaas): Promise<number> {
+  const r = await chamarAsaas("GET", "/finance/balance", undefined, cred);
   if (!r.ok || typeof r.corpo?.balance !== "number") throw new Error(mensagemErroAsaas(r));
   return r.corpo.balance;
 }
@@ -109,23 +116,26 @@ export interface CobrancaAsaas {
 // TRÊS formas (Pix, boleto e cartão) e o boleto fica disponível via bankSlipUrl/identificationField.
 // O QR code Pix continua acessível imediatamente via GET /payments/{id}/pixQrCode (Asaas gera o Pix
 // para qualquer cobrança que aceite Pix, UNDEFINED incluído) — o server ainda tenta algumas vezes.
-export async function criarCobranca(params: { customerId: string; valor: number; vencimento: string; descricao: string }): Promise<CobrancaAsaas> {
+export async function criarCobranca(params: { customerId: string; valor: number; vencimento: string; descricao: string; forma?: "UNDEFINED" | "BOLETO" | "PIX"; multaPercentual?: number; jurosPercentualMes?: number; referencia?: string }, cred?: CredAsaas): Promise<CobrancaAsaas> {
   const r = await chamarAsaas("POST", "/payments", {
     customer: params.customerId,
-    billingType: "UNDEFINED",
+    billingType: params.forma || "UNDEFINED",
     value: params.valor,
     dueDate: params.vencimento,
     description: params.descricao,
-  });
+    ...(params.referencia ? { externalReference: params.referencia } : {}),
+    ...(params.multaPercentual ? { fine: { value: params.multaPercentual, type: "PERCENTAGE" } } : {}),
+    ...(params.jurosPercentualMes ? { interest: { value: params.jurosPercentualMes } } : {}),
+  }, cred);
   if (!r.ok) throw new Error(`Não consegui gerar a cobrança no Asaas: ${mensagemErroAsaas(r)}`);
   return { id: r.corpo.id, status: r.corpo.status, invoiceUrl: r.corpo.invoiceUrl || null, bankSlipUrl: r.corpo.bankSlipUrl || null };
 }
 // Boleto da cobrança: URL do PDF (bankSlipUrl) + linha digitável/código de barras (identificationField).
 export interface BoletoAsaas { bankSlipUrl: string | null; linhaDigitavel: string | null; codigoBarras: string | null; }
-export async function obterBoleto(paymentId: string): Promise<BoletoAsaas> {
-  const pg = await chamarAsaas("GET", `/payments/${encodeURIComponent(paymentId)}`);
+export async function obterBoleto(paymentId: string, cred?: CredAsaas): Promise<BoletoAsaas> {
+  const pg = await chamarAsaas("GET", `/payments/${encodeURIComponent(paymentId)}`, undefined, cred);
   const bankSlipUrl = pg.ok ? pg.corpo?.bankSlipUrl || null : null;
-  const idf = await chamarAsaas("GET", `/payments/${encodeURIComponent(paymentId)}/identificationField`);
+  const idf = await chamarAsaas("GET", `/payments/${encodeURIComponent(paymentId)}/identificationField`, undefined, cred);
   const linhaDigitavel = idf.ok ? idf.corpo?.identificationField || null : null;
   const codigoBarras = idf.ok ? idf.corpo?.barCode || null : null;
   if (!bankSlipUrl && !linhaDigitavel) throw new Error(`Não consegui obter o boleto: ${mensagemErroAsaas(idf.ok ? pg : idf)}`);
@@ -142,8 +152,45 @@ export async function obterQrCodePix(paymentId: string): Promise<PixQrCode> {
   return { payload: r.corpo.payload, imagemBase64: r.corpo.encodedImage };
 }
 
-export async function consultarCobranca(paymentId: string): Promise<{ status: string }> {
-  const r = await chamarAsaas("GET", `/payments/${paymentId}`);
+export async function consultarCobranca(paymentId: string, cred?: CredAsaas): Promise<{ status: string; dataPagamento: string | null; forma: string | null; removida: boolean }> {
+  const r = await chamarAsaas("GET", `/payments/${paymentId}`, undefined, cred);
   if (!r.ok) throw new Error(`Não consegui consultar a cobrança no Asaas: ${mensagemErroAsaas(r)}`);
-  return { status: r.corpo.status };
+  return { status: r.corpo.status, dataPagamento: r.corpo.paymentDate || r.corpo.clientPaymentDate || null, forma: r.corpo.billingType || null, removida: !!r.corpo.deleted };
+}
+
+// ---------------- Conta do escritório (honorários contábeis) ----------------
+// Dados cadastrais da conta dona da chave — serve pra validar a chave e mostrar de quem é a conta.
+export async function contaInfo(cred: CredAsaas): Promise<{ nome: string; cpfCnpj: string; email: string | null; status: string }> {
+  const r = await chamarAsaas("GET", "/myAccount/commercialInfo", undefined, cred);
+  if (!r.ok) throw new Error(r.status === 401 ? "O Asaas recusou a chave de API (inválida, desabilitada ou expirada)." : `Não consegui validar a chave no Asaas: ${mensagemErroAsaas(r)}`);
+  return { nome: r.corpo.companyName || r.corpo.name || "", cpfCnpj: String(r.corpo.cpfCnpj || ""), email: r.corpo.email || null, status: String(r.corpo.status || "") };
+}
+// Remove (cancela) uma cobrança ainda não paga.
+export async function cancelarCobranca(paymentId: string, cred?: CredAsaas): Promise<void> {
+  const r = await chamarAsaas("DELETE", `/payments/${encodeURIComponent(paymentId)}`, undefined, cred);
+  if (!r.ok && r.status !== 404) throw new Error(`Não consegui cancelar a cobrança no Asaas: ${mensagemErroAsaas(r)}`);
+}
+// Recebido por fora (dinheiro, transferência direta): dá baixa na cobrança sem avisar o cliente e sem tarifa.
+export async function receberEmDinheiro(paymentId: string, valor: number, data: string, cred?: CredAsaas): Promise<void> {
+  const r = await chamarAsaas("POST", `/payments/${encodeURIComponent(paymentId)}/receiveInCash`, { paymentDate: data, value: valor, notifyCustomer: false }, cred);
+  if (!r.ok) throw new Error(`Não consegui dar baixa na cobrança no Asaas: ${mensagemErroAsaas(r)}`);
+}
+// PDF do boleto (bankSlipUrl é um endereço público do Asaas que devolve o PDF).
+export async function baixarPdfBoleto(url: string): Promise<Buffer> {
+  if (!/^https:\/\/([a-z0-9-]+\.)*asaas\.com\//i.test(url)) throw new Error("Endereço do boleto fora do Asaas.");
+  const r = await fetch(url, { redirect: "follow", headers: { "User-Agent": "SimplesContabeis" }, signal: AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error(`O Asaas não entregou o PDF do boleto (HTTP ${r.status}).`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.subarray(0, 5).toString("latin1") !== "%PDF-") throw new Error("O Asaas devolveu algo que não é o PDF do boleto.");
+  return buf;
+}
+// Aviso de pagamento (webhook) da conta do escritório: cria se ainda não existir um apontando pra esta URL.
+const EVENTOS_WEBHOOK_HONORARIOS = ["PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE", "PAYMENT_DELETED", "PAYMENT_RESTORED", "PAYMENT_REFUNDED", "PAYMENT_UPDATED"];
+export async function garantirWebhook(params: { url: string; token: string; email: string; nome: string }, cred: CredAsaas): Promise<string> {
+  const lista = await chamarAsaas("GET", "/webhooks?limit=100", undefined, cred);
+  const existente = lista.ok && Array.isArray(lista.corpo?.data) ? lista.corpo.data.find((w: any) => w.url === params.url) : null;
+  const corpo = { name: params.nome, url: params.url, email: params.email, enabled: true, interrupted: false, apiVersion: 3, authToken: params.token, sendType: "SEQUENTIALLY", events: EVENTOS_WEBHOOK_HONORARIOS };
+  const r = existente ? await chamarAsaas("PUT", `/webhooks/${existente.id}`, corpo, cred) : await chamarAsaas("POST", "/webhooks", corpo, cred);
+  if (!r.ok) throw new Error(mensagemErroAsaas(r));
+  return String(r.corpo.id || existente?.id || "");
 }

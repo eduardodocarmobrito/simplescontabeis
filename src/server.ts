@@ -4704,6 +4704,7 @@ app.use("/api", (req, res, next) => {
     req.path.startsWith("/dominio-agent/") ||
     req.path.startsWith("/externa/") ||
     req.path === "/asaas/webhook" ||
+    req.path === "/asaas/webhook-honorarios" ||
     req.path === "/whatsapp/webhook" ||
     req.path === "/autentique/webhook" ||
     req.path.startsWith("/cadastro") ||
@@ -27446,12 +27447,10 @@ app.get("/api/financeiro/lancamentos", blockCliente, requirePermissao("financeir
   res.json({ items: rows });
 });
 // Gera os lançamentos do mês a partir dos honorários ativos (não duplica: UNIQUE empresa+competência)
-app.post("/api/financeiro/lancamentos/gerar", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
-  const { competencia } = req.body || {}; // 'YYYY-MM'
-  if (!/^\d{4}-\d{2}$/.test(competencia || "")) return res.status(400).json({ error: "Informe a competência no formato AAAA-MM." });
+function honorariosGerarLancamentos(escritorioId: number, competencia: string): number {
   const honorariosAtivos = sqlite
     .prepare(`SELECT h.* FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE h.ativo = 1 AND e.ativo = 1 AND e.escritorio_id = ?`)
-    .all((req as any).user.escritorioId) as any[];
+    .all(escritorioId) as any[];
   const insert = sqlite.prepare(
     `INSERT OR IGNORE INTO honorarios_lancamentos (empresa_id, competencia, valor, vencimento, status) VALUES (?, ?, ?, ?, 'pendente')`
   );
@@ -27464,7 +27463,12 @@ app.post("/api/financeiro/lancamentos/gerar", blockCliente, requirePermissao("fi
     const info = insert.run(h.empresa_id, competencia, h.valor, vencimento);
     if (info.changes) criados++;
   }
-  res.json({ ok: true, criados });
+  return criados;
+}
+app.post("/api/financeiro/lancamentos/gerar", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
+  const { competencia } = req.body || {}; // 'YYYY-MM'
+  if (!/^\d{4}-\d{2}$/.test(competencia || "")) return res.status(400).json({ error: "Informe a competência no formato AAAA-MM." });
+  res.json({ ok: true, criados: honorariosGerarLancamentos((req as any).user.escritorioId, competencia) });
 });
 app.put("/api/financeiro/lancamentos/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const id = Number(req.params.id);
@@ -27489,6 +27493,7 @@ app.put("/api/financeiro/lancamentos/:id", blockCliente, requirePermissao("finan
       void honorariosRoboLiberarEmpresa(existing.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar após pagamento:", e.message));
     }
   }
+  honAsaasAoEditar("lancamento", existing, (req as any).user.escritorioId);
   res.json({ ok: true });
 });
 // Upload do boleto (PDF) de um lançamento específico — anexado à mão todo mês; é o que o robô de
@@ -27518,6 +27523,377 @@ app.get("/api/financeiro/lancamentos/:id/boleto", blockCliente, requirePermissao
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", nfseContentDisposition("inline", `Boleto ${existing.competencia}.pdf`));
   res.send(fs.readFileSync(existing.boleto_path));
+});
+// ======================= Honorários contábeis × Asaas (conta DO ESCRITÓRIO) =======================
+// Pedido do usuário (2026-12-09): os boletos de honorários saem por uma conta Asaas PRÓPRIA do escritório
+// (chave salva cifrada em honorarios_asaas_config), separada da conta da plataforma (ASAAS_API_KEY do .env),
+// que continua cobrando só os módulos do sistema — lá nada muda. Tudo que é honorário (lançamento mensal ou
+// cobrança avulsa) vai pra conta do escritório; o recebimento volta por aviso do Asaas (webhook próprio) e,
+// de reserva, por conferência direta a cada 15 min. O PDF do boleto fica em boleto_path — o mesmo campo do
+// boleto anexado à mão — então a rotina de envio (robô do WhatsApp) passa a mandar o boleto do Asaas sozinha.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS honorarios_asaas_config (
+    escritorio_id INTEGER PRIMARY KEY,
+    api_key_cifrada TEXT,
+    conta_nome TEXT, conta_cnpj TEXT, conta_email TEXT,
+    webhook_token TEXT, webhook_id TEXT, webhook_erro TEXT,
+    geracao_automatica INTEGER NOT NULL DEFAULT 0,
+    dia_geracao INTEGER NOT NULL DEFAULT 1,
+    ultima_geracao TEXT,
+    multa_percentual REAL NOT NULL DEFAULT 0,
+    juros_percentual REAL NOT NULL DEFAULT 0,
+    aviso_asaas INTEGER NOT NULL DEFAULT 0,
+    atualizado_em TEXT
+  );
+  CREATE TABLE IF NOT EXISTS honorarios_asaas_clientes (
+    empresa_id INTEGER PRIMARY KEY REFERENCES empresas(id) ON DELETE CASCADE,
+    customer_id TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS honorarios_avulsas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    escritorio_id INTEGER NOT NULL,
+    empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+    descricao TEXT NOT NULL,
+    valor REAL NOT NULL,
+    vencimento TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pendente', -- 'pendente' | 'pago' | 'atrasado' | 'cancelado'
+    data_pagamento TEXT, forma_pagamento TEXT, observacao TEXT, boleto_path TEXT,
+    asaas_payment_id TEXT, asaas_status TEXT, asaas_invoice_url TEXT, asaas_linha_digitavel TEXT, asaas_vencimento TEXT, asaas_erro TEXT,
+    criado_por TEXT, created_at TEXT DEFAULT (datetime('now'))
+  );
+`);
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(honorarios_lancamentos)`).all() as any[];
+  for (const c of ["asaas_payment_id", "asaas_status", "asaas_invoice_url", "asaas_linha_digitavel", "asaas_vencimento", "asaas_erro"])
+    if (!cols.some((x) => x.name === c)) sqlite.exec(`ALTER TABLE honorarios_lancamentos ADD COLUMN ${c} TEXT`);
+}
+sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_honorarios_lanc_asaas ON honorarios_lancamentos(asaas_payment_id);`);
+type HonAlvo = "lancamento" | "avulsa";
+const honTabela = (alvo: HonAlvo) => (alvo === "lancamento" ? "honorarios_lancamentos" : "honorarios_avulsas");
+const honHojeSp = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+const honSomaDias = (iso: string, d: number) => new Date(Date.parse(iso + "T12:00:00Z") + d * 86400000).toISOString().slice(0, 10);
+const HON_APP_URL = (process.env.APP_PUBLIC_URL || "https://simplescontabeis.com.br").trim().replace(/\/+$/, "");
+const HON_ASAAS_PAGOS = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"];
+const HON_FORMA: Record<string, string> = { BOLETO: "Boleto (Asaas)", PIX: "Pix (Asaas)", CREDIT_CARD: "Cartão (Asaas)", DEBIT_CARD: "Cartão (Asaas)" };
+
+function honAsaasCfg(escritorioId: number): any {
+  sqlite.prepare(`INSERT OR IGNORE INTO honorarios_asaas_config (escritorio_id) VALUES (?)`).run(escritorioId);
+  return sqlite.prepare(`SELECT * FROM honorarios_asaas_config WHERE escritorio_id = ?`).get(escritorioId) as any;
+}
+function honAsaasCred(escritorioId: number): asaas.CredAsaas {
+  const cfg = honAsaasCfg(escritorioId);
+  if (!cfg.api_key_cifrada) throw new Error("A conta Asaas do escritório ainda não foi conectada — Financeiro › Configuração envio de boletos.");
+  try { return { apiKey: nfse.decifrarTexto(cfg.api_key_cifrada) }; }
+  catch { throw new Error("Não consegui ler a chave do Asaas salva — cole a chave de novo em Financeiro › Configuração envio de boletos."); }
+}
+function honAsaasLinha(alvo: HonAlvo, id: number, escritorioId: number): { row: any; empresa: any } | null {
+  const row = sqlite.prepare(`SELECT * FROM ${honTabela(alvo)} WHERE id = ?`).get(id) as any;
+  if (!row) return null;
+  const empresa = sqlite.prepare(`SELECT * FROM empresas WHERE id = ? AND escritorio_id = ?`).get(row.empresa_id, escritorioId) as any;
+  return empresa ? { row, empresa } : null;
+}
+// Busca a linha digitável e guarda o PDF do boleto no mesmo lugar do boleto anexado à mão (boleto_path).
+async function honAsaasCompletarBoleto(alvo: HonAlvo, id: number, escritorioId: number): Promise<void> {
+  const l = honAsaasLinha(alvo, id, escritorioId);
+  if (!l || !l.row.asaas_payment_id) return;
+  const tab = honTabela(alvo);
+  try {
+    const b = await asaas.obterBoleto(l.row.asaas_payment_id, honAsaasCred(escritorioId));
+    if (b.linhaDigitavel) sqlite.prepare(`UPDATE ${tab} SET asaas_linha_digitavel = ? WHERE id = ?`).run(b.linhaDigitavel, id);
+    if (!b.bankSlipUrl) throw new Error("O Asaas ainda não liberou o PDF do boleto.");
+    const pdf = await asaas.baixarPdfBoleto(b.bankSlipUrl);
+    const dir = path.join(UPLOADS_DIR, "honorarios-boletos", String(l.row.empresa_id));
+    fs.mkdirSync(dir, { recursive: true });
+    const destino = path.join(dir, `${Date.now()}-asaas-${alvo === "lancamento" ? l.row.competencia : "avulsa-" + id}.pdf`);
+    fs.writeFileSync(destino, pdf);
+    if (l.row.boleto_path && l.row.boleto_path !== destino && fs.existsSync(l.row.boleto_path)) { try { fs.unlinkSync(l.row.boleto_path); } catch { /* arquivo antigo já sumiu */ } }
+    sqlite.prepare(`UPDATE ${tab} SET boleto_path = ?, asaas_erro = NULL WHERE id = ?`).run(destino, id);
+  } catch (e: any) {
+    sqlite.prepare(`UPDATE ${tab} SET asaas_erro = ? WHERE id = ?`).run(String(e.message || e).slice(0, 300), id);
+  }
+}
+// Gera o boleto no Asaas do escritório. Vencimento já passado não é aceito pelo Asaas: o boleto sai pra daqui a 2 dias
+// (o vencimento do lançamento não muda; o do boleto fica em asaas_vencimento).
+async function honAsaasGerarBoleto(alvo: HonAlvo, id: number, escritorioId: number): Promise<any> {
+  const l = honAsaasLinha(alvo, id, escritorioId);
+  if (!l) throw new Error("Cobrança não encontrada.");
+  const { row, empresa } = l;
+  if (row.status === "pago" || row.status === "cancelado") throw new Error(`Esta cobrança está ${row.status === "pago" ? "paga" : "cancelada"} — não gera boleto.`);
+  if (row.asaas_payment_id) throw new Error("Esta cobrança já tem boleto gerado no Asaas. Cancele o boleto antes de gerar outro.");
+  if (!(Number(row.valor) > 0)) throw new Error("Valor zerado — informe o valor antes de gerar o boleto.");
+  if (!String(empresa.cnpj || "").replace(/\D/g, "")) throw new Error(`${empresa.nome}: sem CNPJ/CPF no cadastro da empresa.`);
+  const cred = honAsaasCred(escritorioId), cfg = honAsaasCfg(escritorioId), tab = honTabela(alvo), hoje = honHojeSp();
+  const vencimento = row.vencimento < hoje ? honSomaDias(hoje, 2) : row.vencimento;
+  const descricao = alvo === "lancamento" ? `Honorários contábeis — competência ${row.competencia.slice(5, 7)}/${row.competencia.slice(0, 4)}` : String(row.descricao);
+  const criar = async (): Promise<asaas.CobrancaAsaas> => {
+    let customerId = (sqlite.prepare(`SELECT customer_id FROM honorarios_asaas_clientes WHERE empresa_id = ?`).get(empresa.id) as any)?.customer_id as string | undefined;
+    if (!customerId) {
+      customerId = await asaas.obterOuCriarCliente({ cpfCnpj: empresa.cnpj, nome: empresa.nome, email: empresa.email, telefone: empresa.telefone, semAvisoDoAsaas: !cfg.aviso_asaas }, cred);
+      sqlite.prepare(`INSERT OR REPLACE INTO honorarios_asaas_clientes (empresa_id, customer_id) VALUES (?, ?)`).run(empresa.id, customerId);
+    }
+    return asaas.criarCobranca({ customerId, valor: Number(row.valor), vencimento, descricao, forma: "BOLETO", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentualMes: Number(cfg.juros_percentual) || 0, referencia: `honorario-${alvo}-${id}` }, cred);
+  };
+  let cobranca: asaas.CobrancaAsaas;
+  try { cobranca = await criar(); }
+  catch (e: any) {
+    // Cliente guardado pode ter sido removido no Asaas (ou a conta mudou): esquece e tenta uma vez do zero.
+    if (!sqlite.prepare(`DELETE FROM honorarios_asaas_clientes WHERE empresa_id = ?`).run(empresa.id).changes) throw e;
+    cobranca = await criar();
+  }
+  // Grava o id da cobrança antes de qualquer outra chamada: se o PDF falhar, o boleto já existe e não é gerado em dobro.
+  sqlite.prepare(`UPDATE ${tab} SET asaas_payment_id = ?, asaas_status = ?, asaas_invoice_url = ?, asaas_vencimento = ?, asaas_linha_digitavel = NULL, asaas_erro = NULL WHERE id = ?`)
+    .run(cobranca.id, cobranca.status, cobranca.invoiceUrl, vencimento, id);
+  await honAsaasCompletarBoleto(alvo, id, escritorioId);
+  return sqlite.prepare(`SELECT * FROM ${tab} WHERE id = ?`).get(id);
+}
+// Cancela no Asaas o boleto ainda não pago e limpa o vínculo (a cobrança aqui continua existindo).
+async function honAsaasCancelarBoleto(alvo: HonAlvo, id: number, escritorioId: number): Promise<void> {
+  const l = honAsaasLinha(alvo, id, escritorioId);
+  if (!l || !l.row.asaas_payment_id) return;
+  if (HON_ASAAS_PAGOS.includes(l.row.asaas_status)) throw new Error("Este boleto já foi pago no Asaas — não dá pra cancelar.");
+  await asaas.cancelarCobranca(l.row.asaas_payment_id, honAsaasCred(escritorioId));
+  honAsaasDesvincular(alvo, l.row);
+}
+function honAsaasDesvincular(alvo: HonAlvo, row: any): void {
+  if (row.boleto_path && /-asaas-/.test(path.basename(row.boleto_path)) && fs.existsSync(row.boleto_path)) { try { fs.unlinkSync(row.boleto_path); } catch { /* segue */ } }
+  sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_payment_id = NULL, asaas_status = NULL, asaas_invoice_url = NULL, asaas_linha_digitavel = NULL, asaas_vencimento = NULL, asaas_erro = NULL${row.boleto_path && /-asaas-/.test(path.basename(row.boleto_path)) ? ", boleto_path = NULL" : ""} WHERE id = ?`).run(row.id);
+}
+// Situação que veio do Asaas (aviso ou conferência) → baixa aqui. Só a TRANSIÇÃO pra pago dá baixa; aviso repetido não faz nada.
+function honAsaasAplicar(paymentId: string, info: { status: string; dataPagamento: string | null; forma: string | null; removida: boolean }, escritorioId?: number): boolean {
+  for (const alvo of ["lancamento", "avulsa"] as HonAlvo[]) {
+    const tab = honTabela(alvo);
+    const row = sqlite.prepare(`SELECT t.*, e.escritorio_id as _esc FROM ${tab} t JOIN empresas e ON e.id = t.empresa_id WHERE t.asaas_payment_id = ?`).get(paymentId) as any;
+    if (!row) continue;
+    if (escritorioId && row._esc !== escritorioId) return false;
+    if (info.removida) { if (row.status !== "pago") honAsaasDesvincular(alvo, row); return true; }
+    sqlite.prepare(`UPDATE ${tab} SET asaas_status = ? WHERE id = ?`).run(info.status, row.id);
+    if (HON_ASAAS_PAGOS.includes(info.status)) {
+      const virou = sqlite.prepare(`UPDATE ${tab} SET status = 'pago', data_pagamento = COALESCE(?, data_pagamento, ?), forma_pagamento = COALESCE(forma_pagamento, ?) WHERE id = ? AND status <> 'pago'`)
+        .run(info.dataPagamento, honHojeSp(), info.status === "RECEIVED_IN_CASH" ? "Recebido direto" : HON_FORMA[info.forma || ""] || "Asaas", row.id).changes > 0;
+      if (virou) {
+        console.log(`[honorarios-asaas] ${alvo} ${row.id} (empresa ${row.empresa_id}) pago — cobrança ${paymentId}`);
+        if (!honorariosLancamentosEmAberto(row.empresa_id).some((h) => h.status === "atrasado"))
+          void honorariosRoboLiberarEmpresa(row.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar após pagamento:", e.message));
+      }
+    } else if (info.status === "OVERDUE") {
+      sqlite.prepare(`UPDATE ${tab} SET status = 'atrasado' WHERE id = ? AND status = 'pendente'`).run(row.id);
+    }
+    return true;
+  }
+  return false;
+}
+// Aviso de pagamento da conta do escritório. O Asaas manda o token no cabeçalho asaas-access-token; é por ele
+// que se sabe de qual escritório é o aviso (cada conta conectada tem o seu). Sem token válido, recusa.
+app.post("/api/asaas/webhook-honorarios", (req, res) => {
+  const token = String(req.headers["asaas-access-token"] || "");
+  const cfg = token.length >= 32 ? (sqlite.prepare(`SELECT escritorio_id FROM honorarios_asaas_config WHERE webhook_token = ?`).get(token) as any) : null;
+  if (!cfg) return res.status(403).json({ error: "Token inválido." });
+  const { event, payment } = req.body || {};
+  if (!payment?.id) return res.json({ ok: true }); // evento que não é de cobrança: só confirma o recebimento
+  honAsaasAplicar(String(payment.id), { status: String(payment.status || ""), dataPagamento: payment.paymentDate || payment.clientPaymentDate || null, forma: payment.billingType || null, removida: event === "PAYMENT_DELETED" || !!payment.deleted }, cfg.escritorio_id);
+  res.json({ ok: true });
+});
+// Reserva do aviso: confere no Asaas as cobranças de honorários ainda em aberto e completa boleto que ficou sem PDF.
+let honAsaasConferindo = false;
+async function honAsaasConferir(): Promise<void> {
+  if (honAsaasConferindo) return;
+  honAsaasConferindo = true;
+  try {
+    for (const alvo of ["lancamento", "avulsa"] as HonAlvo[]) {
+      const abertas = sqlite.prepare(
+        `SELECT t.id, t.asaas_payment_id, t.boleto_path, t.asaas_linha_digitavel, e.escritorio_id FROM ${honTabela(alvo)} t JOIN empresas e ON e.id = t.empresa_id
+         WHERE t.asaas_payment_id IS NOT NULL AND t.status IN ('pendente','atrasado') AND t.vencimento >= date('now','-180 days')`
+      ).all() as any[];
+      for (const c of abertas) {
+        try {
+          const info = await asaas.consultarCobranca(c.asaas_payment_id, honAsaasCred(c.escritorio_id));
+          honAsaasAplicar(c.asaas_payment_id, info, c.escritorio_id);
+          if (!info.removida && !HON_ASAAS_PAGOS.includes(info.status) && (!c.boleto_path || !c.asaas_linha_digitavel)) await honAsaasCompletarBoleto(alvo, c.id, c.escritorio_id);
+        } catch (e: any) {
+          console.error(`[honorarios-asaas] conferência da cobrança ${c.asaas_payment_id} falhou: ${e.message}`);
+        }
+      }
+    }
+  } finally { honAsaasConferindo = false; }
+}
+setInterval(() => { honAsaasConferir().catch((e) => console.error("[honorarios-asaas] conferência:", e.message)); }, 15 * 60_000);
+setTimeout(() => { honAsaasConferir().catch((e) => console.error("[honorarios-asaas] conferência:", e.message)); }, 90_000);
+
+// Geração em lote (botão "Gerar boletos do mês" e a geração automática): roda em 2º plano, um boleto por vez.
+const honAsaasLotes = new Map<number, { rodando: boolean; competencia: string; total: number; gerados: number; erros: { empresa: string; erro: string }[] }>();
+function honAsaasGerarLote(escritorioId: number, competencia: string, soNoPrazo: boolean): { total: number } {
+  const atual = honAsaasLotes.get(escritorioId);
+  if (atual?.rodando) return { total: atual.total };
+  honAsaasCred(escritorioId); // sem conta conectada, falha já aqui
+  const hoje = honHojeSp();
+  const pend = (sqlite.prepare(
+    `SELECT l.id, l.vencimento, e.nome FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id
+     WHERE e.escritorio_id = ? AND l.competencia = ? AND l.status IN ('pendente','atrasado') AND l.asaas_payment_id IS NULL AND l.valor > 0 ORDER BY e.nome`
+  ).all(escritorioId, competencia) as any[]).filter((l) => !soNoPrazo || l.vencimento >= hoje);
+  const lote = { rodando: pend.length > 0, competencia, total: pend.length, gerados: 0, erros: [] as { empresa: string; erro: string }[] };
+  honAsaasLotes.set(escritorioId, lote);
+  void (async () => {
+    for (const l of pend) {
+      try { await honAsaasGerarBoleto("lancamento", l.id, escritorioId); lote.gerados++; }
+      catch (e: any) { lote.erros.push({ empresa: l.nome, erro: String(e.message || e) }); sqlite.prepare(`UPDATE honorarios_lancamentos SET asaas_erro = ? WHERE id = ? AND asaas_payment_id IS NULL`).run(String(e.message || e).slice(0, 300), l.id); }
+    }
+    lote.rodando = false;
+    if (lote.total) console.log(`[honorarios-asaas] lote ${competencia} do escritório ${escritorioId}: ${lote.gerados} boleto(s), ${lote.erros.length} erro(s)`);
+  })();
+  return { total: pend.length };
+}
+// Geração automática (desligada até o escritório ligar): a partir do dia configurado, cria os lançamentos do mês
+// e os boletos de quem ainda está no prazo — uma vez por competência.
+setInterval(() => {
+  try {
+    const hoje = honHojeSp(), comp = hoje.slice(0, 7);
+    for (const cfg of sqlite.prepare(`SELECT * FROM honorarios_asaas_config WHERE geracao_automatica = 1 AND api_key_cifrada IS NOT NULL`).all() as any[]) {
+      if (cfg.ultima_geracao === comp || Number(hoje.slice(8, 10)) < (Number(cfg.dia_geracao) || 1)) continue;
+      const criados = honorariosGerarLancamentos(cfg.escritorio_id, comp);
+      const { total } = honAsaasGerarLote(cfg.escritorio_id, comp, true);
+      sqlite.prepare(`UPDATE honorarios_asaas_config SET ultima_geracao = ? WHERE escritorio_id = ?`).run(comp, cfg.escritorio_id);
+      console.log(`[honorarios-asaas] geração automática ${comp} (escritório ${cfg.escritorio_id}): ${criados} lançamento(s) novo(s), ${total} boleto(s) na fila`);
+    }
+  } catch (e: any) { console.error("[honorarios-asaas] geração automática:", e.message); }
+}, 30 * 60_000);
+
+function honAsaasCfgPublica(cfg: any) {
+  return { conectada: !!cfg.api_key_cifrada, contaNome: cfg.conta_nome || "", contaCnpj: cfg.conta_cnpj || "", contaEmail: cfg.conta_email || "", avisoPagamentoOk: !!cfg.webhook_id, avisoPagamentoErro: cfg.webhook_erro || "",
+    geracaoAutomatica: !!cfg.geracao_automatica, diaGeracao: Number(cfg.dia_geracao) || 1, ultimaGeracao: cfg.ultima_geracao || "", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentual: Number(cfg.juros_percentual) || 0, avisoAsaas: !!cfg.aviso_asaas };
+}
+app.get("/api/financeiro/honorarios-asaas/config", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
+  const user = (req as any).user;
+  const cfg = honAsaasCfg(user.escritorioId);
+  let saldo: number | null = null;
+  if (cfg.api_key_cifrada && req.query.saldo === "1") { try { saldo = await asaas.consultarSaldo(honAsaasCred(user.escritorioId)); } catch { /* sem saldo na tela, segue */ } }
+  res.json({ ...honAsaasCfgPublica(cfg), saldo });
+});
+app.put("/api/financeiro/honorarios-asaas/config", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  const b = req.body || {};
+  const cfg = honAsaasCfg(user.escritorioId);
+  try {
+    const chave = typeof b.apiKey === "string" ? b.apiKey.trim() : "";
+    if (chave) {
+      if (user.perfil !== "Administrador") return res.status(403).json({ error: "Só o Administrador conecta ou troca a conta Asaas do escritório." });
+      const cred = { apiKey: chave };
+      const conta = await asaas.contaInfo(cred); // chave errada falha aqui, antes de gravar
+      const trocouConta = cfg.conta_cnpj && cfg.conta_cnpj !== conta.cpfCnpj;
+      if (trocouConta && (sqlite.prepare(`SELECT COUNT(*) n FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id WHERE e.escritorio_id = ? AND l.asaas_payment_id IS NOT NULL AND l.status IN ('pendente','atrasado')`).get(user.escritorioId) as any).n)
+        return res.status(400).json({ error: "Há boletos em aberto gerados na conta atual. Cancele-os (ou aguarde o pagamento) antes de trocar para outra conta Asaas." });
+      if (trocouConta) sqlite.prepare(`DELETE FROM honorarios_asaas_clientes WHERE empresa_id IN (SELECT id FROM empresas WHERE escritorio_id = ?)`).run(user.escritorioId);
+      const token = cfg.webhook_token || "whk" + crypto.randomBytes(30).toString("base64url");
+      let webhookId: string | null = null, webhookErro: string | null = null;
+      try { webhookId = await asaas.garantirWebhook({ url: `${HON_APP_URL}/api/asaas/webhook-honorarios`, token, email: conta.email || user.email || "", nome: "Simples Contábeis — honorários" }, cred); }
+      catch (e: any) { webhookErro = String(e.message || e).slice(0, 300); }
+      sqlite.prepare(`UPDATE honorarios_asaas_config SET api_key_cifrada = ?, conta_nome = ?, conta_cnpj = ?, conta_email = ?, webhook_token = ?, webhook_id = ?, webhook_erro = ?, atualizado_em = datetime('now') WHERE escritorio_id = ?`)
+        .run(nfse.cifrarTexto(chave), conta.nome, conta.cpfCnpj, conta.email, token, webhookId, webhookErro, user.escritorioId);
+    }
+    const num = (v: any, max: number) => Math.min(max, Math.max(0, Number(String(v ?? "").replace(",", ".")) || 0));
+    if (b.geracaoAutomatica !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET geracao_automatica = ? WHERE escritorio_id = ?`).run(b.geracaoAutomatica ? 1 : 0, user.escritorioId);
+    if (b.diaGeracao !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET dia_geracao = ? WHERE escritorio_id = ?`).run(Math.min(28, Math.max(1, Math.round(Number(b.diaGeracao)) || 1)), user.escritorioId);
+    if (b.multaPercentual !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET multa_percentual = ? WHERE escritorio_id = ?`).run(num(b.multaPercentual, 2), user.escritorioId);
+    if (b.jurosPercentual !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET juros_percentual = ? WHERE escritorio_id = ?`).run(num(b.jurosPercentual, 1), user.escritorioId);
+    if (b.avisoAsaas !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET aviso_asaas = ? WHERE escritorio_id = ?`).run(b.avisoAsaas ? 1 : 0, user.escritorioId);
+    res.json(honAsaasCfgPublica(honAsaasCfg(user.escritorioId)));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message || "Não consegui salvar a configuração do Asaas." });
+  }
+});
+// Lote do mês: dispara e devolve na hora; a tela acompanha pelo /status.
+app.post("/api/financeiro/lancamentos/boletos-asaas/gerar", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
+  const { competencia } = req.body || {};
+  if (!/^\d{4}-\d{2}$/.test(competencia || "")) return res.status(400).json({ error: "Informe a competência no formato AAAA-MM." });
+  try { res.json({ ok: true, ...honAsaasGerarLote((req as any).user.escritorioId, competencia, false) }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+app.get("/api/financeiro/lancamentos/boletos-asaas/status", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  res.json(honAsaasLotes.get((req as any).user.escritorioId) || { rodando: false, competencia: "", total: 0, gerados: 0, erros: [] });
+});
+function honAsaasRotasBoleto(prefixo: string, alvo: HonAlvo) {
+  const achar = (req: any) => { const l = honAsaasLinha(alvo, Number(req.params.id), req.user.escritorioId); return l && podeAcessarEmpresa(req.user, l.row.empresa_id) ? l : null; };
+  app.post(`${prefixo}/:id/boleto-asaas`, blockCliente, requirePermissao("financeiro", "postar"), async (req, res) => {
+    if (!achar(req)) return res.status(404).json({ error: "Cobrança não encontrada." });
+    try { res.json({ ok: true, item: await honAsaasGerarBoleto(alvo, Number(req.params.id), (req as any).user.escritorioId) }); }
+    catch (e: any) { res.status(400).json({ error: e.message }); }
+  });
+  app.delete(`${prefixo}/:id/boleto-asaas`, blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+    if (!achar(req)) return res.status(404).json({ error: "Cobrança não encontrada." });
+    try { await honAsaasCancelarBoleto(alvo, Number(req.params.id), (req as any).user.escritorioId); res.json({ ok: true }); }
+    catch (e: any) { res.status(400).json({ error: e.message }); }
+  });
+}
+honAsaasRotasBoleto("/api/financeiro/lancamentos", "lancamento");
+honAsaasRotasBoleto("/api/financeiro/honorarios-avulsas", "avulsa");
+// Lançamento/avulsa mexido à mão com boleto em aberto no Asaas: pago por fora dá baixa lá (sem tarifa e sem avisar o
+// cliente); cancelado ou com valor/vencimento alterado cancela o boleto, pra ninguém pagar um boleto que não vale mais.
+function honAsaasAoEditar(alvo: HonAlvo, antes: any, escritorioId: number): void {
+  if (!antes.asaas_payment_id || !["pendente", "atrasado"].includes(antes.status)) return;
+  const depois = sqlite.prepare(`SELECT * FROM ${honTabela(alvo)} WHERE id = ?`).get(antes.id) as any;
+  if (!depois) return;
+  const falhou = (e: any) => { console.error(`[honorarios-asaas] ${alvo} ${antes.id}: ${e.message}`); sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_erro = ? WHERE id = ?`).run(String(e.message || e).slice(0, 300), antes.id); };
+  let cred: asaas.CredAsaas;
+  try { cred = honAsaasCred(escritorioId); } catch (e: any) { return falhou(e); }
+  if (depois.status === "pago") void asaas.receberEmDinheiro(antes.asaas_payment_id, Number(depois.valor), depois.data_pagamento || honHojeSp(), cred).then(() => sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_status = 'RECEIVED_IN_CASH' WHERE id = ?`).run(antes.id)).catch(falhou);
+  else if (depois.status === "cancelado" || Number(depois.valor) !== Number(antes.valor) || depois.vencimento !== antes.vencimento) void honAsaasCancelarBoleto(alvo, antes.id, escritorioId).catch(falhou);
+}
+// ---------- Cobranças avulsas de honorários (serviço extra, fora da mensalidade) ----------
+app.get("/api/financeiro/honorarios-avulsas", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const hoje = honHojeSp();
+  const rows = (sqlite.prepare(`SELECT a.*, e.nome as empresaNome FROM honorarios_avulsas a JOIN empresas e ON e.id = a.empresa_id WHERE a.escritorio_id = ? ORDER BY a.vencimento DESC, a.id DESC`).all(user.escritorioId) as any[])
+    .filter((r) => podeAcessarEmpresa(user, r.empresa_id));
+  for (const r of rows) if (r.status === "pendente" && r.vencimento < hoje) r.status = "atrasado";
+  res.json({ items: rows });
+});
+app.post("/api/financeiro/honorarios-avulsas", blockCliente, requirePermissao("financeiro", "postar"), async (req, res) => {
+  const user = (req as any).user;
+  const { empresaId, descricao, valor, vencimento, observacao, gerarBoleto } = req.body || {};
+  if (!empresaId || !podeAcessarEmpresa(user, Number(empresaId))) return res.status(400).json({ error: "Escolha a empresa." });
+  if (!String(descricao || "").trim()) return res.status(400).json({ error: "Informe a descrição da cobrança." });
+  if (!(Number(valor) > 0)) return res.status(400).json({ error: "Informe o valor." });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(vencimento || "")) return res.status(400).json({ error: "Informe o vencimento." });
+  const id = Number(sqlite.prepare(`INSERT INTO honorarios_avulsas (escritorio_id, empresa_id, descricao, valor, vencimento, observacao, criado_por) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(user.escritorioId, Number(empresaId), String(descricao).trim().slice(0, 300), Math.round(Number(valor) * 100) / 100, vencimento, observacao ? String(observacao).slice(0, 500) : null, user.nome || user.email || "").lastInsertRowid);
+  let erroBoleto: string | null = null;
+  if (gerarBoleto) { try { await honAsaasGerarBoleto("avulsa", id, user.escritorioId); } catch (e: any) { erroBoleto = e.message; } }
+  res.json({ ok: true, id, erroBoleto });
+});
+app.put("/api/financeiro/honorarios-avulsas/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const user = (req as any).user;
+  const l = honAsaasLinha("avulsa", Number(req.params.id), user.escritorioId);
+  if (!l || !podeAcessarEmpresa(user, l.row.empresa_id)) return res.status(404).json({ error: "Cobrança não encontrada." });
+  const a = l.row, b = req.body || {};
+  if (b.vencimento !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(b.vencimento || "")) return res.status(400).json({ error: "Vencimento inválido." });
+  if (b.valor !== undefined && !(Number(b.valor) > 0)) return res.status(400).json({ error: "Informe o valor." });
+  if (b.status !== undefined && !["pendente", "pago", "cancelado"].includes(b.status)) return res.status(400).json({ error: "Situação inválida." });
+  const status = b.status ?? (a.status === "atrasado" ? "pendente" : a.status);
+  sqlite.prepare(`UPDATE honorarios_avulsas SET descricao = ?, valor = ?, vencimento = ?, observacao = ?, status = ?, data_pagamento = ?, forma_pagamento = ? WHERE id = ?`).run(
+    b.descricao !== undefined ? String(b.descricao).trim().slice(0, 300) || a.descricao : a.descricao, b.valor !== undefined ? Math.round(Number(b.valor) * 100) / 100 : a.valor, b.vencimento ?? a.vencimento,
+    b.observacao !== undefined ? String(b.observacao || "").slice(0, 500) || null : a.observacao, status,
+    status === "pago" ? b.dataPagamento || a.data_pagamento || honHojeSp() : null, status === "pago" ? b.formaPagamento || a.forma_pagamento || null : null, a.id);
+  honAsaasAoEditar("avulsa", a, user.escritorioId);
+  res.json({ ok: true });
+});
+app.delete("/api/financeiro/honorarios-avulsas/:id", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  const l = honAsaasLinha("avulsa", Number(req.params.id), user.escritorioId);
+  if (!l || !podeAcessarEmpresa(user, l.row.empresa_id)) return res.status(404).json({ error: "Cobrança não encontrada." });
+  try {
+    if (l.row.asaas_payment_id && l.row.status !== "pago") await honAsaasCancelarBoleto("avulsa", l.row.id, user.escritorioId);
+    if (l.row.boleto_path && fs.existsSync(l.row.boleto_path)) { try { fs.unlinkSync(l.row.boleto_path); } catch { /* segue */ } }
+    sqlite.prepare(`DELETE FROM honorarios_avulsas WHERE id = ?`).run(l.row.id);
+    res.json({ ok: true });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+app.get("/api/financeiro/honorarios-avulsas/:id/boleto", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const l = honAsaasLinha("avulsa", Number(req.params.id), user.escritorioId);
+  if (!l || !podeAcessarEmpresa(user, l.row.empresa_id)) return res.status(404).json({ error: "Cobrança não encontrada." });
+  if (!l.row.boleto_path || !fs.existsSync(l.row.boleto_path)) return res.status(404).json({ error: "Sem boleto gerado." });
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", nfseContentDisposition("inline", `Boleto ${l.row.descricao}.pdf`));
+  res.send(fs.readFileSync(l.row.boleto_path));
 });
 // ======================= Financeiro › Assinaturas (o que o escritório PAGA pra operar) =======================
 // Central dos serviços pagos: integrações cobradas por uso (SERPRO/Integra Contador, Infosimples…),
