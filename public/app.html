@@ -18281,7 +18281,7 @@ async function renderLancamentos(){
         <td>${fmtMoney(l.valor)}</td>
         <td>${fmtDate(l.vencimento)}</td>
         <td><span class="tag ${l.status==='pago'?'ok':l.status==='atrasado'?'bad':l.status==='cancelado'?'muted':'warn'}">${l.status}</span></td>
-        <td style="white-space:nowrap;">${l.asaas_payment_id ? honAsaasCelulaHtml(l, '/api/financeiro/lancamentos/'+l.id+'/boleto', podeEditar)
+        <td${l.asaas_payment_id?'':' style="white-space:nowrap;"'}>${l.asaas_payment_id ? honAsaasCelulaHtml(l, '/api/financeiro/lancamentos/'+l.id+'/boleto', podeEditar)
           : `${l.boleto_path?`<a class="btn small" href="/api/financeiro/lancamentos/${l.id}/boleto" target="_blank" rel="noopener">Ver</a>`:'<span class="tag muted">Sem boleto</span>'}${podePostar && asaasCfg.conectada && l.status!=='pago' && l.status!=='cancelado'?`<button class="btn small" style="margin-left:4px;" data-asaas-gerar="${l.id}" title="Gera o boleto deste lançamento na conta Asaas do escritório">🏦 Gerar boleto</button>`:''}${podeEditar?`<label class="btn small" style="margin-left:4px; cursor:pointer;">${l.boleto_path?'Trocar':'Anexar'}<input type="file" accept="application/pdf" data-boleto="${l.id}" style="display:none;"></label>`:''}${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`}</td>
         <td style="text-align:right;">${podeEditar?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}</td>
       </tr>
@@ -18641,12 +18641,12 @@ function assinaturaPagarModal(i, comp, aoSalvar){
 const HON_ASAAS_STATUS = { PENDING:'Aguardando pagamento', OVERDUE:'Vencido', RECEIVED:'Pago', CONFIRMED:'Pago', RECEIVED_IN_CASH:'Baixado (recebido direto)', REFUNDED:'Estornado' };
 function honAsaasCelulaHtml(l, urlPdf, podeEditar){
   const pago = ['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(l.asaas_status);
-  return `<span class="tag ${pago?'ok':l.asaas_status==='OVERDUE'?'bad':'warn'}" title="Boleto gerado na conta Asaas do escritório${l.asaas_vencimento?' — vencimento do boleto: '+l.asaas_vencimento.split('-').reverse().join('/'):''}">🏦 ${esc(HON_ASAAS_STATUS[l.asaas_status]||'Asaas')}</span>
-    ${l.boleto_path?`<a class="btn small" style="margin-left:4px;" href="${urlPdf}" target="_blank" rel="noopener">PDF</a>`:''}
-    ${l.asaas_linha_digitavel?`<button class="btn small" style="margin-left:4px;" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">Copiar código</button>`:''}
-    ${l.asaas_invoice_url?`<button class="btn small" style="margin-left:4px;" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">Copiar link</button>`:''}
-    ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" style="margin-left:4px;" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">Cancelar boleto</button>`:''}
-    ${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`;
+  return `<div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center; min-width:230px; max-width:340px;"><span class="tag ${pago?'ok':l.asaas_status==='OVERDUE'?'bad':'warn'}" title="Boleto gerado na conta Asaas do escritório${l.asaas_vencimento?' — vencimento do boleto: '+l.asaas_vencimento.split('-').reverse().join('/'):''}">🏦 ${esc(HON_ASAAS_STATUS[l.asaas_status]||'Asaas')}</span>
+    ${l.boleto_path?`<a class="btn small" href="${urlPdf}" target="_blank" rel="noopener">PDF</a>`:''}
+    ${l.asaas_linha_digitavel?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">Copiar código</button>`:''}
+    ${l.asaas_invoice_url?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">Copiar link</button>`:''}
+    ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">Cancelar boleto</button>`:''}
+    </div>${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`;
 }
 function honAsaasLigarAcoes(raiz, basePath, recarregar){
   raiz.querySelectorAll('[data-asaas-gerar]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -18689,14 +18689,14 @@ async function renderHonorariosAvulsas(){
     const body = document.getElementById('avBody'); if(!body) return;
     body.innerHTML = itens.length ? itens.map(a=>`
       <tr data-id="${a.id}">
-        <td>${esc(a.empresaNome)}</td>
-        <td style="white-space:normal;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
-        <td>${fmtMoney(a.valor)}</td>
-        <td>${a.vencimento.split('-').reverse().join('/')}</td>
+        <td style="white-space:normal; min-width:190px;">${esc(a.empresaNome)}</td>
+        <td style="white-space:normal; min-width:220px;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
+        <td style="white-space:nowrap;">${fmtMoney(a.valor)}</td>
+        <td style="white-space:nowrap;">${a.vencimento.split('-').reverse().join('/')}</td>
         <td><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.status==='pago'&&a.data_pagamento?`<div style="font-size:11px; color:var(--ink-soft);">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}</td>
-        <td style="white-space:nowrap;">${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar)
+        <td>${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar)
           : (podePostar && asaasCfg.conectada && a.status!=='pago' && a.status!=='cancelado' ? `<button class="btn small" data-asaas-gerar="${a.id}">🏦 Gerar boleto</button>` : '<span class="tag muted">Sem boleto</span>')+(a.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(a.asaas_erro)}</div>`:'')}</td>
-        <td style="text-align:right; white-space:nowrap;">${podeEditar?`${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button> `:''}<button class="btn small" data-act="edit">Editar</button> <button class="btn small danger" data-act="del">Excluir</button>`:''}</td>
+        <td>${podeEditar?`<div style="display:flex; flex-wrap:wrap; gap:4px; justify-content:flex-end; min-width:150px;">${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}<button class="btn small" data-act="edit">Editar</button><button class="btn small danger" data-act="del">Excluir</button></div>`:''}</td>
       </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nenhuma cobrança avulsa.</div></td></tr>`;
     honAsaasLigarAcoes(body, '/financeiro/honorarios-avulsas', carregar);
     body.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click', async ()=>{
