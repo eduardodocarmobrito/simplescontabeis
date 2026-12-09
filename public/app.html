@@ -1686,7 +1686,7 @@ function fmtDate(iso){ if(!iso) return '—'; const s=String(iso).replace(' ','T
 // Coluna "Notificado" dos cards da SEFA (Extrato Fiscal e Débitos Estaduais): por onde/quando o cliente foi avisado.
 function sefaNotifCelula(n){
   if(!n) return '<span style="color:var(--ink-soft);">—</span>';
-  const lin = (ic, rot, x) => `<div class="cd-nw" title="${esc((x.destinos||[]).join(', '))}${x.atual?'':' — avisado antes da situação atual'}" style="font-size:11.5px;${x.atual?'':' color:var(--ink-soft);'}">${ic} ${rot} <span style="color:var(--ink-soft);">${fmtDateHora(x.em).replace(/ às /,' ')}</span></div>`;
+  const lin = (ic, rot, x) => `<div class="cd-nw" title="${esc((x.destinos||[]).join(', '))}${x.atual?'':' — avisado antes da situação atual'}" style="font-size:11.5px; white-space:normal; line-height:1.3; margin-bottom:2px;${x.atual?'':' color:var(--ink-soft);'}">${ic} ${rot}<div style="color:var(--ink-soft); font-size:11px; white-space:nowrap;">${fmtDateHora(x.em).replace(/ às /,' ')}</div></div>`;
   let h = (n.email?lin('✉️','E-mail',n.email):'') + (n.whatsapp?lin('💬','WhatsApp',n.whatsapp):'');
   if(n.problema) h += n.problema.status==='sem_contato'
     ? `<span class="tag warn" style="font-size:10px;" title="${esc(n.problema.erro||'')}">Sem contato</span>`
@@ -4557,6 +4557,8 @@ function cardDetalheModal(c){
         // Sem rowspan: as linhas do mês a mês ficam escondidas (display:none) e o navegador não as conta,
         // então um rowspan que as inclui invadia a empresa seguinte e desalinhava as colunas.
         // Nome e "Atualizado" só na 1ª linha de cada empresa; linha mais grossa separa uma empresa da outra.
+        // "Notificado" repete em TODOS os anos: o aviso é um só por empresa e leva todos os anos inconsistentes
+        // (texto + PDF de cada um) — mostrado só no 1º ano, parecia que os outros não tinham sido avisados.
         const nCols = podeConsultar ? 10 : 9;
         box.innerHTML = `<style>
           .sefa-ext-tab { width:100%; table-layout:fixed; }
@@ -4577,7 +4579,7 @@ function cardDetalheModal(c){
             <td class="cd-nw" style="text-align:right; font-weight:700; color:var(--debit);">${fmtBRL(a.divergencia)}</td>
             <td class="cd-nw">${a.temPdf?`<a href="/api/sefa-extrato/${i.empresaId}/${esc(a.ano)}/pdf" target="_blank" rel="noopener">📄 Abrir</a>`:'<span style="color:var(--ink-soft);">—</span>'}</td>
             <td style="font-size:12px; color:var(--ink-soft);">${k===0?(i.atualizadoEm?fmtDateHora(i.atualizadoEm):'—'):''}</td>
-            <td style="vertical-align:top;">${k===0?sefaNotifCelula(i.notif):''}</td>
+            <td style="vertical-align:top;">${sefaNotifCelula(i.notif)}</td>
             ${podeConsultar?`<td class="cd-nw" style="text-align:right;">${k===0?`<a href="#" class="sefa-ext-consultar" data-emp="${i.empresaId}" title="Consultar esta empresa na SEFA agora" style="text-decoration:none;">🔄</a>`:''}</td>`:''}
           </tr><tr class="sefa-ext-det" data-det="${i.empresaId}-${esc(a.ano)}" style="display:none;"><td></td><td colspan="${nCols-1}" style="background:var(--paper);">
             ${a.meses.length?`<table class="data-table" style="margin:0;"><thead><tr><th>Mês</th><th>Situação</th><th style="text-align:right;">Saídas (notas)</th><th style="text-align:right;">Cartão/Pix (DIMP)</th><th style="text-align:right;">Declarado (PGDAS)</th><th style="text-align:right;">Divergência</th></tr></thead><tbody>
