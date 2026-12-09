@@ -25088,6 +25088,49 @@ function ofxNorm(s: string | null): string {
 function ofxNormEstavel(s: string | null): string {
   return ofxNorm(s).replace(/\d{5,}/g, " ").replace(/\s+/g, " ").trim();
 }
+// Chave de CONTEÚDO: identifica a mesma transação do banco vinda de arquivos diferentes. O mesmo extrato
+// exportado em outro formato muda o FITID, corta o NAME em 32 letras e troca a codificação dos acentos
+// ("APLICA\uFFFD\uFFFDO" × "APLICAÇÃO") — achado real (2026-12-09): outubro importado duas vezes dobrou os
+// lançamentos. Usa o trecho mais longo da descrição (o MEMO), sem nada que não seja ASCII (acento certo ou
+// quebrado some igual dos dois lados), só letras e números.
+function ofxChaveConteudo(desc: string | null): string {
+  const maior = String(desc || "").split(" — ").sort((a, b) => b.length - a.length)[0] || "";
+  return ofx.decodificarEntidades(ofx.decodificarEntidades(maior)).replace(/[^\x20-\x7E]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+// Chave de RECORRÊNCIA: a de conteúdo sem os números (nº de documento, conta, dígito) — "o mesmo tipo de
+// lançamento" em qualquer mês e em qualquer formato de arquivo. É por ela que cadastrar um reconhece os iguais.
+function ofxChaveRecorrencia(desc: string | null): string {
+  return ofxChaveConteudo(desc).replace(/\d+/g, "");
+}
+const ofxChaveGemea = (t: { data: string; valor: number; descricao: string | null }) => `${t.data}|${Number(t.valor).toFixed(2)}|${ofxChaveConteudo(t.descricao)}`;
+// Grava as transações de um extrato. Além do FITID repetido (mesmo arquivo importado de novo), reconhece a
+// mesma transação já importada de OUTRO formato de arquivo: mesma conta, data, valor e conteúdo. Conta por
+// quantidade — dois lançamentos realmente iguais no mesmo dia continuam sendo dois.
+function financeiroOfxGravarExtrato(empresaId: number, contaId: number, transacoes: ofx.OfxTransacao[]): { novasIds: number[] } {
+  const novasIds: number[] = [];
+  if (!transacoes.length) return { novasIds };
+  const datas = transacoes.map((t) => t.data).sort();
+  const noArquivo = new Set(transacoes.map((t) => t.fitid));
+  const existentes = sqlite.prepare(`SELECT fitid, data, valor, descricao FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data BETWEEN ? AND ?`).all(contaId, datas[0], datas[datas.length - 1]) as any[];
+  const jaTem = new Set(existentes.map((e) => e.fitid));
+  const deOutroArquivo = new Map<string, number>();
+  for (const e of existentes) if (!noArquivo.has(e.fitid)) { const k = ofxChaveGemea(e); deOutroArquivo.set(k, (deOutroArquivo.get(k) || 0) + 1); }
+  const insert = sqlite.prepare(`INSERT OR IGNORE INTO financeiro_ofx_transacoes (empresa_id, conta_id, fitid, data, valor, descricao, tipo_ofx) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  for (const t of transacoes) {
+    if (jaTem.has(t.fitid)) continue;
+    const k = ofxChaveGemea(t), sobra = deOutroArquivo.get(k) || 0;
+    if (sobra > 0) { deOutroArquivo.set(k, sobra - 1); continue; } // já veio de outro arquivo
+    const r = insert.run(empresaId, contaId, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
+    if (r.changes > 0) novasIds.push(Number(r.lastInsertRowid));
+  }
+  return { novasIds };
+}
+// Transação pendente que é a MESMA de outra já conciliada (duplicata que entrou antes desta proteção): o
+// automático não mexe nela, pra não lançar em dobro — fica pra pessoa ignorar.
+function financeiroOfxEhDuplicataDeConciliada(t: any): boolean {
+  const k = ofxChaveGemea(t);
+  return (sqlite.prepare(`SELECT data, valor, descricao FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data = ? AND id <> ? AND status = 'conciliado' AND ABS(valor - ?) < 0.005`).all(t.conta_id, t.data, t.id, t.valor) as any[]).some((o) => ofxChaveGemea(o) === k);
+}
 function ofxTokens(s: string | null): string[] {
   return ofxNorm(s).split(" ").filter((w) => w.length >= 3);
 }
@@ -25262,12 +25305,30 @@ function financeiroOfxAprender(empresaId: number, descBanco: string | null, terc
   if (!norm || !terceiro) return;
   const normEstavel = ofxNormEstavel(descBanco);
   sqlite
-    .prepare(`INSERT INTO financeiro_ofx_aprendizado (empresa_id, descricao_norm, descricao_norm_estavel, terceiro, tabela, natureza_id, forma_pagamento_id) VALUES (?, ?, ?, ?, ?, ?, ?)
+    .prepare(`INSERT INTO financeiro_ofx_aprendizado (empresa_id, descricao_norm, descricao_norm_estavel, chave_recorrencia, terceiro, tabela, natureza_id, forma_pagamento_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(empresa_id, descricao_norm, terceiro) DO UPDATE SET hits = hits + 1, atualizado_em = datetime('now'),
-                descricao_norm_estavel = excluded.descricao_norm_estavel,
+                descricao_norm_estavel = excluded.descricao_norm_estavel, chave_recorrencia = excluded.chave_recorrencia,
                 natureza_id = COALESCE(excluded.natureza_id, financeiro_ofx_aprendizado.natureza_id),
                 forma_pagamento_id = COALESCE(excluded.forma_pagamento_id, financeiro_ofx_aprendizado.forma_pagamento_id)`)
-    .run(empresaId, norm, normEstavel, String(terceiro).trim(), tabela, naturezaId ?? null, formaPagamentoId ?? null);
+    .run(empresaId, norm, normEstavel, ofxChaveRecorrencia(descBanco) || null, String(terceiro).trim(), tabela, naturezaId ?? null, formaPagamentoId ?? null);
+}
+// Coluna nova + preenchimento do que já foi aprendido (a descrição original vem das transações do extrato).
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(financeiro_ofx_aprendizado)`).all() as any[];
+  if (!cols.some((c) => c.name === "chave_recorrencia")) {
+    sqlite.exec(`ALTER TABLE financeiro_ofx_aprendizado ADD COLUMN chave_recorrencia TEXT`);
+    const porEmpresa = new Map<number, Map<string, string>>();
+    for (const t of sqlite.prepare(`SELECT empresa_id, descricao FROM financeiro_ofx_transacoes`).all() as any[]) {
+      const m = porEmpresa.get(t.empresa_id) || porEmpresa.set(t.empresa_id, new Map()).get(t.empresa_id)!;
+      m.set(ofxNorm(t.descricao), t.descricao);
+    }
+    const upd = sqlite.prepare(`UPDATE financeiro_ofx_aprendizado SET chave_recorrencia = ? WHERE id = ?`);
+    for (const a of sqlite.prepare(`SELECT id, empresa_id, descricao_norm FROM financeiro_ofx_aprendizado`).all() as any[]) {
+      const original = porEmpresa.get(a.empresa_id)?.get(a.descricao_norm);
+      if (original) upd.run(ofxChaveRecorrencia(original) || null, a.id);
+    }
+  }
+  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_ofx_aprendizado_recorrencia ON financeiro_ofx_aprendizado(empresa_id, chave_recorrencia)`);
 }
 // Baixa um título a partir de uma transação do extrato (fonte de verdade: data/conta do banco),
 // marca a transação como conciliada e aprende o terceiro pra esse texto de banco.
@@ -25288,6 +25349,7 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
   for (const id of transIds) {
     const t = sqlite.prepare(`SELECT * FROM financeiro_ofx_transacoes WHERE id = ? AND status = 'pendente'`).get(id) as any;
     if (!t) continue;
+    if (financeiroOfxEhDuplicataDeConciliada(t)) continue;
     const tabela: "financeiro_pagar" | "financeiro_receber" = t.valor >= 0 ? "financeiro_receber" : "financeiro_pagar";
     const campoTerceiro = tabela === "financeiro_pagar" ? "fornecedor" : "cliente_nome";
     const matches = sqlite
@@ -25348,6 +25410,15 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
             .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND descricao_norm_estavel = ? AND tabela = ? ORDER BY hits DESC LIMIT 1`)
             .get(empresaId, est, tabela) as any;
       }
+      // Ainda nada: o mesmo tipo de lançamento com acento quebrado, nome cortado ou número diferente (chave de
+      // recorrência). Vale o cadastro mais recente — é o que a pessoa acabou de ensinar.
+      if (!aprendido) {
+        const rec = ofxChaveRecorrencia(t.descricao);
+        if (rec.length >= 8)
+          aprendido = sqlite
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND chave_recorrencia = ? AND tabela = ? ORDER BY atualizado_em DESC, id DESC LIMIT 1`)
+            .get(empresaId, rec, tabela) as any;
+      }
       if (aprendido) {
         const campoData = tabela === "financeiro_pagar" ? "data_pagamento" : "data_recebimento";
         const info = sqlite
@@ -25390,15 +25461,8 @@ app.post("/api/financeiro/minha-empresa/contas/:contaId/ofx/importar", requireCl
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
   if (!extrato.transacoes.length) return res.status(400).json({ error: "Não encontrei nenhuma transação nesse arquivo — confira se é mesmo um .ofx exportado do banco." });
-  const insert = sqlite.prepare(
-    `INSERT OR IGNORE INTO financeiro_ofx_transacoes (empresa_id, conta_id, fitid, data, valor, descricao, tipo_ofx) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  );
-  let novas = 0;
-  const novasIds: number[] = [];
-  for (const t of extrato.transacoes) {
-    const r = insert.run(user.empresaId, contaId, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
-    if (r.changes > 0) { novas++; novasIds.push(Number(r.lastInsertRowid)); }
-  }
+  const { novasIds } = financeiroOfxGravarExtrato(user.empresaId, contaId, extrato.transacoes);
+  const novas = novasIds.length;
   const conciliadasAuto = financeiroOfxAutoConciliar(user.empresaId, novasIds);
   const conciliadasAntigas = financeiroOfxReaplicarAprendizado(user.empresaId);
   res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto });
@@ -25522,15 +25586,8 @@ app.post("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx/importar", blo
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
   if (!extrato.transacoes.length) return res.status(400).json({ error: "Não encontrei nenhuma transação nesse arquivo — confira se é mesmo um .ofx exportado do banco." });
-  const insert = sqlite.prepare(
-    `INSERT OR IGNORE INTO financeiro_ofx_transacoes (empresa_id, conta_id, fitid, data, valor, descricao, tipo_ofx) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  );
-  let novas = 0;
-  const novasIds: number[] = [];
-  for (const t of extrato.transacoes) {
-    const r = insert.run(empresaId, contaId, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
-    if (r.changes > 0) { novas++; novasIds.push(Number(r.lastInsertRowid)); }
-  }
+  const { novasIds } = financeiroOfxGravarExtrato(empresaId, contaId, extrato.transacoes);
+  const novas = novasIds.length;
   const conciliadasAuto = financeiroOfxAutoConciliar(empresaId, novasIds);
   // Reavalia também o que já estava pendente de importações anteriores (título emitido depois, regra nova).
   const conciliadasAntigas = financeiroOfxReaplicarAprendizado(empresaId);
