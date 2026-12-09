@@ -18,7 +18,12 @@ export interface ConfigProposta {
   salarioAnalista: number; dedicacaoPct: number; implantacaoParcelas: number; validadeDias: number; observacoes: string;
   // Módulo opcional: notificação AUTOMÁTICA dos fornecedores por e-mail (robô). Só entra se incluído.
   notifIncluido: boolean; notifMensal: number; notifDescontoPct: number; notifIsento: boolean;
+  // Módulo opcional: NFS-e (emissão de nota de serviço pelo site). Só entra se incluído.
+  nfseIncluido: boolean; nfseMensal: number; nfseDescontoPct: number; nfseIsento: boolean;
 }
+export const NFSE_TITULO = "Módulo NFS-e: emissão da nota fiscal de serviço pelo site (padrão nacional), com cadastro de tomadores e serviços, DANFSe em PDF e XML guardado";
+// Valor de tabela sugerido do módulo NFS-e quando a proposta ainda não tem um (mesmo do catálogo de módulos).
+export const NFSE_MENSAL_PADRAO = 49.99;
 export const NOTIF_TITULO = "Notificação automática dos fornecedores por e-mail: a cada NF-e com inconsistência, o robô envia ao fornecedor a notificação com o relatório completo em PDF";
 
 // ---- Parâmetros de preço e de custo (sugestão; tudo é editável na proposta) ----
@@ -153,7 +158,7 @@ export function montarAnalise(entradas: EmpresaEntrada[], periodo: { de: string;
 export type AnaliseProposta = ReturnType<typeof montarAnalise>;
 
 export function configPadrao(a: AnaliseProposta): ConfigProposta {
-  return { buscaMensal: a.sugestao.buscaMensal, reformaMensal: a.sugestao.reformaMensal, descontoPct: 0, implantacao: a.sugestao.implantacao, buscaDescontoPct: 0, buscaIsento: false, reformaDescontoPct: 0, reformaIsento: false, implantacaoDescontoPct: 0, implantacaoIsenta: false, implantacaoParcelas: 1, salarioAnalista: SALARIO_ANALISTA_PADRAO, dedicacaoPct: a.dedicacaoSugerida, validadeDias: 30, observacoes: "", notifIncluido: false, notifMensal: 0, notifDescontoPct: 0, notifIsento: false };
+  return { buscaMensal: a.sugestao.buscaMensal, reformaMensal: a.sugestao.reformaMensal, descontoPct: 0, implantacao: a.sugestao.implantacao, buscaDescontoPct: 0, buscaIsento: false, reformaDescontoPct: 0, reformaIsento: false, implantacaoDescontoPct: 0, implantacaoIsenta: false, implantacaoParcelas: 1, salarioAnalista: SALARIO_ANALISTA_PADRAO, dedicacaoPct: a.dedicacaoSugerida, validadeDias: 30, observacoes: "", notifIncluido: false, notifMensal: 0, notifDescontoPct: 0, notifIsento: false, nfseIncluido: false, nfseMensal: NFSE_MENSAL_PADRAO, nfseDescontoPct: 0, nfseIsento: false };
 }
 export function normalizarConfig(c: any, base: ConfigProposta): ConfigProposta {
   const n = (v: any, d: number, min = 0, max = 1e9) => { const x = Number(v); return Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : d; };
@@ -168,6 +173,8 @@ export function normalizarConfig(c: any, base: ConfigProposta): ConfigProposta {
     validadeDias: Math.round(n(c?.validadeDias, base.validadeDias, 1, 365)), observacoes: String(c?.observacoes ?? base.observacoes).slice(0, 2000),
     notifIncluido: c?.notifIncluido !== undefined ? !!c.notifIncluido : !!base.notifIncluido, notifMensal: r2(n(c?.notifMensal, base.notifMensal || 0)),
     notifDescontoPct: r2(n(c?.notifDescontoPct, base.notifDescontoPct || 0, 0, 100)), notifIsento: c?.notifIsento !== undefined ? !!c.notifIsento : !!base.notifIsento,
+    nfseIncluido: c?.nfseIncluido !== undefined ? !!c.nfseIncluido : !!base.nfseIncluido, nfseMensal: r2(n(c?.nfseMensal, base.nfseMensal ?? NFSE_MENSAL_PADRAO)),
+    nfseDescontoPct: r2(n(c?.nfseDescontoPct, base.nfseDescontoPct || 0, 0, 100)), nfseIsento: c?.nfseIsento !== undefined ? !!c.nfseIsento : !!base.nfseIsento,
   };
 }
 // Mesma conta da tela (app.html › propCalcular) — manter as duas iguais.
@@ -175,8 +182,9 @@ export function calcularValores(a: AnaliseProposta, c: ConfigProposta) {
   const fin = (v: number, d: number, isento: boolean) => (isento ? 0 : r2(v * (1 - (d || 0) / 100)));
   const buscaFinal = fin(c.buscaMensal, c.buscaDescontoPct, c.buscaIsento), reformaFinal = fin(c.reformaMensal, c.reformaDescontoPct, c.reformaIsento);
   const notifTabela = c.notifIncluido ? c.notifMensal || 0 : 0, notifFinal = c.notifIncluido ? fin(c.notifMensal || 0, c.notifDescontoPct, c.notifIsento) : 0;
-  const mensalBruto = r2(c.buscaMensal + c.reformaMensal + notifTabela);
-  const subtotal = r2(buscaFinal + reformaFinal + notifFinal);
+  const nfseTabela = c.nfseIncluido ? c.nfseMensal || 0 : 0, nfseFinal = c.nfseIncluido ? fin(c.nfseMensal || 0, c.nfseDescontoPct, c.nfseIsento) : 0;
+  const mensalBruto = r2(c.buscaMensal + c.reformaMensal + notifTabela + nfseTabela);
+  const subtotal = r2(buscaFinal + reformaFinal + notifFinal + nfseFinal);
   const descontoGeral = r2((subtotal * c.descontoPct) / 100);
   const descontoValor = r2(mensalBruto - subtotal + descontoGeral);
   const mensal = r2(subtotal - descontoGeral);
@@ -189,7 +197,7 @@ export function calcularValores(a: AnaliseProposta, c: ConfigProposta) {
   const liquido = Math.round(economia - investimentoAno1);
   const roi = investimentoAno1 > 0 ? Math.round((economia / investimentoAno1) * 10) / 10 : 0;
   const paybackMeses = economia > 0 ? Math.round((investimentoAno1 / (economia / 12)) * 10) / 10 : null;
-  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, subtotal, descontoGeral, descontoValor, mensal, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
+  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, nfseFinal, subtotal, descontoGeral, descontoValor, mensal, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
 }
 
 // ---- Formatação ----
@@ -362,6 +370,7 @@ ${eco.map((e, i) => `<div class="eco${e.quantificada ? "" : " q"}"><div class="n
     [`Busca automática de XML: NF-e, NFC-e, NFS-e, CT-e e MDF-e, ${t.cnpjs} inscrição(ões)`, c.buscaMensal, c.buscaDescontoPct, c.buscaIsento, v.buscaFinal],
     ["Auditoria Reforma Tributária: entradas e saídas, validação na API da Receita, relatório de inconsistências por fornecedor e relatório mensal", c.reformaMensal, c.reformaDescontoPct, c.reformaIsento, v.reformaFinal],
     ...(c.notifIncluido ? [[NOTIF_TITULO, c.notifMensal, c.notifDescontoPct, c.notifIsento, v.notifFinal]] : []),
+    ...(c.nfseIncluido ? [[NFSE_TITULO, c.nfseMensal, c.nfseDescontoPct, c.nfseIsento, v.nfseFinal]] : []),
   ].map(([nome, tab, d, isento, fin]: any) => `<tr><td>${nome}</td><td class="num">${brl(tab)}</td><td class="num ok">${isento ? "isento" : d ? `${String(d).replace(".", ",")}%` : "—"}</td><td class="num">${isento ? "<b>isento</b>" : brl(fin)}</td></tr>`).join("")}
   ${v.descontoGeral ? `<tr><td colspan="3">Subtotal</td><td class="num">${brl(v.subtotal)}</td></tr><tr><td colspan="3"><b>Desconto especial (${String(c.descontoPct).replace(".", ",")}%)</b></td><td class="num ok">− ${brl(v.descontoGeral)}</td></tr>` : ""}
   <tr class="total"><td colspan="3">Mensalidade${v.descontoValor ? ` <span style="font-size:9px; font-weight:600; color:#1f6e43;">(economia de ${brl(v.descontoValor)}/mês sobre a tabela de ${brl(v.mensalBruto)})</span>` : ""}</td><td class="num">${brl(v.mensal)}/mês</td></tr>

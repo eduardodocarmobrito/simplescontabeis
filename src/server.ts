@@ -29729,7 +29729,8 @@ app.post("/api/propostas/:id/aprovar", blockCliente, requirePermissao("contratos
     mensalidade_busca: r.config.buscaIsento ? "0,00 (isento)" : `${brlC(r.valores.buscaFinal)}${r.valores.buscaFinal < r.config.buscaMensal ? ` (tabela R$ ${brlC(r.config.buscaMensal)}, desconto de ${String(r.config.buscaDescontoPct).replace(".", ",")}%)` : ""}`,
     mensalidade_reforma: (r.config.reformaIsento ? "0,00 (isento)" : `${brlC(r.valores.reformaFinal)}${r.valores.reformaFinal < r.config.reformaMensal ? ` (tabela R$ ${brlC(r.config.reformaMensal)}, desconto de ${String(r.config.reformaDescontoPct).replace(".", ",")}%)` : ""}`)
       // Notificação automática dos fornecedores (módulo opcional da proposta) — o modelo de contrato só tem a linha da Reforma.
-      + (r.config.notifIncluido ? `, mais R$ ${r.config.notifIsento ? "0,00 (isento)" : brlC(r.valores.notifFinal)} por mês do módulo de notificação automática dos fornecedores por e-mail` : ""),
+      + (r.config.notifIncluido ? `, mais R$ ${r.config.notifIsento ? "0,00 (isento)" : brlC(r.valores.notifFinal)} por mês do módulo de notificação automática dos fornecedores por e-mail` : "")
+      + (r.config.nfseIncluido ? `, mais R$ ${r.config.nfseIsento ? "0,00 (isento)" : brlC(r.valores.nfseFinal)} por mês do Módulo NFS-e (emissão de nota fiscal de serviço)` : ""),
     desconto_texto: r.valores.descontoValor ? `, já aplicados os descontos e isenções do Anexo II (economia de R$ ${brlC(r.valores.descontoValor)} por mês sobre o valor de tabela de R$ ${brlC(r.valores.mensalBruto)})` : "",
     desconto_anexo: r.valores.descontoValor ? [r.valores.descontoGeral ? `Desconto geral de ${String(r.config.descontoPct).replace(".", ",")}% (− R$ ${brlC(r.valores.descontoGeral)}/mês)` : "", `Economia total de R$ ${brlC(r.valores.descontoValor)} por mês`, r.config.implantacaoIsenta ? "Implantação isenta" : r.valores.implantacaoFinal < r.config.implantacao ? `Implantação com ${String(r.config.implantacaoDescontoPct).replace(".", ",")}% de desconto (tabela R$ ${brlC(r.config.implantacao)})` : ""].filter(Boolean).join(" · ") : (r.config.implantacaoIsenta ? "Implantação isenta" : "Sem desconto"),
     qtd_estabelecimentos: String(estabelecimentos.length), n_proposta: r.numero,
@@ -30548,7 +30549,9 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
     const itens: { chave: string; mensal: number; isento: boolean }[] = [
       { chave: "nfe-busca", mensal: r.valores.buscaFinal, isento: !!r.config.buscaIsento },
       { chave: "reforma", mensal: r.valores.reformaFinal, isento: !!r.config.reformaIsento },
-    ];
+      // Módulo NFS-e: só quando foi incluído na proposta.
+      ...(r.config.nfseIncluido ? [{ chave: "nfse", mensal: r.valores.nfseFinal, isento: !!r.config.nfseIsento }] : []),
+    ].map((it) => ({ ...it, mensal: it.mensal * (1 - (Number(r.config.descontoPct) || 0) / 100) })); // desconto geral da proposta, por cima do de cada item
     for (const empresaId of empresasIds) {
       for (const it of itens) {
         const ehPrincipal = empresaId === principal;
@@ -30580,7 +30583,7 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
       contaNova = true;
       // Usuário novo nasce vendo só o que foi contratado; o escritório amplia em Usuários se quiser.
       const insPag = sqlite.prepare(`INSERT OR IGNORE INTO cliente_paginas_visiveis (user_id, pagina) VALUES (?, ?)`);
-      for (const pagina of [...Object.keys(PAGINA_CLIENTE_MODULO_PAGO), "minha-assinatura"]) insPag.run(userId, pagina);
+      for (const pagina of [...Object.keys(PAGINA_CLIENTE_MODULO_PAGO), "minha-assinatura", ...(r.config.nfseIncluido ? ["minha-nfse", "minha-clientes"] : [])]) insPag.run(userId, pagina);
     }
     const insCe = sqlite.prepare(`INSERT OR IGNORE INTO cliente_empresas (user_id, empresa_id) VALUES (?, ?)`);
     for (const empresaId of empresasIds) insCe.run(userId, empresaId);
@@ -30594,7 +30597,7 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
   }
 
   // ---- avisos (best-effort) ----
-  const modulosTxt = "Reforma Tributária (IBS/CBS) e Notas de Entradas/Saídas (XML)";
+  const modulosTxt = r.config.nfseIncluido ? "Reforma Tributária (IBS/CBS), Notas de Entradas/Saídas (XML) e NFS-e" : "Reforma Tributária (IBS/CBS) e Notas de Entradas/Saídas (XML)";
   try {
     const corpo = contaNova
       ? `Olá, ${nomeCliente}!\n\nO contrato foi assinado e o seu acesso ao Simples Contábeis já está liberado, com os módulos ${modulosTxt}.\n\nAcesse: ${SITE_URL_PADRAO}\nUsuário (e-mail): ${email}\nSenha temporária: ${SENHA_PADRAO_NOVO_CLIENTE}\n\nPor segurança, troque a senha assim que entrar pela primeira vez.\n\nQualquer dúvida, é só chamar a gente.`

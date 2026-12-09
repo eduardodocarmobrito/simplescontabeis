@@ -18867,8 +18867,9 @@ function propCalcular(a, c, par){
   const fin = (v, d, isento) => isento ? 0 : r2(v * (1 - (d||0)/100));
   const buscaFinal = fin(c.buscaMensal, c.buscaDescontoPct, c.buscaIsento), reformaFinal = fin(c.reformaMensal, c.reformaDescontoPct, c.reformaIsento);
   const notifTabela = c.notifIncluido ? c.notifMensal||0 : 0, notifFinal = c.notifIncluido ? fin(c.notifMensal||0, c.notifDescontoPct, c.notifIsento) : 0;
-  const mensalBruto = r2(c.buscaMensal + c.reformaMensal + notifTabela);
-  const subtotal = r2(buscaFinal + reformaFinal + notifFinal);
+  const nfseTabela = c.nfseIncluido ? c.nfseMensal||0 : 0, nfseFinal = c.nfseIncluido ? fin(c.nfseMensal||0, c.nfseDescontoPct, c.nfseIsento) : 0;
+  const mensalBruto = r2(c.buscaMensal + c.reformaMensal + notifTabela + nfseTabela);
+  const subtotal = r2(buscaFinal + reformaFinal + notifFinal + nfseFinal);
   const descontoGeral = r2(subtotal * c.descontoPct / 100);
   const descontoValor = r2(mensalBruto - subtotal + descontoGeral);
   const mensal = r2(subtotal - descontoGeral);
@@ -18881,7 +18882,7 @@ function propCalcular(a, c, par){
   const liquido = Math.round(economia - investimentoAno1);
   const roi = investimentoAno1 > 0 ? Math.round(economia/investimentoAno1*10)/10 : 0;
   const paybackMeses = economia > 0 ? Math.round(investimentoAno1/(economia/12)*10)/10 : null;
-  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, subtotal, descontoGeral, descontoValor, mensal, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
+  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, nfseFinal, subtotal, descontoGeral, descontoValor, mensal, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
 }
 // Campo de anexo da proposta assinada (fora do site) no modal de aprovação + envio antes de aprovar.
 function propAssinadaCampoHtml(P, idInput){
@@ -19066,9 +19067,10 @@ async function renderPropostaEditor(id){
           ['Busca', 'Busca de XML', 'mensal', c.buscaMensal, c.buscaDescontoPct, c.buscaIsento, `Sugestão: ${propBRL(a.sugestao.buscaMensal)} (${t.cnpjs} CNPJ${t.cnpjs>1?'s':''} × R$ 99,00)`],
           ['Reforma', 'Auditoria Reforma Tributária', 'mensal', c.reformaMensal, c.reformaDescontoPct, c.reformaIsento, `Sugestão pelo volume (${a.volume.notasMes} NF-e/mês): ${propBRL(a.sugestao.reformaMensal)}`],
           ['Notif', 'Notificação automática dos fornecedores (e-mail)', 'mensal · opcional', c.notifMensal||0, c.notifDescontoPct, c.notifIsento, `robô envia a notificação + PDF a cada nota com inconsistência (${a.notificarTotal} fornecedor(es) a notificar hoje)`],
+          ['Nfse', 'Módulo NFS-e (emissão de nota de serviço)', 'mensal · opcional', c.nfseMensal||0, c.nfseDescontoPct, c.nfseIsento, 'emissão da NFS-e pelo site, DANFSe e XML · marque para incluir na proposta e no contrato'],
           ['Implantacao', 'Implantação', 'valor único', c.implantacao, c.implantacaoDescontoPct, c.implantacaoIsenta, `Sugestão: ${propBRL(a.sugestao.implantacao)}`],
         ].map(([k, nome, tipo, valor, d, isento, dica])=>`<tr>
-          <td>${k==='Notif'?`<label class="checkbox-row" style="margin:0 0 2px;"><input type="checkbox" id="ppNotifIncluido" ${c.notifIncluido?'checked':''} ${dis}> <b>${nome}</b></label>`:`<b>${nome}</b>`}<div style="font-size:11.5px; color:var(--ink-soft);">${tipo} · ${dica}</div>${k==='Implantacao'?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:5px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">Parcelar em <input type="number" id="ppImplParcelas" min="1" max="48" value="${c.implantacaoParcelas||1}" ${dis} style="width:56px; padding:5px 7px; border:1px solid var(--rule); border-radius:8px; background:var(--paper); color:var(--ink); font-size:13px;"> vez(es) <span id="ppImplParcelaInfo"></span></div>`:''}</td>
+          <td>${(k==='Notif'||k==='Nfse')?`<label class="checkbox-row" style="margin:0 0 2px;"><input type="checkbox" id="pp${k}Incluido" ${(k==='Notif'?c.notifIncluido:c.nfseIncluido)?'checked':''} ${dis}> <b>${nome}</b></label>`:`<b>${nome}</b>`}<div style="font-size:11.5px; color:var(--ink-soft);">${tipo} · ${dica}</div>${k==='Implantacao'?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:5px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">Parcelar em <input type="number" id="ppImplParcelas" min="1" max="48" value="${c.implantacaoParcelas||1}" ${dis} style="width:56px; padding:5px 7px; border:1px solid var(--rule); border-radius:8px; background:var(--paper); color:var(--ink); font-size:13px;"> vez(es) <span id="ppImplParcelaInfo"></span></div>`:''}</td>
           <td><input type="text" id="pp${k}" value="${esc(propMoedaTxt(valor))}" ${dis} style="width:120px;"></td>
           <td><input type="text" id="pp${k}Desc" value="${esc(String(d||0).replace('.',','))}" ${dis} style="width:80px;"></td>
           <td><input type="checkbox" id="pp${k}Isento" ${isento?'checked':''} ${dis}></td>
@@ -19126,6 +19128,8 @@ async function renderPropostaEditor(id){
     validadeDias: Math.max(1, Math.round(propNum(document.getElementById('ppValidade').value)) || 30), observacoes: document.getElementById('ppObs').value,
     notifIncluido: document.getElementById('ppNotifIncluido').checked, notifMensal: propNum(document.getElementById('ppNotif').value),
     notifDescontoPct: Math.min(100, Math.max(0, propNum(document.getElementById('ppNotifDesc').value))), notifIsento: document.getElementById('ppNotifIsento').checked,
+    nfseIncluido: document.getElementById('ppNfseIncluido').checked, nfseMensal: propNum(document.getElementById('ppNfse').value),
+    nfseDescontoPct: Math.min(100, Math.max(0, propNum(document.getElementById('ppNfseDesc').value))), nfseIsento: document.getElementById('ppNfseIsento').checked,
   });
   const desenhaResumo = () => {
     const cfg = lerCfg(), v = propCalcular(a, cfg, P.parametros);
@@ -19134,6 +19138,7 @@ async function renderPropostaEditor(id){
     document.getElementById('ppBuscaFinal').innerHTML = finalHtml(v.buscaFinal, cfg.buscaMensal);
     document.getElementById('ppReformaFinal').innerHTML = finalHtml(v.reformaFinal, cfg.reformaMensal);
     document.getElementById('ppNotifFinal').innerHTML = cfg.notifIncluido ? finalHtml(v.notifFinal, cfg.notifMensal) : '<span style="color:var(--ink-soft);">fora</span>';
+    document.getElementById('ppNfseFinal').innerHTML = cfg.nfseIncluido ? finalHtml(v.nfseFinal, cfg.nfseMensal) : '<span style="color:var(--ink-soft);">fora</span>';
     document.getElementById('ppImplantacaoFinal').innerHTML = finalHtml(v.implantacaoFinal, cfg.implantacao);
     const ppNParc = cfg.implantacaoParcelas||1, ppPInfo = document.getElementById('ppImplParcelaInfo');
     if(ppPInfo) ppPInfo.innerHTML = (ppNParc>1 && v.implantacaoFinal) ? `→ <b style="color:var(--accent-deep);">${ppNParc}× de ${propBRL(Math.floor(v.implantacaoFinal*100/ppNParc)/100)}</b>` : (ppNParc>1?'':'<span style="color:var(--ink-soft);">(à vista)</span>');
@@ -19156,8 +19161,8 @@ async function renderPropostaEditor(id){
     }).join('');
   };
   desenhaResumo();
-  box.querySelectorAll('#ppBusca,#ppReforma,#ppDesconto,#ppImplantacao,#ppSalario,#ppDedicacao,#ppBuscaDesc,#ppReformaDesc,#ppImplantacaoDesc,#ppNotif,#ppNotifDesc').forEach(i=>i.addEventListener('input', desenhaResumo));
-  box.querySelectorAll('#ppBuscaIsento,#ppReformaIsento,#ppImplantacaoIsento,#ppNotifIsento,#ppNotifIncluido').forEach(i=>i.addEventListener('change', desenhaResumo));
+  box.querySelectorAll('#ppBusca,#ppReforma,#ppDesconto,#ppImplantacao,#ppSalario,#ppDedicacao,#ppBuscaDesc,#ppReformaDesc,#ppImplantacaoDesc,#ppNotif,#ppNotifDesc,#ppNfse,#ppNfseDesc').forEach(i=>i.addEventListener('input', desenhaResumo));
+  box.querySelectorAll('#ppBuscaIsento,#ppReformaIsento,#ppImplantacaoIsento,#ppNotifIsento,#ppNotifIncluido,#ppNfseIsento,#ppNfseIncluido').forEach(i=>i.addEventListener('change', desenhaResumo));
   // Salvar/Cancelar só habilitam quando algo mudou em relação ao último estado salvo (padrão do site).
   const ppEstado = () => JSON.stringify({ c: lerCfg(), n: document.getElementById('ppNome')?.value || '' });
   let ppBaseline = ppEstado();
@@ -20337,7 +20342,7 @@ async function renderAssinaturaCard(c){
       </table>
     `:'<p style="font-size:12.5px; color:var(--ink-soft);">Ainda sem dados de status — clique em atualizar.</p>'}
     ${c.acessoCliente && (c.acessoCliente.criadoEm || c.acessoCliente.erro) ? `<div style="font-size:12.5px; margin-bottom:10px; padding:8px 10px; border:1px solid var(--rule); border-radius:10px; background:var(--paper);">
-      ${c.acessoCliente.criadoEm ? `<span class="tag ok">Acesso do cliente liberado</span> Usuário <b>${esc(c.acessoCliente.email||'')}</b> · senha padrão · módulos Reforma Tributária e Notas de Entradas/Saídas · ${fmtDateHora(c.acessoCliente.criadoEm)}` : ''}
+      ${c.acessoCliente.criadoEm ? `<span class="tag ok">Acesso do cliente liberado</span> Usuário <b>${esc(c.acessoCliente.email||'')}</b> · senha padrão · módulos do contrato aguardando pagamento em Assinatura · ${fmtDateHora(c.acessoCliente.criadoEm)}` : ''}
       ${c.acessoCliente.erro ? `<div style="color:var(--debit); margin-top:${c.acessoCliente.criadoEm?'4':'0'}px;">${esc(c.acessoCliente.erro)}</div>` : ''}
     </div>` : ''}
     <button class="btn small" id="asAtualizarBtn">Atualizar status</button>
