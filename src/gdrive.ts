@@ -92,7 +92,9 @@ function escQ(s: string): string {
 // Acha (ou cria) uma subpasta pelo nome dentro de um pai. parentId "root" = raiz do Meu Drive.
 export async function acharOuCriarPasta(accessToken: string, nome: string, parentId: string): Promise<string> {
   const q = `name='${escQ(nome)}' and '${escQ(parentId)}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`;
-  const achado = await driveGetJson(accessToken, "files", { q, fields: "files(id,name)", spaces: "drive", pageSize: "1" });
+  // Havendo mais de uma com o mesmo nome, vale sempre a MAIS ANTIGA — sem a ordenação o Drive devolvia
+  // qualquer uma, e os arquivos de uma mesma empresa se espalhavam entre as repetidas.
+  const achado = await driveGetJson(accessToken, "files", { q, fields: "files(id,name,createdTime)", spaces: "drive", pageSize: "10", orderBy: "createdTime" });
   if (achado.files && achado.files[0]) return achado.files[0].id;
   const r = await fetch(`${DRIVE_API}/files?fields=id`, {
     method: "POST",

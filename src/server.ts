@@ -15816,9 +15816,26 @@ app.get("/api/gdrive/callback", requirePermissao("configuracoes", "editar"), asy
     res.status(400).send(`Falha ao conectar com o Google Drive: ${e.message}`);
   }
 });
+{
+  const cols = new Set((sqlite.prepare(`PRAGMA table_info(gdrive_config)`).all() as any[]).map((c) => c.name));
+  if (!cols.has("reexport_ate_id")) sqlite.exec(`ALTER TABLE gdrive_config ADD COLUMN reexport_ate_id INTEGER`);
+  if (!cols.has("reexport_ultimo_id")) sqlite.exec(`ALTER TABLE gdrive_config ADD COLUMN reexport_ultimo_id INTEGER NOT NULL DEFAULT 0`);
+  // 2026-12-09: pastas de empresa repetidas no Drive ("2-GO COLOR..." e "2-GO COLOR... (1)") — o acervo antigo
+  // tinha sido copiado pro Drive por fora e o site não o enxerga. Reexporta tudo o que já tinha sido marcado
+  // como exportado, pra dentro das pastas do próprio site (ver o laço "reexport" abaixo).
+  if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'gdrive_reexport_acervo_20261209'`).get()) {
+    sqlite.exec(`UPDATE gdrive_config SET reexport_ate_id = ultimo_id_exportado, reexport_ultimo_id = 0 WHERE ultimo_id_exportado > 0`);
+    sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('gdrive_reexport_acervo_20261209')`);
+  }
+}
+// Uma exportação por escritório de cada vez: a automática (5 em 5 min) e o botão "exportar agora" rodando
+// juntas procuravam a mesma pasta ao mesmo tempo, não achavam e criavam duas com o mesmo nome.
+const gdriveExportando = new Set<number>();
 async function gdriveExportarDocumentosNovos(escritorioId: number): Promise<{ novos: number }> {
   const cfg = getGdriveConfig(escritorioId);
   if (!cfg.ativo || !cfg.refresh_token_cifrado || !cfg.client_id || !cfg.client_secret_cifrado) return { novos: 0 };
+  if (gdriveExportando.has(escritorioId)) return { novos: 0 };
+  gdriveExportando.add(escritorioId);
   let novos = 0;
   try {
     const clientSecret = nfse.decifrarTexto(cfg.client_secret_cifrado);
@@ -15831,61 +15848,96 @@ async function gdriveExportarDocumentosNovos(escritorioId: number): Promise<{ no
     const nomeNotas = cfg.pasta_destino || "Notas Fiscais - Clientes";
     const nomeServicos = cfg.pasta_destino_servicos || "Notas Fiscais Serviços Prestados - Clientes";
     // Cache de pastas por caminho dentro da raiz (ex.: "125-AGR/092026") pra não reconsultar o Drive.
-    const cachePasta = new Map<string, string>();
+    // Guarda a PROMESSA (não o id): na reexportação vários documentos sobem ao mesmo tempo e, sem isso, dois
+    // da mesma empresa procurariam a pasta juntos e criariam duas.
+    const cachePasta = new Map<string, Promise<string>>();
     const garantirPasta = async (raizId: string, prefixo: string, partes: string[]): Promise<string> => {
       let paiId = raizId;
       let chave = prefixo;
       for (const parte of partes) {
         chave += "/" + parte;
-        let id = cachePasta.get(chave);
-        if (!id) { id = await gdrive.acharOuCriarPasta(accessToken, parte, paiId); cachePasta.set(chave, id); }
-        paiId = id;
+        let pr = cachePasta.get(chave);
+        if (!pr) {
+          const pai = paiId, k = chave;
+          pr = gdrive.acharOuCriarPasta(accessToken, parte, pai);
+          cachePasta.set(k, pr);
+          pr.catch(() => cachePasta.delete(k));
+        }
+        paiId = await pr;
       }
       return paiId;
     };
-    let ultimoId = cfg.ultimo_id_exportado || 0;
-    for (;;) {
-      const rows = sqlite
-        .prepare(
-          `SELECT d.id, d.xml, d.tipo, d.chave_acesso as chaveAcesso, d.emitente_cnpj as emitenteCnpj, d.nsu, d.data_emissao as dataEmissao,
+    const SQL_DOCS = `SELECT d.id, d.xml, d.tipo, d.chave_acesso as chaveAcesso, d.emitente_cnpj as emitenteCnpj, d.nsu, d.data_emissao as dataEmissao,
                   e.nome as empresaNome, e.codigo_dominio as empresaCodigo, e.apelido as empresaApelido, e.cnpj as empresaCnpj
            FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
            WHERE d.escritorio_id = ? AND d.id > ?
-             AND (d.tipo != 'evento' OR d.xml LIKE '%<tpEvento>110111</tpEvento>%' OR d.xml LIKE '%<tpEvento>110112</tpEvento>%')
-           ORDER BY d.id ASC LIMIT 200`
-        )
-        .all(escritorioId, ultimoId) as any[];
+             AND (d.tipo != 'evento' OR d.xml LIKE '%<tpEvento>110111</tpEvento>%' OR d.xml LIKE '%<tpEvento>110112</tpEvento>%')`;
+    // Sobe um documento pra pasta "código-apelido/competência" da empresa. false = não é pra subir (CT-e de outro tomador).
+    const raizPromessa: { N?: Promise<string>; S?: Promise<string> } = {};
+    const exportarDoc = async (doc: any): Promise<boolean> => {
+      if (doc.tipo === "cte") {
+        const tomador = nfePdf.extrairTomadorCteDocumento(doc.xml || "");
+        const empresaDig = String(doc.empresaCnpj || "").replace(/\D/g, "");
+        if (tomador && empresaDig && tomador !== empresaDig) return false;
+      }
+      const competencia = doc.dataEmissao ? `${String(doc.dataEmissao).slice(5, 7)}${String(doc.dataEmissao).slice(0, 4)}` : "sem-data";
+      const pastaEmpresa = (doc.empresaCodigo && doc.empresaApelido ? `${doc.empresaCodigo}-${doc.empresaApelido}` : String(doc.empresaNome || "Sem empresa")).replace(/[\\/:*?"<>|]/g, "_");
+      const baseNome = String(doc.chaveAcesso || `doc-${doc.id}`).replace(/[\\/:*?"<>|]/g, "_");
+      const nomeArquivo = doc.tipo === "evento" ? `${baseNome}-cancelamento.xml` : `${baseNome}.xml`;
+      const ehServicoPrestado = doc.tipo === "nfse" && doc.emitenteCnpj && String(doc.emitenteCnpj).replace(/\D/g, "") === String(doc.empresaCnpj || "").replace(/\D/g, "");
+      let raizId: string;
+      if (ehServicoPrestado) {
+        if (!servicosRaizId) {
+          raizPromessa.S = raizPromessa.S || gdrive.acharOuCriarPasta(accessToken, nomeServicos, "root");
+          servicosRaizId = await raizPromessa.S;
+          sqlite.prepare(`UPDATE gdrive_config SET pasta_destino_servicos_id = ? WHERE escritorio_id = ?`).run(servicosRaizId, escritorioId);
+        }
+        raizId = servicosRaizId;
+      } else {
+        if (!notasRaizId) {
+          raizPromessa.N = raizPromessa.N || gdrive.acharOuCriarPasta(accessToken, nomeNotas, "root");
+          notasRaizId = await raizPromessa.N;
+          sqlite.prepare(`UPDATE gdrive_config SET pasta_destino_id = ? WHERE escritorio_id = ?`).run(notasRaizId, escritorioId);
+        }
+        raizId = notasRaizId;
+      }
+      const pastaFinalId = await garantirPasta(raizId, ehServicoPrestado ? "S" : "N", [pastaEmpresa, competencia]);
+      await gdrive.enviarArquivo(accessToken, pastaFinalId, nomeArquivo, Buffer.from(doc.xml, "utf8"));
+      return true;
+    };
+    let ultimoId = cfg.ultimo_id_exportado || 0;
+    for (;;) {
+      const rows = sqlite.prepare(SQL_DOCS + ` ORDER BY d.id ASC LIMIT 200`).all(escritorioId, ultimoId) as any[];
       if (!rows.length) break;
       for (const doc of rows) {
-        if (doc.tipo === "cte") {
-          const tomador = nfePdf.extrairTomadorCteDocumento(doc.xml || "");
-          const empresaDig = String(doc.empresaCnpj || "").replace(/\D/g, "");
-          if (tomador && empresaDig && tomador !== empresaDig) { ultimoId = doc.id; continue; }
-        }
-        const competencia = doc.dataEmissao ? `${String(doc.dataEmissao).slice(5, 7)}${String(doc.dataEmissao).slice(0, 4)}` : "sem-data";
-        const pastaEmpresa = (doc.empresaCodigo && doc.empresaApelido ? `${doc.empresaCodigo}-${doc.empresaApelido}` : String(doc.empresaNome || "Sem empresa")).replace(/[\\/:*?"<>|]/g, "_");
-        const baseNome = String(doc.chaveAcesso || `doc-${doc.id}`).replace(/[\\/:*?"<>|]/g, "_");
-        const nomeArquivo = doc.tipo === "evento" ? `${baseNome}-cancelamento.xml` : `${baseNome}.xml`;
-        const ehServicoPrestado = doc.tipo === "nfse" && doc.emitenteCnpj && String(doc.emitenteCnpj).replace(/\D/g, "") === String(doc.empresaCnpj || "").replace(/\D/g, "");
-        let raizId: string;
-        if (ehServicoPrestado) {
-          if (!servicosRaizId) { servicosRaizId = await gdrive.acharOuCriarPasta(accessToken, nomeServicos, "root"); sqlite.prepare(`UPDATE gdrive_config SET pasta_destino_servicos_id = ? WHERE escritorio_id = ?`).run(servicosRaizId, escritorioId); }
-          raizId = servicosRaizId;
-        } else {
-          if (!notasRaizId) { notasRaizId = await gdrive.acharOuCriarPasta(accessToken, nomeNotas, "root"); sqlite.prepare(`UPDATE gdrive_config SET pasta_destino_id = ? WHERE escritorio_id = ?`).run(notasRaizId, escritorioId); }
-          raizId = notasRaizId;
-        }
-        const pastaFinalId = await garantirPasta(raizId, ehServicoPrestado ? "S" : "N", [pastaEmpresa, competencia]);
-        await gdrive.enviarArquivo(accessToken, pastaFinalId, nomeArquivo, Buffer.from(doc.xml, "utf8"));
+        if (await exportarDoc(doc)) novos++;
         ultimoId = doc.id;
-        novos++;
       }
       sqlite.prepare(`UPDATE gdrive_config SET ultimo_id_exportado = ?, ultima_exportacao_em = datetime('now'), ultimo_erro = NULL WHERE escritorio_id = ?`).run(ultimoId, escritorioId);
       if (rows.length < 200) break;
     }
+    // Reexportação do acervo (reexport_ate_id): sobe de novo, pelas mãos do site, os documentos antigos — as
+    // pastas do acervo copiadas pro Drive por fora não são visíveis ao site (escopo drive.file), então ele
+    // criava outra pasta com o mesmo nome da empresa. Com tudo dentro das pastas do site, as copiadas viram
+    // repetição e podem ser apagadas. Roda em fatias, 4 de cada vez, até ~4 min por rodada.
+    const limite = Date.now() + 4 * 60_000;
+    let reId = Number(cfg.reexport_ultimo_id) || 0;
+    const reAte = Number(cfg.reexport_ate_id) || 0;
+    while (reAte && reId < reAte && Date.now() < limite) {
+      const rows = sqlite.prepare(SQL_DOCS + ` AND d.id <= ? ORDER BY d.id ASC LIMIT 200`).all(escritorioId, reId, reAte) as any[];
+      if (!rows.length) { reId = reAte; }
+      else {
+        let i = 0;
+        await Promise.all(Array.from({ length: 4 }, async () => { while (i < rows.length) { const doc = rows[i++]; await exportarDoc(doc); } }));
+        reId = rows.length < 200 ? reAte : rows[rows.length - 1].id;
+      }
+      sqlite.prepare(`UPDATE gdrive_config SET reexport_ultimo_id = ? WHERE escritorio_id = ?`).run(reId, escritorioId);
+    }
   } catch (e: any) {
     sqlite.prepare(`UPDATE gdrive_config SET ultima_exportacao_em = datetime('now'), ultimo_erro = ? WHERE escritorio_id = ?`).run(e.message || String(e), escritorioId);
     throw e;
+  } finally {
+    gdriveExportando.delete(escritorioId);
   }
   return { novos };
 }
