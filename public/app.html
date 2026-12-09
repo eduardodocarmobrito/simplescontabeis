@@ -4126,9 +4126,9 @@ function cardDetalheModal(c){
     <div id="cardDetalheBody"><div class="empty-state">Carregando…</div></div>
     ${consultaSefa? '<div id="efdSefaCobertura"></div>':''}
     <div class="modal-actions"><button class="btn" id="cdFechar">Fechar</button></div>
-  `, c.tipo==='sefa_extrato' ? '100vw' : 'min(1100px, 95vw)');
-  // Extrato Fiscal: tabela larga (10 colunas) — ocupa a tela toda, na largura e na altura.
-  if(c.tipo==='sefa_extrato') document.getElementById('modalBody').style.maxHeight = 'calc(100vh - 24px)';
+  `, '100vw');
+  // Detalhe dos cards do Início: tabelas largas — a janela ocupa a tela toda, na largura e na altura.
+  document.getElementById('modalBody').style.maxHeight = 'calc(100vh - 24px)'; // cardsTelaCheia
   document.getElementById('cdFechar').addEventListener('click', closeModal);
   if(impCfg){
     const fileEl = document.getElementById('sefaImpFile');
