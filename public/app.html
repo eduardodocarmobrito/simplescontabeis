@@ -7079,6 +7079,8 @@ async function abrirGrade(atribuicaoId, souCliente){
   const manuaisSet = new Set(manuais.map(pm=>`${pm.ano}-${pm.mes}`));
   // Escritório pode cobrar uma competência anterior só desta empresa (vira pendência no card do Painel).
   const podeCobrar = !souCliente && podePostar && atribuicao.periodicidade==='mensal';
+  // Só o Administrador tira linhas da grade (meses que não serão usados), e só as que não têm arquivo.
+  const podeExcluirLinhas = !souCliente && STATE.user.perfil==='Administrador' && grade.some(p=>p.semArquivo);
 
   const html = `
     <h1>${esc(atribuicao.templateNome)}</h1>
@@ -7088,7 +7090,9 @@ async function abrirGrade(atribuicaoId, souCliente){
       ${podePostar && atribuicao.periodicidade!=='avulso' ? `<button class="btn" id="btnGerarPeriodo">Gerar ano na grade</button>`:''}
       ${podePostar && atribuicao.periodicidade==='avulso' ? `<button class="btn" id="btnNovoAvulso">+ Nova solicitação avulsa</button>`:''}
       ${podeCobrar ? `<button class="btn" id="btnCobrarAnterior" title="Cobrar uma competência anterior só desta empresa — aparece no card de pendências do Painel, sem afetar as outras empresas.">⚑ Cobrar competência anterior</button>`:''}
+      ${podeExcluirLinhas ? `<button class="btn danger" id="btnExcluirLinhasGrade" disabled title="Marque as linhas na coluna Período">Excluir linhas marcadas</button>`:''}
     </div>
+    ${podeExcluirLinhas ? `<div style="font-size:12.5px; color:var(--ink-soft); margin:-6px 0 12px;">Para tirar da grade os meses que não serão usados, marque a caixinha ao lado do período e clique em <b>Excluir linhas marcadas</b>. Só dá para excluir linha sem arquivo. <a href="#" id="gradeMarcarVazias">Marcar todas sem arquivo</a> · <a href="#" id="gradeDesmarcar">Desmarcar</a></div>`:''}
     ${(!souCliente && manuais.length)? `<div class="card" style="padding:12px 14px; margin-bottom:12px; border-left:3px solid var(--accent);">
       <div style="font-weight:600; font-size:13px; margin-bottom:6px;">⚑ Competências cobradas manualmente desta empresa</div>
       <div id="gradeManuais" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
@@ -7117,9 +7121,28 @@ async function abrirGrade(atribuicaoId, souCliente){
     const tbody = document.getElementById('gradeBody');
     tbody.innerHTML = grade.map(p=>{
       const cobrada = p.mes && manuaisSet.has(`${p.ano}-${p.mes}`);
-      return `<tr data-periodo="${p.periodoId}"><td><b>${esc(rotuloPeriodo(p))}</b>${cobrada?' <span class="tag warn" style="font-size:10px;">⚑ cobrada</span>':''}</td>${p.slots.map(s=>`<td>${slotInner(p.periodoId, s, opts)}</td>`).join('')}</tr>`;
+      return `<tr data-periodo="${p.periodoId}"><td style="white-space:nowrap;">${podeExcluirLinhas ? `<input type="checkbox" class="gradeLinhaChk" value="${p.periodoId}" ${p.semArquivo?'':'disabled title="Esta linha tem arquivo — não pode ser excluída"'} style="margin-right:8px; vertical-align:middle;">` : ''}<b>${esc(rotuloPeriodo(p))}</b>${cobrada?' <span class="tag warn" style="font-size:10px;">⚑ cobrada</span>':''}</td>${p.slots.map(s=>`<td>${slotInner(p.periodoId, s, opts)}</td>`).join('')}</tr>`;
     }).join('');
     wireSlotEvents(tbody, ()=>abrirGrade(atribuicaoId, souCliente));
+  }
+  if(podeExcluirLinhas){
+    const btnExc = document.getElementById('btnExcluirLinhasGrade');
+    const marcadas = ()=>[...document.querySelectorAll('.gradeLinhaChk:checked')].map(c=>Number(c.value));
+    const sync = ()=>{ const n = marcadas().length; btnExc.disabled = !n; btnExc.textContent = n ? `Excluir ${n} linha(s) marcada(s)` : 'Excluir linhas marcadas'; };
+    document.querySelectorAll('.gradeLinhaChk').forEach(c=>c.addEventListener('change', sync));
+    document.getElementById('gradeMarcarVazias').addEventListener('click', e=>{ e.preventDefault(); document.querySelectorAll('.gradeLinhaChk:not(:disabled)').forEach(c=>c.checked=true); sync(); });
+    document.getElementById('gradeDesmarcar').addEventListener('click', e=>{ e.preventDefault(); document.querySelectorAll('.gradeLinhaChk').forEach(c=>c.checked=false); sync(); });
+    btnExc.addEventListener('click', async ()=>{
+      const ids = marcadas();
+      if(!ids.length) return;
+      if(!confirmar(`Excluir ${ids.length} linha(s) da grade de ${atribuicao.empresaNome}? Elas não têm arquivo. Se precisar de volta, use "Gerar ano na grade".`)) return;
+      btnExc.disabled = true;
+      try{
+        const r = await api('/checklist/periodos/excluir', { method:'POST', body:{ atribuicaoId, periodoIds: ids } });
+        toast(`${r.excluidos} linha(s) excluída(s).${r.comArquivo?` ${r.comArquivo} mantida(s) por ter arquivo.`:''}`, 'ok');
+        abrirGrade(atribuicaoId, souCliente);
+      }catch(e){ toast(e.message,'err'); btnExc.disabled = false; }
+    });
   }
 
   if(podeCobrar) document.getElementById('btnCobrarAnterior').addEventListener('click', ()=>cobrarCompetenciaModal(atribuicaoId, atribuicao, souCliente));

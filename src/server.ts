@@ -9802,6 +9802,30 @@ app.post("/api/checklist/periodos/gerar", blockCliente, requirePermissao("solici
   res.json({ ok: true, criados });
 });
 
+// Administrador exclui da grade as linhas (meses/períodos) que não serão usadas. Só sai linha SEM
+// nenhum arquivo (nem salvo, nem substituído) — período com documento nunca é apagado por aqui, pra
+// não perder arquivo de cliente. Leva junto a cobrança manual daquela competência, se houver.
+// "Gerar ano na grade" recria as linhas, se um dia precisar de volta.
+app.post("/api/checklist/periodos/excluir", blockCliente, requireAdmin, (req, res) => {
+  const user = (req as any).user;
+  const atribuicaoId = Number(req.body?.atribuicaoId);
+  const ids: number[] = Array.isArray(req.body?.periodoIds) ? req.body.periodoIds.map((x: any) => Number(x)).filter((x: number) => Number.isInteger(x) && x > 0) : [];
+  const atrib = sqlite.prepare(`SELECT * FROM checklist_atribuicoes WHERE id = ?`).get(atribuicaoId) as any;
+  if (!atrib || !podeAcessarEmpresa(user, atrib.empresa_id)) return res.status(404).json({ error: "Atribuição não encontrada." });
+  if (!ids.length) return res.status(400).json({ error: "Marque ao menos uma linha para excluir." });
+  let excluidos = 0, comArquivo = 0;
+  for (const id of ids) {
+    const p = sqlite.prepare(`SELECT * FROM checklist_periodos WHERE id = ? AND atribuicao_id = ?`).get(id, atribuicaoId) as any;
+    if (!p) continue;
+    if (sqlite.prepare(`SELECT 1 FROM checklist_uploads WHERE periodo_id = ? LIMIT 1`).get(id)) { comArquivo++; continue; }
+    sqlite.prepare(`DELETE FROM checklist_reaberturas WHERE periodo_id = ?`).run(id);
+    if (p.mes != null) sqlite.prepare(`DELETE FROM checklist_pendencias_manuais WHERE atribuicao_id = ? AND ano = ? AND mes = ?`).run(atribuicaoId, p.ano, p.mes);
+    sqlite.prepare(`DELETE FROM checklist_periodos WHERE id = ?`).run(id);
+    excluidos++;
+  }
+  res.json({ ok: true, excluidos, comArquivo });
+});
+
 // Cobrança manual de uma competência anterior pra UMA empresa (não mexe nas outras): entra no card
 // de pendências mesmo abaixo do piso de monitoramento / fora da regra do "mês anterior". Some
 // sozinho quando a empresa envia todos os itens obrigatórios daquela competência. Já garante o
@@ -9881,6 +9905,8 @@ app.get("/api/checklist/grade/:atribuicaoId", (req, res) => {
     ano: p.ano,
     mes: p.mes,
     rotulo: p.rotulo,
+    // Linha sem nenhum arquivo (nem substituído): o Administrador pode excluir da grade.
+    semArquivo: !uploads.some((u) => u.periodo_id === p.id),
     slots: itens.map((it: any) => {
       const key = `${p.id}:${it.chave}`;
       const todosDoSlot = uploadsPorSlot.get(key) || [];
