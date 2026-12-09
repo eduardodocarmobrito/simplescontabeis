@@ -25106,8 +25106,24 @@ function ofxChaveConteudo(desc: string | null): string {
 }
 // Chave de RECORRÊNCIA: a de conteúdo sem os números (nº de documento, conta, dígito) — "o mesmo tipo de
 // lançamento" em qualquer mês e em qualquer formato de arquivo. É por ela que cadastrar um reconhece os iguais.
+// Também sai o MÊS DE REFERÊNCIA escrito por extenso ("PACOTE DE SERVIÇOS 55-EMPRESARIAL 06- JUL/26"): a tarifa
+// mensal muda só o "JUL/26" → "AGO/26" e cada mês virava um lançamento "diferente" (achado real, 2026-12-09).
+// Só vale mês seguido de barra/traço/ponto e ano — "SET" ou "MAR" soltos no meio do texto ficam.
+const OFX_MES_REFERENCIA = /(^|[^a-z])(jan(eiro)?|fev(ereiro)?|mar(.o)?|abr(il)?|mai(o)?|jun(ho)?|jul(ho)?|ago(sto)?|set(embro)?|out(ubro)?|nov(embro)?|dez(embro)?)\s*[\/\-.]\s*(\d{4}|\d{2})(?!\d)/gi;
 function ofxChaveRecorrencia(desc: string | null): string {
-  return ofxChaveConteudo(desc).replace(/\d+/g, "");
+  const semMes = ofx.decodificarEntidades(ofx.decodificarEntidades(String(desc || ""))).replace(OFX_MES_REFERENCIA, "$1 ");
+  return ofxChaveConteudo(semMes).replace(/\d+/g, "");
+}
+// Mesma recorrência com 1 ou 2 letras a mais de um lado: o banco manda "SERVIÇOS" (o Ç some da chave, junto
+// com o acento quebrado) num arquivo e "SERVICOS" no outro. Uma chave tem que caber inteira dentro da outra,
+// na ordem — letra trocada não passa, só letra a mais.
+function ofxRecorrenciaParecida(a: string, b: string): boolean {
+  if (!a || !b || a === b) return !!a && a === b;
+  const [menor, maior] = a.length <= b.length ? [a, b] : [b, a];
+  if (menor.length < 12 || maior.length - menor.length > 2) return false;
+  let i = 0;
+  for (let j = 0; j < maior.length && i < menor.length; j++) if (maior[j] === menor[i]) i++;
+  return i === menor.length;
 }
 // FAVORECIDO: o nome de quem pagou/recebeu, tirado da chave de recorrência sem o tipo da operação. O banco
 // escreve a mesma pessoa de jeitos diferentes conforme a operação ("PAGAMENTO DE TÍTULOS - IB Janaina Sousa
@@ -25337,18 +25353,31 @@ function financeiroOfxAprender(empresaId: number, descBanco: string | null, terc
 // Coluna nova + preenchimento do que já foi aprendido (a descrição original vem das transações do extrato).
 {
   const cols = sqlite.prepare(`PRAGMA table_info(financeiro_ofx_aprendizado)`).all() as any[];
-  if (!cols.some((c) => c.name === "chave_recorrencia")) {
-    sqlite.exec(`ALTER TABLE financeiro_ofx_aprendizado ADD COLUMN chave_recorrencia TEXT`);
+  if (!cols.some((c) => c.name === "chave_recorrencia")) sqlite.exec(`ALTER TABLE financeiro_ofx_aprendizado ADD COLUMN chave_recorrencia TEXT`);
+  // Recalcula a cada subida: a regra da chave evolui (ex.: passou a tirar o mês de referência) e o que já foi
+  // aprendido precisa acompanhar, senão o cadastro antigo não reconhece os lançamentos novos.
+  {
     const porEmpresa = new Map<number, Map<string, string>>();
     for (const t of sqlite.prepare(`SELECT empresa_id, descricao FROM financeiro_ofx_transacoes`).all() as any[]) {
       const m = porEmpresa.get(t.empresa_id) || porEmpresa.set(t.empresa_id, new Map()).get(t.empresa_id)!;
       m.set(ofxNorm(t.descricao), t.descricao);
     }
     const upd = sqlite.prepare(`UPDATE financeiro_ofx_aprendizado SET chave_recorrencia = ? WHERE id = ?`);
-    for (const a of sqlite.prepare(`SELECT id, empresa_id, descricao_norm FROM financeiro_ofx_aprendizado`).all() as any[]) {
+    const empresasQueMudaram = new Set<number>();
+    for (const a of sqlite.prepare(`SELECT id, empresa_id, descricao_norm, chave_recorrencia FROM financeiro_ofx_aprendizado`).all() as any[]) {
       const original = porEmpresa.get(a.empresa_id)?.get(a.descricao_norm);
-      if (original) upd.run(ofxChaveRecorrencia(original) || null, a.id);
+      const nova = original ? ofxChaveRecorrencia(original) || null : a.chave_recorrencia;
+      if (nova !== a.chave_recorrencia) { upd.run(nova, a.id); empresasQueMudaram.add(a.empresa_id); }
     }
+    // Onde a chave mudou, o que estava pendente pode passar a ser reconhecido: reaplica uma vez, depois que o
+    // servidor terminou de subir, em vez de esperar a próxima conciliação manual.
+    if (empresasQueMudaram.size)
+      setTimeout(() => {
+        for (const empresaId of empresasQueMudaram) {
+          try { const n = financeiroOfxReaplicarAprendizado(empresaId); if (n) console.log(`[ofx] chave de recorrência atualizada: ${n} lançamento(s) conciliado(s) na empresa ${empresaId}`); }
+          catch (e: any) { console.error(`[ofx] reaplicar aprendizado empresa ${empresaId}:`, e?.message || e); }
+        }
+      }, 15000);
   }
   sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_ofx_aprendizado_recorrencia ON financeiro_ofx_aprendizado(empresa_id, chave_recorrencia)`);
 }
@@ -25440,13 +25469,15 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
           aprendido = sqlite
             .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND chave_recorrencia = ? AND tabela = ? ORDER BY atualizado_em DESC, id DESC LIMIT 1`)
             .get(empresaId, rec, tabela) as any;
-        // Por último, o FAVORECIDO: mesma pessoa/empresa paga por outra operação (boleto × PIX) ou com o nome cortado.
-        if (!aprendido) {
-          const fav = ofxFavorecidoDaChave(rec);
-          if (fav)
-            aprendido = (sqlite
-              .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id, chave_recorrencia FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND tabela = ? AND chave_recorrencia IS NOT NULL ORDER BY atualizado_em DESC, id DESC`)
-              .all(empresaId, tabela) as any[]).find((a) => ofxMesmoFavorecido(fav, ofxFavorecidoDaChave(a.chave_recorrencia))) || null;
+        // Depois a recorrência com letra a mais ("SERVICOS" × "SERVIÇOS") e, por último, o FAVORECIDO: mesma
+        // pessoa/empresa paga por outra operação (boleto × PIX) ou com o nome cortado.
+        if (!aprendido && rec.length >= 8) {
+          const todos = sqlite
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id, chave_recorrencia FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND tabela = ? AND chave_recorrencia IS NOT NULL ORDER BY atualizado_em DESC, id DESC`)
+            .all(empresaId, tabela) as any[];
+          aprendido = todos.find((a) => ofxRecorrenciaParecida(rec, a.chave_recorrencia)) || null;
+          const fav = aprendido ? "" : ofxFavorecidoDaChave(rec);
+          if (fav) aprendido = todos.find((a) => ofxMesmoFavorecido(fav, ofxFavorecidoDaChave(a.chave_recorrencia))) || null;
         }
       }
       if (aprendido) {
