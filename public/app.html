@@ -17294,7 +17294,7 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
 // baixado este mês), pedido do usuário. Busca a lista completa de pagar/receber e filtra no cliente
 // com os mesmos critérios dos buckets do backend (pendente>=hoje, pendente<hoje, pago no mês atual).
 async function finAbrirTitulosResumo(basePath, tipo, bucket, label){
-  openModal(`<h3 style="margin:0 0 12px;">${esc(label)}</h3><div id="finDrillBody"><div class="empty-state">Carregando…</div></div>`, '660px');
+  openModal(`<h3 style="margin:0 0 12px;">${esc(label)}</h3><div id="finDrillBody"><div class="empty-state">Carregando…</div></div>`, bucket==='aberto'?'860px':'660px');
   let items;
   try{ items = (await api(basePath+'/'+tipo)).items || []; }
   catch(e){ const b=document.getElementById('finDrillBody'); if(b) b.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
@@ -17305,12 +17305,65 @@ async function finAbrirTitulosResumo(basePath, tipo, bucket, label){
   let filtro;
   if(bucket==='pendente') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) >= hoje;
   else if(bucket==='atrasado') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) < hoje;
+  else if(bucket==='aberto') filtro = it => it.status==='pendente';
   else filtro = it => it.status==='pago' && dataBaixaDe(it) && String(dataBaixaDe(it)).slice(0,7)===mes;
   const lista = items.filter(filtro);
   const total = lista.reduce((s,it)=>s+(Number(it.valor)||0),0);
   const body = document.getElementById('finDrillBody');
   if(!body) return;
   if(!lista.length){ body.innerHTML = `<div class="empty-state">Nenhum título nesse grupo.</div>`; return; }
+  // Cartão "A receber"/"A pagar": mostra a conta que dá o número (a vencer + vencido), o resumo por
+  // cliente/fornecedor e, embaixo, todos os títulos em aberto do mais antigo pro mais novo.
+  if(bucket==='aberto'){
+    const venc = it => String(it.vencimento||'').slice(0,10);
+    const soma = l => l.reduce((s,it)=>s+(Number(it.valor)||0),0);
+    const aVencer = lista.filter(it=>venc(it) >= hoje), vencidos = lista.filter(it=>venc(it) < hoje);
+    const nomeDe = it => (ehReceber?it.clienteNome:it.fornecedor) || it.descricao || '—';
+    const grupos = new Map();
+    for(const it of lista){
+      const g = grupos.get(nomeDe(it)) || grupos.set(nomeDe(it), { nome:nomeDe(it), qtd:0, total:0, vencido:0, antigo:null }).get(nomeDe(it));
+      g.qtd++; g.total += Number(it.valor)||0;
+      if(venc(it) < hoje) g.vencido += Number(it.valor)||0;
+      if(venc(it) && (!g.antigo || venc(it) < g.antigo)) g.antigo = venc(it);
+    }
+    const porNome = [...grupos.values()].sort((a,b)=>b.total-a.total);
+    const dias = it => Math.round((Date.parse(hoje) - Date.parse(venc(it))) / 86400000);
+    const ordenada = [...lista].sort((a,b)=>venc(a).localeCompare(venc(b)));
+    const corV = ehReceber ? 'var(--accent-deep)' : 'var(--debit)';
+    body.innerHTML = `
+      <div class="card" style="margin:0 0 12px; background:var(--paper);">
+        <div style="font-size:12px; color:var(--ink-soft); margin-bottom:6px;">Como se chega nesse número: todo título lançado em ${ehReceber?'A Receber':'A Pagar'} que ainda não foi baixado.</div>
+        <table class="data-table" style="font-size:13px;">
+          <tbody>
+            <tr><td>A vencer (vencimento de hoje em diante)</td><td style="text-align:right;">${aVencer.length} título(s)</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(soma(aVencer))}</td></tr>
+            <tr><td>(+) Vencido (vencimento antes de hoje, sem baixa)</td><td style="text-align:right;">${vencidos.length} título(s)</td><td style="text-align:right; white-space:nowrap; color:var(--debit);">${fmtMoney(soma(vencidos))}</td></tr>
+            <tr style="font-weight:700;"><td>(=) Total em aberto</td><td style="text-align:right;">${lista.length} título(s)</td><td style="text-align:right; white-space:nowrap; color:${corV};">${fmtMoney(total)}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div style="font-weight:600; font-size:13px; margin-bottom:6px;">Por ${ehReceber?'cliente':'fornecedor'} (${porNome.length})</div>
+      <div style="overflow-x:auto; max-height:260px; overflow-y:auto; margin-bottom:14px;">
+        <table class="data-table">
+          <thead><tr><th>${ehReceber?'Cliente':'Fornecedor'}</th><th style="text-align:right;">Títulos</th><th>Mais antigo</th><th style="text-align:right;">Vencido</th><th style="text-align:right;">Total</th></tr></thead>
+          <tbody>${porNome.map(g=>`<tr><td>${esc(g.nome)}</td><td style="text-align:right;">${g.qtd}</td><td style="white-space:nowrap;">${g.antigo?fmtDateIso(g.antigo):'—'}</td><td style="text-align:right; white-space:nowrap; ${g.vencido?'color:var(--debit);':'color:var(--ink-soft);'}">${g.vencido?fmtMoney(g.vencido):'—'}</td><td style="text-align:right; white-space:nowrap; font-weight:600;">${fmtMoney(g.total)}</td></tr>`).join('')}</tbody>
+        </table>
+      </div>
+      <div style="font-weight:600; font-size:13px; margin-bottom:6px;">Título a título (${lista.length})</div>
+      <div style="overflow-x:auto;">
+        <table class="data-table">
+          <thead><tr><th>Vencimento</th><th>Situação</th><th>${ehReceber?'Cliente':'Fornecedor'}</th><th>Descrição</th><th style="text-align:right;">Valor</th></tr></thead>
+          <tbody>${ordenada.map(it=>`<tr>
+            <td style="white-space:nowrap;">${venc(it)?fmtDateIso(venc(it)):'—'}</td>
+            <td style="white-space:nowrap; ${venc(it)<hoje?'color:var(--debit);':'color:var(--ink-soft);'}">${venc(it)<hoje?`Vencido há ${dias(it)} dia(s)`:'A vencer'}</td>
+            <td>${esc((ehReceber?it.clienteNome:it.fornecedor)||'—')}</td>
+            <td>${esc(it.descricao||'—')}</td>
+            <td style="text-align:right; white-space:nowrap;">${fmtMoney(it.valor)}</td>
+          </tr>`).join('')}
+          <tr style="font-weight:700;"><td colspan="4">Total</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(total)}</td></tr></tbody>
+        </table>
+      </div>`;
+    return;
+  }
   body.innerHTML = `
     <div style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;">${lista.length} título(s) — total <b>${fmtMoney(total)}</b></div>
     <div style="overflow-x:auto;">
@@ -17338,7 +17391,7 @@ async function finRenderRelatorios(basePath, containerId){
     [renegociacoes, adiantamentos] = await Promise.all([api(basePath+'/relatorios/renegociacoes'), api(basePath+'/relatorios/adiantamentos')]);
   }
   catch(e){ box.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
-  const tile = (label, val, cor)=>`<div class="kpi" style="min-width:150px; flex:1;"><div style="font-size:10.5px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.3px;">${label}</div><div style="font-size:22px; font-weight:700; ${cor?'color:'+cor+';':''}">${val}</div></div>`;
+  const tile = (label, val, cor, tipo)=>`<div class="kpi${tipo?' fin-drill':''}" ${tipo?`data-tipo="${tipo}" data-bucket="aberto" data-label="${esc(label)}" title="Ver os títulos e como se chega nesse valor"`:''} style="min-width:150px; flex:1; ${tipo?'cursor:pointer;':''}"><div style="font-size:10.5px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.3px;">${label}</div><div style="font-size:22px; font-weight:700; ${cor?'color:'+cor+';':''}">${val}</div>${tipo?'<div style="font-size:11px; color:var(--ink-soft); margin-top:2px;">ver títulos ›</div>':''}</div>`;
   // tipo = 'receber'|'pagar' — cada número vira clicável pra abrir o drill-down dos títulos daquele bucket.
   const linhaResumo = (titulo, tipo, r, corAtrasado)=>`
     <div style="margin-bottom:10px;">
@@ -17374,8 +17427,8 @@ async function finRenderRelatorios(basePath, containerId){
     </div>
     <div class="row" style="gap:10px; flex-wrap:wrap;">
       ${tile('Saldo em contas', fmtMoney(d.saldoContas.total), d.saldoContas.total<0?'var(--debit)':'')}
-      ${tile('A receber (a vencer + vencido)', fmtMoney(d.receber.pendente.valor+d.receber.atrasado.valor), 'var(--accent-deep)')}
-      ${tile('A pagar (a vencer + vencido)', fmtMoney(d.pagar.pendente.valor+d.pagar.atrasado.valor), 'var(--debit)')}
+      ${tile('A receber (a vencer + vencido)', fmtMoney(d.receber.pendente.valor+d.receber.atrasado.valor), 'var(--accent-deep)', 'receber')}
+      ${tile('A pagar (a vencer + vencido)', fmtMoney(d.pagar.pendente.valor+d.pagar.atrasado.valor), 'var(--debit)', 'pagar')}
       ${tile('Resultado projetado', fmtMoney(resultadoProjetado), resultadoProjetado<0?'var(--debit)':'var(--accent-deep)')}
     </div>
     <div class="row" style="gap:12px; align-items:flex-start; flex-wrap:wrap; margin-top:12px;">
