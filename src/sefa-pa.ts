@@ -21,7 +21,8 @@ export class SefaPaIndisponivel extends Error {
 export type AcessoriaSefaPa = { cnpj: string; inscricao: string | null; codigo: string; nome: string; competencia: string | null; situacao: string | null };
 // Obrigação principal em aberto (dívida ativa, IPVA, ICMS...). Valores em reais; vencimento em AAAA-MM-DD (Brasília).
 export type DebitoSefaPa = {
-  cnpj: string;
+  cnpj: string; // CNPJ, ou o CPF quando a obrigação é de pessoa física (produtor rural)
+  inscricao?: string | null; // IE do estabelecimento, quando o portal informa (separa as fazendas do mesmo CPF)
   codigoImposto: number | null;
   conta: string;
   cda: string | null;
@@ -51,6 +52,10 @@ export type ExtratoFiscalSefaPa = {
 export type ConsultaSefaPa = {
   login: string;
   cnpjsVinculados: string[];
+  // CPFs que o login enxerga (o do próprio titular e os de quem ele representa) — produtor rural tem a
+  // inscrição estadual no CPF; as obrigações vêm de /obrigacoes/cpf, com `cnpj` = o CPF.
+  cpfsVinculados?: string[];
+  erroCpf?: string | null;
   acessorias: AcessoriaSefaPa[];
   debitos: DebitoSefaPa[];
   extratoFiscal?: ExtratoFiscalSefaPa[];
@@ -201,25 +206,63 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
 
     try {
       const vinculos: any[] = (await api("GET", `${API}/usuario/vinculos?usuarioLogado=${encodeURIComponent(login)}`))?.vinculos || [];
-      const estabelecimentos = vinculos.filter((v) => v && soDigitos(v.cnpj).length === 14).map((v) => ({ cnpj: soDigitos(v.cnpj), ie: soDigitos(v.inscricao) }));
-      const cnpjs = [...new Set(estabelecimentos.map((e) => e.cnpj))];
-      if (!cnpjs.length) return { login, cnpjsVinculados: [], acessorias: [], debitos: [] };
+      // Vínculo vem com CNPJ (empresa) ou CPF (pessoa física — produtor rural, com uma IE por fazenda; os
+      // sem IE são cadastros de IPVA/ITCD da mesma pessoa). Validado ao vivo em 2026-12-09 com e-CPF.
+      const docDe = (v: any) => soDigitos(v?.cnpj ?? v?.cpfCnpj ?? v?.cpf);
+      const vistos = new Set<string>();
+      const estabelecimentos = vinculos
+        .filter((v) => v && (docDe(v).length === 14 || docDe(v).length === 11))
+        .map((v) => ({ cnpj: docDe(v), ie: soDigitos(v.inscricao), ruc: soDigitos(v.ruc) }))
+        .filter((e) => { const k = `${e.cnpj}|${e.ie}|${e.ruc}`; if (vistos.has(k)) return false; vistos.add(k); return true; });
+      const cnpjs = [...new Set(estabelecimentos.filter((e) => e.cnpj.length === 14).map((e) => e.cnpj))];
+      // O CPF do titular entra sempre: mesmo sem vínculo listado, a consulta por CPF é a que diz "nada consta".
+      const cpfs = [...new Set([...estabelecimentos.filter((e) => e.cnpj.length === 11).map((e) => e.cnpj), ...(soDigitos(login).length === 11 ? [soDigitos(login)] : [])])];
+      if (!cnpjs.length && !cpfs.length) return { login, cnpjsVinculados: [], cpfsVinculados: [], acessorias: [], debitos: [] };
 
-      const resposta = await api("POST", `${API}/obrigacoes/cnpj_lista`, { cnpjs });
-      const [principais, acessorias] = Array.isArray(resposta) ? resposta : [[], []];
+      let principais: any[] = [];
+      let acessorias: any[] = [];
+      if (cnpjs.length) {
+        const resposta = await api("POST", `${API}/obrigacoes/cnpj_lista`, { cnpjs });
+        if (Array.isArray(resposta)) {
+          if (Array.isArray(resposta[0])) principais = resposta[0];
+          if (Array.isArray(resposta[1])) acessorias = resposta[1];
+        }
+      }
+      // Pessoa física: mesma resposta, por CPF (consultaService.js do portal › getObrigacoesPorCpf). Falha
+      // aqui não derruba a parte dos CNPJs — só o CPF fica sem atualizar (e o erro vai no resultado).
+      const cpfsLidos: string[] = [];
+      let erroCpf: string | null = null;
+      for (const cpf of cpfs) {
+        try {
+          const resposta = await api("GET", `${API}/obrigacoes/cpf?cpf=${cpf}`);
+          if (!Array.isArray(resposta)) throw new Error("resposta da consulta por CPF em formato inesperado");
+          const marca = (x: any) => ({ ...x, __cpf: cpf });
+          if (Array.isArray(resposta[0])) principais = principais.concat(resposta[0].map(marca));
+          if (Array.isArray(resposta[1])) acessorias = acessorias.concat(resposta[1].map(marca));
+          cpfsLidos.push(cpf);
+        } catch (e: any) {
+          if (e instanceof SefaPaIndisponivel) throw e;
+          erroCpf = `CPF ${cpf}: ${String(e?.message || e).slice(0, 160)}`;
+        }
+      }
       const cnpjPorIe = new Map(estabelecimentos.filter((e) => e.ie).map((e) => [e.ie, e.cnpj] as [string, string]));
+      const iePorRuc = new Map(estabelecimentos.filter((e) => e.ie && e.ruc).map((e) => [e.ruc, e.ie] as [string, string]));
       const cnpjDe = (item: any): string => {
         const direto = soDigitos(item?.cnpj ?? item?.cpfCnpj);
-        if (direto.length === 14) return direto;
+        if (direto.length === 14 || direto.length === 11) return direto;
+        if (item?.__cpf) return item.__cpf;
         return cnpjPorIe.get(soDigitos(item?.inscricao ?? item?.ie)) || (cnpjs.length === 1 ? cnpjs[0] : "");
       };
+      // IE do item: a que o portal manda ou, faltando, a do vínculo com o mesmo RUC (o RUC é a IE sem o dígito).
+      const ieDe = (item: any): string | null => soDigitos(item?.inscricao ?? item?.ie) || iePorRuc.get(soDigitos(item?.ruc)) || null;
       const numero = (v: any): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
-      const debitos: DebitoSefaPa[] = (Array.isArray(principais) ? principais : []).map((p: any) => {
+      const debitos: DebitoSefaPa[] = principais.map((p: any) => {
         const venc = Number(p?.dataVencimentoPersistido);
         const codImp = Number(p?.codigoImposto);
         const codSit = Number(p?.codigoSituacaoConta);
         return {
           cnpj: cnpjDe(p),
+          inscricao: ieDe(p),
           codigoImposto: p?.codigoImposto != null && Number.isFinite(codImp) ? codImp : null,
           conta: String(p?.conta ?? "").trim(),
           cda: String(p?.cda ?? "").trim() || null,
@@ -310,11 +353,13 @@ export async function consultarObrigacoesSefaPa(cert: { privateKeyPem: string; c
       return {
         login,
         cnpjsVinculados: cnpjs,
+        cpfsVinculados: cpfsLidos,
+        erroCpf,
         extratoFiscal,
         procedimentos,
-        acessorias: (Array.isArray(acessorias) ? acessorias : []).map((a: any) => ({
+        acessorias: acessorias.map((a: any) => ({
           cnpj: cnpjDe(a),
-          inscricao: soDigitos(a?.inscricao) || null,
+          inscricao: ieDe(a),
           codigo: String(a?.codigo ?? "").trim(),
           nome: String(a?.nome ?? "").trim(),
           competencia: competenciaDe(a),

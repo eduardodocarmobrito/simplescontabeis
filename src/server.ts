@@ -17066,8 +17066,11 @@ function efdSefaAvisoPausa(): string {
   const hora = new Date(efdSefaPausadoAte).toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" });
   return `A SEFA está temporariamente sem responder às consultas automáticas — nova tentativa às ${hora}.`;
 }
-// Empresas PJ do Pará com Inscrição Estadual. "obrigada" = regime normal (quem entrega EFD ICMS/IPI);
-// as demais entram num rodízio semanal, só pra pegar quem a SEFA passou a cobrar sem a gente saber.
+// Empresas do Pará com Inscrição Estadual — PJ (CNPJ) e pessoa física (CPF: produtor rural, uma IE por
+// fazenda). Produtor rural entra mesmo sem IE no cadastro: dívida ativa, IPVA e ITCD saem pelo CPF.
+// "obrigada" = regime normal (quem entrega EFD ICMS/IPI); as demais entram num rodízio semanal, só pra
+// pegar quem a SEFA passou a cobrar sem a gente saber.
+const efdSefaBaseDoc = (doc: any): string => { const d = soDigitos(doc); return d.length === 11 ? d : d.slice(0, 8); };
 function efdSefaEmpresas(escritorioId: number): any[] {
   const agoraIso = new Date().toISOString();
   return (sqlite
@@ -17077,17 +17080,18 @@ function efdSefaEmpresas(escritorioId: number): any[] {
        FROM empresas e
        LEFT JOIN nfe_busca_config c ON c.empresa_id = e.id
        LEFT JOIN efd_sefa_consultas s ON s.empresa_id = e.id
-       WHERE e.escritorio_id = ? AND e.ativo = 1 AND UPPER(TRIM(COALESCE(e.uf, ''))) = 'PA' AND TRIM(COALESCE(e.inscricao_estadual, '')) != ''
+       WHERE e.escritorio_id = ? AND e.ativo = 1 AND UPPER(TRIM(COALESCE(e.uf, ''))) = 'PA'
+         AND (TRIM(COALESCE(e.inscricao_estadual, '')) != '' OR e.regime_tributario = 'produtor_rural')
        ORDER BY e.nome`
     )
     .all(escritorioId) as any[])
-    .filter((r) => soDigitos(r.cnpj).length === 14)
+    .filter((r) => { const n = soDigitos(r.cnpj).length; return n === 14 || n === 11; })
     .map((r) => ({ ...r, temCertificado: !!(r.arquivo_path && r.validadeAte && r.validadeAte > agoraIso), obrigada: r.regime === "lucro_presumido" || r.regime === "lucro_real" }));
 }
 function efdSefaComCertificado(lista: any[], emp: any): any | null {
   if (emp.temCertificado) return emp;
-  const base = soDigitos(emp.cnpj).slice(0, 8);
-  return lista.find((e) => e.temCertificado && soDigitos(e.cnpj).slice(0, 8) === base) || null;
+  const base = efdSefaBaseDoc(emp.cnpj);
+  return lista.find((e) => e.temCertificado && efdSefaBaseDoc(e.cnpj) === base) || null;
 }
 // Grava a foto de cada estabelecimento que o login enxergou (um certificado da matriz cobre as filiais).
 // ---------- Extrato Fiscal da SEFA-PA (NF-e/NFC-e × DIMP × PGDAS) — ver ExtratoFiscalSefaPa ----------
@@ -17158,7 +17162,7 @@ sqlite.exec(`
     consultado_em TEXT NOT NULL
   );
 `);
-function sefaProcedimentosGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, porCnpj: Map<string, number>): void {
+function sefaProcedimentosGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, empresaDaIe: (doc: string, ie: string) => number | undefined): void {
   const up = sqlite.prepare(
     `INSERT INTO sefa_procedimentos (empresa_id, escritorio_id, inscricao_estadual, autorreg_andamento, autorreg_concluidos, processos_json, ainf_pendentes, ainf_valor, ainfs_json, consultado_em)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
@@ -17168,7 +17172,7 @@ function sefaProcedimentosGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa,
   );
   for (const pr of r.procedimentos || []) {
     if (pr.erro) { console.error(`[EFD SEFA] autorregularização/AINF da IE ${pr.inscricao} não lidos: ${pr.erro}`); continue; }
-    const empresaId = porCnpj.get(pr.cnpj);
+    const empresaId = empresaDaIe(pr.cnpj, pr.inscricao);
     if (!empresaId) continue;
     up.run(empresaId, escritorioId, pr.inscricao, pr.autorregEmAndamento, pr.autorregConcluidos, JSON.stringify(pr.processos).slice(0, 60000), pr.ainfPendentes, pr.ainfValor, JSON.stringify(pr.ainfs).slice(0, 60000));
   }
@@ -17382,7 +17386,25 @@ app.get("/api/sefa-extrato/:empresaId/:ano/pdf", blockCliente, requirePermissao(
 });
 function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadrao: string): Set<number> {
   const porCnpj = new Map<string, number>();
-  for (const e of sqlite.prepare(`SELECT id, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[]) porCnpj.set(soDigitos(e.cnpj), e.id);
+  // Pessoa física: o mesmo CPF pode ter vários cadastros (um por fazenda/IE, mais o "geral" sem IE).
+  const porCpf = new Map<string, { id: number; ie: string }[]>();
+  for (const e of sqlite.prepare(`SELECT id, cnpj, inscricao_estadual as ie FROM empresas WHERE escritorio_id = ? AND ativo = 1 ORDER BY id`).all(escritorioId) as any[]) {
+    const doc = soDigitos(e.cnpj);
+    if (doc.length === 11) porCpf.set(doc, [...(porCpf.get(doc) || []), { id: e.id, ie: soDigitos(e.ie) }]);
+    else porCnpj.set(doc, e.id);
+  }
+  // Dono de um item: CNPJ → a empresa daquele CNPJ; CPF → a fazenda com a mesma IE e, não havendo (IPVA,
+  // dívida ativa sem IE, IE que não está cadastrada aqui), o cadastro "geral" da pessoa (o sem IE, ou o 1º).
+  const empresaDaIe = (doc: string, ie: string | null | undefined): number | undefined => {
+    if (doc.length !== 11) return porCnpj.get(doc);
+    const i = soDigitos(ie);
+    return i ? (porCpf.get(doc) || []).find((e) => e.ie === i)?.id : undefined;
+  };
+  const empresaDe = (doc: string, ie: string | null | undefined): number | undefined => {
+    if (doc.length !== 11) return porCnpj.get(doc);
+    const lista = porCpf.get(doc) || [];
+    return empresaDaIe(doc, ie) ?? (lista.find((e) => !e.ie) || lista[0])?.id;
+  };
   const del = sqlite.prepare(`DELETE FROM efd_omissos WHERE escritorio_id = ? AND empresa_id = ?`);
   const ins = sqlite.prepare(`INSERT OR IGNORE INTO efd_omissos (escritorio_id, empresa_id, obrigacao, competencia, inscricao_estadual) VALUES (?, ?, ?, ?, ?)`);
   const delDeb = sqlite.prepare(`DELETE FROM sefa_debitos WHERE escritorio_id = ? AND empresa_id = ?`);
@@ -17401,15 +17423,16 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadra
   const cobertas = new Set<number>();
   sqlite.exec("BEGIN");
   try {
-    for (const cnpj of r.cnpjsVinculados) {
-      const empresaId = porCnpj.get(cnpj);
-      if (!empresaId) continue;
-      const itens = r.acessorias.filter((a) => a.cnpj === cnpj);
+    const alvos = new Set<number>();
+    for (const cnpj of r.cnpjsVinculados) { const id = porCnpj.get(cnpj); if (id) alvos.add(id); }
+    for (const cpf of r.cpfsVinculados || []) for (const e of porCpf.get(cpf) || []) alvos.add(e.id);
+    for (const empresaId of alvos) {
+      const itens = r.acessorias.filter((a) => empresaDe(a.cnpj, a.inscricao) === empresaId);
       const efd = itens.filter((a) => /EFD/i.test(a.nome) && a.competencia);
-      const deb = debitos.filter((d) => d.cnpj === cnpj);
+      const deb = debitos.filter((d) => empresaDe(d.cnpj, d.inscricao) === empresaId);
       del.run(escritorioId, empresaId);
       delDeb.run(escritorioId, empresaId);
-      for (const d of deb) insDeb.run(escritorioId, empresaId, cnpj, d.codigoImposto, d.conta, d.cda, d.documento, d.placa, d.competencia, d.vencimento, d.codigoSituacao, d.situacaoPortal, d.valorOriginal, d.valorAtualizado, d.execucao ? 1 : 0, d.judicial ? 1 : 0, d.protestado ? 1 : 0);
+      for (const d of deb) insDeb.run(escritorioId, empresaId, d.cnpj, d.codigoImposto, d.conta, d.cda, d.documento, d.placa, d.competencia, d.vencimento, d.codigoSituacao, d.situacaoPortal, d.valorOriginal, d.valorAtualizado, d.execucao ? 1 : 0, d.judicial ? 1 : 0, d.protestado ? 1 : 0);
       for (const a of efd) ins.run(escritorioId, empresaId, [a.codigo, a.nome.toUpperCase()].filter(Boolean).join("-"), a.competencia, a.inscricao);
       const porOrigem = new Map<string, number>();
       for (const a of itens) {
@@ -17425,14 +17448,16 @@ function efdSefaGravar(escritorioId: number, r: sefaPa.ConsultaSefaPa, cnpjPadra
     throw e;
   }
   try { sefaExtratoGravar(escritorioId, r, porCnpj); } catch (e: any) { console.error("[EFD SEFA] gravação do extrato fiscal falhou:", e.message); }
-  try { sefaProcedimentosGravar(escritorioId, r, porCnpj); } catch (e: any) { console.error("[EFD SEFA] gravação de autorregularização/AINF falhou:", e.message); }
+  if (r.erroCpf) console.error(`[EFD SEFA] consulta por CPF não lida — ${r.erroCpf}`);
+  try { sefaProcedimentosGravar(escritorioId, r, empresaDaIe); } catch (e: any) { console.error("[EFD SEFA] gravação de autorregularização/AINF falhou:", e.message); }
   return cobertas;
 }
 async function efdSefaConsultarEmpresa(escritorioId: number, emp: any): Promise<Set<number>> {
   efdSefaUltimoLoginEm = Date.now();
   try {
-    const cobertas = efdSefaGravar(escritorioId, await sefaPa.consultarObrigacoesSefaPa(nfeCarregarCertificado(emp)), soDigitos(emp.cnpj));
-    if (!cobertas.has(emp.id)) throw new Error("O certificado guardado não enxerga o CNPJ desta empresa na SEFA-PA (sem vínculo no portal).");
+    const r = await sefaPa.consultarObrigacoesSefaPa(nfeCarregarCertificado(emp));
+    const cobertas = efdSefaGravar(escritorioId, r, soDigitos(emp.cnpj));
+    if (!cobertas.has(emp.id)) throw new Error(r.erroCpf ? `A SEFA-PA não devolveu a consulta por CPF (${r.erroCpf}).` : "O certificado guardado não enxerga o CNPJ/CPF desta empresa na SEFA-PA (sem vínculo no portal).");
     return cobertas;
   } catch (e: any) {
     if (e instanceof sefaPa.SefaPaIndisponivel) {
@@ -17532,11 +17557,11 @@ app.post("/api/efd-omisso/empresa/:id/consultar", blockCliente, requirePermissao
   if (Date.now() < efdSefaPausadoAte) return res.status(409).json({ error: efdSefaAvisoPausa() });
   const listaSefa = efdSefaEmpresas(user.escritorioId);
   const cadastrada = listaSefa.find((e) => e.id === empresaId);
-  if (!cadastrada) return res.status(400).json({ error: "Esta empresa não tem CNPJ e Inscrição Estadual do Pará no cadastro." });
+  if (!cadastrada) return res.status(400).json({ error: "Esta empresa não tem CNPJ/CPF e Inscrição Estadual do Pará no cadastro (produtor rural entra só com o CPF e a UF PA)." });
   // Filial sem certificado próprio entra pelo certificado de outro estabelecimento do mesmo CNPJ base
   // (é ele que já a cobre na rodada automática) — antes o botão dava erro justamente nessas.
   const emp = efdSefaComCertificado(listaSefa, cadastrada);
-  if (!emp) return res.status(400).json({ error: "Nem esta empresa nem outro estabelecimento do mesmo CNPJ base tem certificado digital válido guardado (Busca de XML) — sem ele não dá pra entrar na SEFA." });
+  if (!emp) return res.status(400).json({ error: "Nem esta empresa nem outro estabelecimento do mesmo CNPJ base (ou outro cadastro do mesmo CPF) tem certificado digital válido guardado (Busca de XML) — sem ele não dá pra entrar na SEFA." });
   const espera = efdSefaUltimoLoginEm + 60_000 - Date.now();
   if (espera > 0) return res.status(429).json({ error: `Aguarde ${Math.ceil(espera / 1000)}s antes de consultar outra empresa — a SEFA bloqueia consultas seguidas.` });
   try {
