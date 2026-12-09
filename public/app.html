@@ -18283,6 +18283,12 @@ async function renderFinEmpresaScoped(tab){
 }
 let FIN_RECEBER_EMPRESA_FILTRO = { dataDe:'', dataAte:'', busca:'' };
 let FIN_PAGAR_EMPRESA_FILTRO = { dataDe:'', dataAte:'', busca:'' };
+// Célula "Inadimplente" de Honorários por empresa: caixa de marcar (quem pode editar) + etiqueta vermelha.
+function honInadCelHtml(h, podeEditar){
+  const tag = h.inadimplente ? '<span class="tag" style="background:rgba(255,59,48,.12); color:var(--debit); font-weight:600;">Inadimplente</span>' : '';
+  if(!podeEditar) return tag || '<span class="mut">—</span>';
+  return `<label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; white-space:nowrap;"><input type="checkbox" class="honInadChk" ${h.inadimplente?'checked':''} title="Marcar como cliente que não paga">${tag}</label>`;
+}
 async function renderHonorarios(){
   const podeEditar = can('financeiro','editar');
   const { items } = await api('/financeiro/honorarios');
@@ -18296,7 +18302,7 @@ async function renderHonorarios(){
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
-        <thead><tr><th>Empresa</th><th>Valor mensal</th><th>Vencimento (dia)</th><th>Ativo</th><th></th></tr></thead>
+        <thead><tr><th>Empresa</th><th>Valor mensal</th><th>Vencimento (dia)</th><th>Ativo</th><th title="Marque o cliente que não paga">Inadimplente</th><th></th></tr></thead>
         <tbody id="honBody"></tbody>
       </table>
     </div>
@@ -18304,16 +18310,17 @@ async function renderHonorarios(){
   const linhas = [...items.map(h=>({...h, nome:h.empresaNome})), ...semHonorario.map(e=>({empresa_id:e.id, nome:e.nome, valor:0, dia_vencimento:10, ativo:0, observacao:''}))];
   // Texto pesquisável de cada linha: nome, valor (com e sem formatação), dia e situação — sem diferenciar
   // maiúsculas, minúsculas e acentos.
-  const chaveBusca = h => normalizaTxt(`${h.nome} ${fmtMoney(h.valor)} ${Number(h.valor||0).toFixed(2).replace('.',',')} dia ${h.dia_vencimento} ${h.ativo?'ativo':'sem cobranca'}${h.vinculoNfse?' nfs-e automatica':''}`);
+  const chaveBusca = h => normalizaTxt(`${h.nome} ${fmtMoney(h.valor)} ${Number(h.valor||0).toFixed(2).replace('.',',')} dia ${h.dia_vencimento} ${h.ativo?'ativo':'sem cobranca'}${h.vinculoNfse?' nfs-e automatica':''}${h.inadimplente?' inadimplente':''}`);
   document.getElementById('honBody').innerHTML = linhas.length? linhas.map(h=>`
     <tr data-empresa="${h.empresa_id}" data-busca="${esc(chaveBusca(h))}">
       <td>${esc(h.nome)}${h.vinculoNfse?' <span class="tag muted" style="font-size:10px;" title="Mesmo valor do serviço de honorários contábeis da emissão automática da NFS-e — mudou aqui, muda lá (e vice-versa)">🔗 NFS-e automática</span>':''}</td>
       <td>${fmtMoney(h.valor)}</td>
       <td>Dia ${h.dia_vencimento}</td>
       <td><span class="tag ${h.ativo?'ok':'muted'}">${h.ativo?'Ativo':'Sem cobrança'}</span></td>
+      <td class="honInadCel">${honInadCelHtml(h, podeEditar)}</td>
       <td style="text-align:right;">${podeEditar?`<button class="btn small" data-act="edit">Configurar</button>`:''}</td>
     </tr>
-  `).join('') : `<tr><td colspan="5"><div class="empty-state">Nenhuma empresa cadastrada.</div></td></tr>`;
+  `).join('') : `<tr><td colspan="6"><div class="empty-state">Nenhuma empresa cadastrada.</div></td></tr>`;
   const filtrar = ()=>{
     const termos = normalizaTxt(document.getElementById('honBusca').value).split(/\s+/).filter(Boolean);
     let visiveis = 0;
@@ -18325,6 +18332,20 @@ async function renderHonorarios(){
   };
   document.getElementById('honBusca').addEventListener('input', filtrar);
   filtrar();
+  if(podeEditar) document.getElementById('honBody').addEventListener('change', async ev=>{
+    const chk = ev.target.closest('.honInadChk'); if(!chk) return;
+    const tr = chk.closest('tr'), h = linhas.find(x=>x.empresa_id===Number(tr.dataset.empresa));
+    const marca = chk.checked;
+    chk.disabled = true;
+    try{
+      await api('/financeiro/honorarios/'+h.empresa_id+'/inadimplente', { method:'PUT', body:{ inadimplente: marca } });
+      h.inadimplente = marca ? 1 : 0;
+      tr.dataset.busca = chaveBusca(h);
+      toast(marca?`${h.nome} marcada como inadimplente.`:`Marca de inadimplente retirada de ${h.nome}.`,'ok');
+    }catch(e){ toast(e.message,'err'); }
+    tr.querySelector('.honInadCel').innerHTML = honInadCelHtml(h, podeEditar);
+    filtrar();
+  });
   if(podeEditar) box.querySelectorAll('[data-act="edit"]').forEach(b=>b.addEventListener('click', e=>{
     const empresaId = Number(e.target.closest('tr').dataset.empresa);
     const h = linhas.find(x=>x.empresa_id===empresaId);

@@ -27621,6 +27621,24 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'honorarios_da
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('honorarios_da_nfse_20261208')`);
 }
 // ---------- Financeiro (honorários) ----------
+// Marca de INADIMPLENTE por cliente (Honorários por empresa): sinal manual do escritório pra quem não paga.
+// É só uma marcação — não muda cobrança, boleto nem lançamento.
+if (!(sqlite.prepare(`PRAGMA table_info(honorarios)`).all() as any[]).some((c) => c.name === "inadimplente")) {
+  sqlite.exec(`ALTER TABLE honorarios ADD COLUMN inadimplente INTEGER NOT NULL DEFAULT 0`);
+}
+app.put("/api/financeiro/honorarios/:empresaId/inadimplente", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const empresaId = Number(req.params.empresaId);
+  if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const marca = req.body?.inadimplente ? 1 : 0;
+  // Empresa ainda sem honorário configurado: cria a linha zerada e sem cobrança, só pra guardar a marca.
+  sqlite
+    .prepare(
+      `INSERT INTO honorarios (empresa_id, valor, dia_vencimento, ativo, inadimplente, updated_at) VALUES (?, 0, 10, 0, ?, datetime('now'))
+       ON CONFLICT(empresa_id) DO UPDATE SET inadimplente=excluded.inadimplente, updated_at=datetime('now')`
+    )
+    .run(empresaId, marca);
+  res.json({ ok: true, inadimplente: !!marca });
+});
 app.get("/api/financeiro/honorarios", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const user = (req as any).user;
   let rows = sqlite
