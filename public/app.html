@@ -16090,6 +16090,47 @@ function contaSelectHtml(id, contas, contaIdAtual){
     ${contas.map(c=>`<option value="${c.id}" ${c.id===contaIdAtual?'selected':''}>${esc(c.nome)} (${TIPO_LABEL[c.tipo]||c.tipo})</option>`).join('')}
   </select>`;
 }
+// Saldo de cada conta destrinchado por ano e mês a mês: saldo inicial do mês, entradas, saídas e saldo final.
+// O final do último mês é o "Saldo atual" da tabela de cima.
+async function finSaldoMensalRender(basePath, contas){
+  const alvo = document.getElementById('finSaldoMensalBox');
+  if(!alvo || !contas.length) return;
+  const MESES = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+  const dados = await Promise.all(contas.map(c=>api(`${basePath}/contas/${c.id}/saldo-mensal`).catch(()=>null)));
+  if(!document.body.contains(alvo)) return;
+  const cor = v => v<0 ? 'color:var(--debit);' : '';
+  alvo.innerHTML = dados.map((d,i)=>{
+    if(!d) return '';
+    const anos = [...new Set(d.meses.map(m=>m.mes.slice(0,4)))];
+    const corpo = anos.map(ano=>{
+      const ms = d.meses.filter(m=>m.mes.startsWith(ano));
+      const ent = ms.reduce((s,m)=>s+m.entradas,0), sai = ms.reduce((s,m)=>s+m.saidas,0);
+      return `
+        <tr style="background:var(--surface-2, rgba(0,0,0,.04));"><td colspan="5" style="font-weight:700;">${ano}</td></tr>
+        ${ms.map(m=>`<tr>
+          <td style="white-space:nowrap;">${m.mes.slice(5)}/${ano} · ${MESES[Number(m.mes.slice(5))-1]}</td>
+          <td style="text-align:right; white-space:nowrap; ${cor(m.saldoInicial)}">${fmtMoney(m.saldoInicial)}</td>
+          <td style="text-align:right; white-space:nowrap; color:var(--credit, #1a7f4b);">${m.entradas?fmtMoney(m.entradas):'—'}</td>
+          <td style="text-align:right; white-space:nowrap; color:var(--debit);">${m.saidas?fmtMoney(m.saidas):'—'}</td>
+          <td style="text-align:right; white-space:nowrap; font-weight:600; ${cor(m.saldoFinal)}">${fmtMoney(m.saldoFinal)}</td>
+        </tr>`).join('')}
+        <tr style="font-weight:600;">
+          <td>Total de ${ano}</td>
+          <td style="text-align:right; white-space:nowrap; ${cor(ms[0].saldoInicial)}">${fmtMoney(ms[0].saldoInicial)}</td>
+          <td style="text-align:right; white-space:nowrap;">${fmtMoney(ent)}</td>
+          <td style="text-align:right; white-space:nowrap;">${fmtMoney(sai)}</td>
+          <td style="text-align:right; white-space:nowrap; ${cor(ms[ms.length-1].saldoFinal)}">${fmtMoney(ms[ms.length-1].saldoFinal)}</td>
+        </tr>`;
+    }).join('');
+    return `<div class="card" style="margin-top:14px;">
+      <div style="font-weight:600; font-size:13px; margin-bottom:4px;">📅 Saldo mês a mês — ${esc(contas[i].nome)}</div>
+      <div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:10px;">Saldo inicial do mês + entradas − saídas = saldo final. Cada movimento entra no mês em que foi recebido ou pago; o saldo final do último mês é o saldo atual da conta.</div>
+      ${d.meses.length? `<div style="overflow-x:auto;"><table class="data-table">
+        <thead><tr><th>Mês</th><th style="text-align:right;">Saldo inicial</th><th style="text-align:right;">Entradas</th><th style="text-align:right;">Saídas</th><th style="text-align:right;">Saldo final</th></tr></thead>
+        <tbody>${corpo}</tbody></table></div>` : `<div class="empty-state">Nenhuma movimentação baixada nesta conta ainda.</div>`}
+    </div>`;
+  }).join('');
+}
 async function finRenderContas(basePath, containerId, podeEditar){
   const items = await finContasCache(basePath);
   let transferencias = [];
@@ -16125,6 +16166,7 @@ async function finRenderContas(basePath, containerId, podeEditar){
         </tbody>
       </table>
     </div>
+    <div id="finSaldoMensalBox"></div>
     <div class="card" style="margin-top:14px;">
       <div style="font-weight:600; font-size:13px; margin-bottom:4px;">🔁 Transferências entre contas</div>
       <div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:10px;">Dinheiro movido entre as próprias contas (ex.: banco → caixa) — debita a origem e credita o destino automaticamente, sem entrar em A Receber/A Pagar.</div>
@@ -16152,6 +16194,7 @@ async function finRenderContas(basePath, containerId, podeEditar){
   box.querySelectorAll('[data-act="conciliar"]').forEach(b=>b.addEventListener('click', ()=>{
     finOfxConciliacao(items.find(c=>c.id===Number(b.dataset.id)));
   }));
+  finSaldoMensalRender(basePath, items);
   const recarregar = ()=>finRenderContas(basePath, containerId, podeEditar);
   if(!podeEditar) return;
   document.getElementById('btnNovaConta').addEventListener('click', ()=>finContaModal(basePath, null, recarregar));

@@ -24340,6 +24340,51 @@ function financeiroContasComSaldo(empresaId: number): any[] {
     )
     .all(empresaId) as any[];
 }
+// Saldo da conta MÊS A MÊS: as mesmas movimentações do saldo atual, cada uma no mês em que o dinheiro entrou
+// ou saiu (data da baixa; sem ela, o vencimento). O saldo inicial do primeiro mês é o da conta; o de cada mês
+// seguinte é o final do anterior — o final do último mês fecha com o "Saldo atual". Mês sem movimento no meio
+// do período aparece com entradas/saídas zeradas, pra sequência não ter buraco.
+function financeiroContaSaldoMensal(empresaId: number, contaId: number): { conta: any; meses: any[] } | null {
+  const conta = sqlite.prepare(`SELECT id, nome, saldo_inicial as saldoInicial FROM financeiro_contas WHERE id = ? AND empresa_id = ?`).get(contaId, empresaId) as any;
+  if (!conta) return null;
+  const movs = sqlite
+    .prepare(
+      `SELECT mes, SUM(entrada) as entradas, SUM(saida) as saidas FROM (
+         SELECT substr(COALESCE(data_recebimento, vencimento), 1, 7) as mes, valor as entrada, 0 as saida FROM financeiro_receber WHERE conta_id = ?1 AND status = 'pago'
+         UNION ALL SELECT substr(COALESCE(data_pagamento, vencimento), 1, 7), 0, valor FROM financeiro_pagar WHERE conta_id = ?1 AND status = 'pago'
+         UNION ALL SELECT substr(data, 1, 7), valor_original, 0 FROM financeiro_adiantamentos WHERE conta_id = ?1 AND tipo = 'cliente'
+         UNION ALL SELECT substr(data, 1, 7), 0, valor_original FROM financeiro_adiantamentos WHERE conta_id = ?1 AND tipo = 'fornecedor'
+         UNION ALL SELECT substr(data, 1, 7), valor, 0 FROM financeiro_transferencias WHERE conta_destino_id = ?1
+         UNION ALL SELECT substr(data, 1, 7), 0, valor FROM financeiro_transferencias WHERE conta_origem_id = ?1
+       ) GROUP BY mes`
+    )
+    .all(contaId) as any[];
+  const porMes = new Map<string, { entradas: number; saidas: number }>();
+  let semData = { entradas: 0, saidas: 0 };
+  for (const m of movs) {
+    if (/^\d{4}-\d{2}$/.test(String(m.mes || ""))) porMes.set(m.mes, { entradas: m.entradas || 0, saidas: m.saidas || 0 });
+    else semData = { entradas: semData.entradas + (m.entradas || 0), saidas: semData.saidas + (m.saidas || 0) };
+  }
+  const chaves = [...porMes.keys()].sort();
+  const meses: any[] = [];
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  // Movimento sem data nenhuma (não deveria existir) entra antes do primeiro mês, pra o total fechar com o saldo atual.
+  let saldo = (conta.saldoInicial || 0) + semData.entradas - semData.saidas;
+  if (chaves.length) {
+    let [ano, mes] = chaves[0].split("-").map(Number);
+    const fim = chaves[chaves.length - 1];
+    for (;;) {
+      const chave = `${ano}-${String(mes).padStart(2, "0")}`;
+      const m = porMes.get(chave) || { entradas: 0, saidas: 0 };
+      const saldoFinal = saldo + m.entradas - m.saidas;
+      meses.push({ mes: chave, saldoInicial: r2(saldo), entradas: r2(m.entradas), saidas: r2(m.saidas), saldoFinal: r2(saldoFinal) });
+      saldo = saldoFinal;
+      if (chave >= fim) break;
+      if (++mes > 12) { mes = 1; ano++; }
+    }
+  }
+  return { conta: { id: conta.id, nome: conta.nome, saldoInicial: r2(conta.saldoInicial || 0), saldoAtual: r2(saldo) }, meses };
+}
 // Relatórios do Financeiro — tudo derivado dos títulos já existentes (financeiro_pagar/receber) e do
 // saldo das contas, sem nenhum conceito novo: resumo de pendente/atrasado/baixado de cada lado,
 // saldo consolidado das contas ativas, e um fluxo de caixa PROJETADO (só títulos ainda pendentes,
@@ -24868,6 +24913,11 @@ app.get("/api/financeiro/empresas/:empresaId/relatorios/adiantamentos", blockCli
 app.get("/api/financeiro/minha-empresa/contas", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const items = financeiroContasComSaldo((req as any).user.empresaId);
   res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo })) });
+});
+app.get("/api/financeiro/minha-empresa/contas/:id/saldo-mensal", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
+  const r = financeiroContaSaldoMensal((req as any).user.empresaId, Number(req.params.id));
+  if (!r) return res.status(404).json({ error: "Conta não encontrada." });
+  res.json(r);
 });
 app.post("/api/financeiro/minha-empresa/contas", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
@@ -25959,6 +26009,13 @@ app.get("/api/financeiro/empresas/:empresaId/contas", blockCliente, requirePermi
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   const items = financeiroContasComSaldo(empresaId);
   res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo })) });
+});
+app.get("/api/financeiro/empresas/:empresaId/contas/:id/saldo-mensal", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const empresaId = Number(req.params.empresaId);
+  if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const r = financeiroContaSaldoMensal(empresaId, Number(req.params.id));
+  if (!r) return res.status(404).json({ error: "Conta não encontrada." });
+  res.json(r);
 });
 app.post("/api/financeiro/empresas/:empresaId/contas", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);
