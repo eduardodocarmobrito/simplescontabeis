@@ -25165,9 +25165,15 @@ function financeiroOfxGravarExtrato(empresaId: number, contaId: number, transaco
 }
 // Transação pendente que é a MESMA de outra já conciliada (duplicata que entrou antes desta proteção): o
 // automático não mexe nela, pra não lançar em dobro — fica pra pessoa ignorar.
+// Só vale quando a outra veio de OUTRA importação. No mesmo arquivo, cada linha é um débito de verdade: o
+// banco listou 4 pagamentos de R$ 900,00 à Safe2Pay no mesmo dia e, conciliado o primeiro, os outros 3 ficavam
+// travados aqui como se fossem repetição (achado real, 2026-12-09).
 function financeiroOfxEhDuplicataDeConciliada(t: any): boolean {
   const k = ofxChaveGemea(t);
-  return (sqlite.prepare(`SELECT data, valor, descricao FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data = ? AND id <> ? AND status = 'conciliado' AND ABS(valor - ?) < 0.005`).all(t.conta_id, t.data, t.id, t.valor) as any[]).some((o) => ofxChaveGemea(o) === k);
+  return (sqlite
+    .prepare(`SELECT data, valor, descricao FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data = ? AND id <> ? AND status = 'conciliado' AND ABS(valor - ?) < 0.005
+              AND ABS(strftime('%s', importado_em) - strftime('%s', ?)) > 60`)
+    .all(t.conta_id, t.data, t.id, t.valor, t.importado_em) as any[]).some((o) => ofxChaveGemea(o) === k);
 }
 function ofxTokens(s: string | null): string[] {
   return ofxNorm(s).split(" ").filter((w) => w.length >= 3);
@@ -25447,10 +25453,12 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
       // repete sozinho: cria o lançamento já baixado com a mesma descrição e natureza de quando o
       // usuário configurou da primeira vez. É a recorrência pedida (retirada de sócio, salário etc.
       // todo mês) sem precisar clicar "Cadastrar" de novo toda vez.
+      // Quando o mesmo texto foi ensinado de mais de um jeito, vale primeiro o que veio do "Cadastrar no
+      // Financeiro" (tem natureza) e, entre esses, o mais recente — é a última decisão da pessoa.
       const norm = ofxNorm(t.descricao);
       let aprendido = norm
         ? (sqlite
-            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND descricao_norm = ? AND tabela = ? ORDER BY hits DESC LIMIT 1`)
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND descricao_norm = ? AND tabela = ? ORDER BY (natureza_id IS NULL), atualizado_em DESC, id DESC LIMIT 1`)
             .get(empresaId, norm, tabela) as any)
         : null;
       // Sem match exato: tenta a chave ESTÁVEL (mesma descrição com nº de boleto/documento diferente).
@@ -25458,7 +25466,7 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
         const est = ofxNormEstavel(t.descricao);
         if (est)
           aprendido = sqlite
-            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND descricao_norm_estavel = ? AND tabela = ? ORDER BY hits DESC LIMIT 1`)
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND descricao_norm_estavel = ? AND tabela = ? ORDER BY (natureza_id IS NULL), atualizado_em DESC, id DESC LIMIT 1`)
             .get(empresaId, est, tabela) as any;
       }
       // Ainda nada: o mesmo tipo de lançamento com acento quebrado, nome cortado ou número diferente (chave de
@@ -25467,13 +25475,13 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
         const rec = ofxChaveRecorrencia(t.descricao);
         if (rec.length >= 8)
           aprendido = sqlite
-            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND chave_recorrencia = ? AND tabela = ? ORDER BY atualizado_em DESC, id DESC LIMIT 1`)
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND chave_recorrencia = ? AND tabela = ? ORDER BY (natureza_id IS NULL), atualizado_em DESC, id DESC LIMIT 1`)
             .get(empresaId, rec, tabela) as any;
         // Depois a recorrência com letra a mais ("SERVICOS" × "SERVIÇOS") e, por último, o FAVORECIDO: mesma
         // pessoa/empresa paga por outra operação (boleto × PIX) ou com o nome cortado.
         if (!aprendido && rec.length >= 8) {
           const todos = sqlite
-            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id, chave_recorrencia FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND tabela = ? AND chave_recorrencia IS NOT NULL ORDER BY atualizado_em DESC, id DESC`)
+            .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id, chave_recorrencia FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND tabela = ? AND chave_recorrencia IS NOT NULL ORDER BY (natureza_id IS NULL), atualizado_em DESC, id DESC`)
             .all(empresaId, tabela) as any[];
           aprendido = todos.find((a) => ofxRecorrenciaParecida(rec, a.chave_recorrencia)) || null;
           const fav = aprendido ? "" : ofxFavorecidoDaChave(rec);
