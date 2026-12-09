@@ -25102,6 +25102,21 @@ function ofxChaveConteudo(desc: string | null): string {
 function ofxChaveRecorrencia(desc: string | null): string {
   return ofxChaveConteudo(desc).replace(/\d+/g, "");
 }
+// FAVORECIDO: o nome de quem pagou/recebeu, tirado da chave de recorrência sem o tipo da operação. O banco
+// escreve a mesma pessoa de jeitos diferentes conforme a operação ("PAGAMENTO DE TÍTULOS - IB Janaina Sousa
+// Assessoria Empresa" no boleto, "PIX DEBITO PARA: JANAINA SOUSA ASSESSORIA E" no PIX) e corta o nome — pedido do
+// usuário (2026-12-09): conciliou um, os outros do mesmo favorecido conciliam junto. Só devolve nome quando a
+// descrição começa por uma operação conhecida; tarifa, pacote de serviço etc. não têm favorecido.
+const OFX_PREFIXO_OPERACAO = /^(pix(debito|credito|enviado|recebido)?(para|de)|pagamentodet{1,2}i?tulos(ib)?|pagamentodeboleto(ib)?|ted(enviada?|recebida?)?(para|de)?|transferencia(enviada|recebida)?(para|de)?|transf(para|de)|doc(para|de))/;
+function ofxFavorecidoDaChave(chaveRecorrencia: string | null): string {
+  const c = String(chaveRecorrencia || "");
+  const m = OFX_PREFIXO_OPERACAO.exec(c);
+  const nome = m ? c.slice(m[0].length) : "";
+  return nome.length >= 10 ? nome : "";
+}
+// Mesmo favorecido = nome igual, ou um é o começo do outro (o banco corta em tamanhos diferentes) — o corte só
+// vale com 15 letras ou mais em comum, pra "MARIA DA SILVA" não casar com "MARIA DA SILVA SANTOS".
+const ofxMesmoFavorecido = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 15 && (a.startsWith(b) || b.startsWith(a))));
 const ofxChaveGemea = (t: { data: string; valor: number; descricao: string | null }) => `${t.data}|${Number(t.valor).toFixed(2)}|${ofxChaveConteudo(t.descricao)}`;
 // Grava as transações de um extrato. Além do FITID repetido (mesmo arquivo importado de novo), reconhece a
 // mesma transação já importada de OUTRO formato de arquivo: mesma conta, data, valor e conteúdo. Conta por
@@ -25418,6 +25433,14 @@ function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): numb
           aprendido = sqlite
             .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND chave_recorrencia = ? AND tabela = ? ORDER BY atualizado_em DESC, id DESC LIMIT 1`)
             .get(empresaId, rec, tabela) as any;
+        // Por último, o FAVORECIDO: mesma pessoa/empresa paga por outra operação (boleto × PIX) ou com o nome cortado.
+        if (!aprendido) {
+          const fav = ofxFavorecidoDaChave(rec);
+          if (fav)
+            aprendido = (sqlite
+              .prepare(`SELECT terceiro, natureza_id, forma_pagamento_id, chave_recorrencia FROM financeiro_ofx_aprendizado WHERE empresa_id = ? AND tabela = ? AND chave_recorrencia IS NOT NULL ORDER BY atualizado_em DESC, id DESC`)
+              .all(empresaId, tabela) as any[]).find((a) => ofxMesmoFavorecido(fav, ofxFavorecidoDaChave(a.chave_recorrencia))) || null;
+        }
       }
       if (aprendido) {
         const campoData = tabela === "financeiro_pagar" ? "data_pagamento" : "data_recebimento";
