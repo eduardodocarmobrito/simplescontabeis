@@ -68,6 +68,13 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 const sqlite = new DatabaseSync(path.join(DATA_DIR, "simplescontabeis.db"));
 sqlite.exec(`PRAGMA journal_mode = WAL;`);
 sqlite.exec(`PRAGMA busy_timeout = 8000;`);
+// Busca por texto sem diferenciar maiúsculas/minúsculas nem acentos. O LIKE do SQLite só ignora a
+// caixa das letras sem acento ("aço" não achava "AÇO"), então os filtros comparam norm_txt(coluna)
+// com o termo já passado por normTxtBusca().
+function normTxtBusca(v: unknown): string {
+  return String(v ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+sqlite.function("norm_txt", { deterministic: true }, (v: unknown) => (v == null ? null : normTxtBusca(v)));
 sqlite.exec(`PRAGMA foreign_keys = ON;`);
 
 sqlite.exec(`
@@ -12907,9 +12914,9 @@ function nfeListarDocumentosQuery(
   if (busca) {
     const digits = busca.replace(/\D/g, "");
     const valorNorm = busca.replace(",", ".");
-    const likeTexto = `%${busca}%`;
+    const likeTexto = `%${normTxtBusca(busca)}%`;
     // Monta a busca como OR de vários critérios, escolhendo quais entram conforme o termo digitado.
-    const subs: string[] = [`d.emitente_nome LIKE ?`, `d.destinatario_nome LIKE ?`];
+    const subs: string[] = [`norm_txt(d.emitente_nome) LIKE ?`, `norm_txt(d.destinatario_nome) LIKE ?`];
     const p: any[] = [likeTexto, likeTexto];
     if (digits) {
       // CNPJ (por dígitos).
@@ -15204,8 +15211,8 @@ async function nfeGerarAnaliticoPdf(user: any, empresaId: number, query: any, re
   if (dataAte) { condicoes.push(`${competenciaSql("d")} <= ?`); params.push(dataAte); }
   if (busca) {
     const digits = busca.replace(/\D/g, "");
-    condicoes.push(`(d.emitente_nome LIKE ? OR d.destinatario_nome LIKE ? OR d.chave_acesso LIKE ? OR d.emitente_cnpj LIKE ? OR d.destinatario_cnpj LIKE ?)`);
-    const likeTexto = `%${busca}%`;
+    condicoes.push(`(norm_txt(d.emitente_nome) LIKE ? OR norm_txt(d.destinatario_nome) LIKE ? OR d.chave_acesso LIKE ? OR d.emitente_cnpj LIKE ? OR d.destinatario_cnpj LIKE ?)`);
+    const likeTexto = `%${normTxtBusca(busca)}%`;
     const likeDigits = `%${digits || busca}%`;
     params.push(likeTexto, likeTexto, likeTexto, likeDigits, likeDigits);
   }
@@ -23718,8 +23725,8 @@ app.get("/api/nfse/agendamento/empresas-disponiveis", blockCliente, requirePermi
   let sql = `SELECT id, nome, cnpj, inscricao_estadual as inscricaoEstadual FROM empresas WHERE ativo = 1 AND escritorio_id = ? AND id NOT IN (SELECT empresa_id FROM nfse_agendamento_empresas)`;
   const params: any[] = [(req as any).user.escritorioId];
   if (termo) {
-    sql += ` AND nome LIKE ?`;
-    params.push(`%${termo}%`);
+    sql += ` AND norm_txt(nome) LIKE ?`;
+    params.push(`%${normTxtBusca(termo)}%`);
   }
   sql += ` ORDER BY nome LIMIT 200`;
   res.json({ items: sqlite.prepare(sql).all(...params) });
@@ -24380,7 +24387,7 @@ function cadastrosListar(empresaId: number, tipo?: string | null, busca?: string
   let sql = `SELECT id, tipo, nome, documento, email, telefone, observacao, origem, criado_em as criadoEm FROM financeiro_cadastros WHERE empresa_id=? AND ativo=1`;
   const p: any[] = [empresaId];
   if (tipo && CADASTRO_TIPOS.includes(tipo)) { sql += ` AND (','||tipo||',') LIKE ?`; p.push(`%,${tipo},%`); }
-  if (busca) { sql += ` AND (nome LIKE ? OR documento LIKE ?)`; const like = `%${busca}%`; p.push(like, like.replace(/\D/g, "") ? `%${busca.replace(/\D/g, "")}%` : like); }
+  if (busca) { sql += ` AND (norm_txt(nome) LIKE ? OR documento LIKE ?)`; const like = `%${normTxtBusca(busca)}%`; p.push(like, like.replace(/\D/g, "") ? `%${busca.replace(/\D/g, "")}%` : like); }
   sql += ` ORDER BY nome COLLATE NOCASE`;
   return sqlite.prepare(sql).all(...p);
 }
