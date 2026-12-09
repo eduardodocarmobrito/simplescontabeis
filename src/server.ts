@@ -25190,28 +25190,37 @@ function ofxFavorecidoDaChave(chaveRecorrencia: string | null): string {
 // Mesmo favorecido = nome igual, ou um é o começo do outro (o banco corta em tamanhos diferentes) — o corte só
 // vale com 15 letras ou mais em comum, pra "MARIA DA SILVA" não casar com "MARIA DA SILVA SANTOS".
 const ofxMesmoFavorecido = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 15 && (a.startsWith(b) || b.startsWith(a))));
-const ofxChaveGemea = (t: { data: string; valor: number; descricao: string | null }) => `${t.data}|${Number(t.valor).toFixed(2)}|${ofxChaveConteudo(t.descricao)}`;
+// Na comparação de "mesma transação" saem também as vogais e o C: são as letras que levam acento/cedilha, e o
+// mesmo lançamento vem como "CRÉDITO TÍTULOS COBRANÇA" num arquivo e "CREDITO TITULOS COBRANCA" no outro — o
+// boleto de 02/03/2026 entrou duas vezes por isso (achado real, 2026-12-09). Data, valor, números e consoantes
+// continuam tendo que bater.
+const ofxChaveGemea = (t: { data: string; valor: number; descricao: string | null }) => `${t.data}|${Number(t.valor).toFixed(2)}|${ofxChaveConteudo(t.descricao).replace(/[aeiouc]/g, "")}`;
 // Grava as transações de um extrato. Além do FITID repetido (mesmo arquivo importado de novo), reconhece a
 // mesma transação já importada de OUTRO formato de arquivo: mesma conta, data, valor e conteúdo. Conta por
 // quantidade — dois lançamentos realmente iguais no mesmo dia continuam sendo dois.
-function financeiroOfxGravarExtrato(empresaId: number, contaId: number, transacoes: ofx.OfxTransacao[]): { novasIds: number[] } {
+function financeiroOfxGravarExtrato(empresaId: number, contaId: number, transacoes: ofx.OfxTransacao[]): { novasIds: number[]; soNoSistema: any[] } {
   const novasIds: number[] = [];
-  if (!transacoes.length) return { novasIds };
+  if (!transacoes.length) return { novasIds, soNoSistema: [] };
   const datas = transacoes.map((t) => t.data).sort();
   const noArquivo = new Set(transacoes.map((t) => t.fitid));
-  const existentes = sqlite.prepare(`SELECT fitid, data, valor, descricao FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data BETWEEN ? AND ?`).all(contaId, datas[0], datas[datas.length - 1]) as any[];
+  const existentes = sqlite.prepare(`SELECT id, fitid, data, valor, descricao, status FROM financeiro_ofx_transacoes WHERE conta_id = ? AND data BETWEEN ? AND ?`).all(contaId, datas[0], datas[datas.length - 1]) as any[];
   const jaTem = new Set(existentes.map((e) => e.fitid));
-  const deOutroArquivo = new Map<string, number>();
-  for (const e of existentes) if (!noArquivo.has(e.fitid)) { const k = ofxChaveGemea(e); deOutroArquivo.set(k, (deOutroArquivo.get(k) || 0) + 1); }
+  const deOutroArquivo = new Map<string, any[]>();
+  for (const e of existentes) if (!noArquivo.has(e.fitid)) { const k = ofxChaveGemea(e); (deOutroArquivo.get(k) || deOutroArquivo.set(k, []).get(k)!).push(e); }
   const insert = sqlite.prepare(`INSERT OR IGNORE INTO financeiro_ofx_transacoes (empresa_id, conta_id, fitid, data, valor, descricao, tipo_ofx) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   for (const t of transacoes) {
     if (jaTem.has(t.fitid)) continue;
-    const k = ofxChaveGemea(t), sobra = deOutroArquivo.get(k) || 0;
-    if (sobra > 0) { deOutroArquivo.set(k, sobra - 1); continue; } // já veio de outro arquivo
+    const sobra = deOutroArquivo.get(ofxChaveGemea(t));
+    if (sobra?.length) { sobra.shift(); continue; } // já veio de outro arquivo
     const r = insert.run(empresaId, contaId, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
     if (r.changes > 0) novasIds.push(Number(r.lastInsertRowid));
   }
-  return { novasIds };
+  // O que sobrou está no sistema, dentro do período do arquivo, mas o arquivo não traz: repetição antiga ou
+  // lançamento que o banco não tem. Não apaga nada sozinho — só devolve pra tela avisar.
+  const soNoSistema = [...deOutroArquivo.values()].flat()
+    .sort((a, b) => String(a.data).localeCompare(String(b.data)) || a.id - b.id)
+    .map((e) => ({ id: e.id, data: e.data, valor: e.valor, descricao: e.descricao, status: e.status }));
+  return { novasIds, soNoSistema };
 }
 // Transação pendente que é a MESMA de outra já conciliada (duplicata que entrou antes desta proteção): o
 // automático não mexe nela, pra não lançar em dobro — fica pra pessoa ignorar.
@@ -25580,11 +25589,11 @@ app.post("/api/financeiro/minha-empresa/contas/:contaId/ofx/importar", requireCl
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
   if (!extrato.transacoes.length) return res.status(400).json({ error: "Não encontrei nenhuma transação nesse arquivo — confira se é mesmo um .ofx exportado do banco." });
-  const { novasIds } = financeiroOfxGravarExtrato(user.empresaId, contaId, extrato.transacoes);
+  const { novasIds, soNoSistema } = financeiroOfxGravarExtrato(user.empresaId, contaId, extrato.transacoes);
   const novas = novasIds.length;
   const conciliadasAuto = financeiroOfxAutoConciliar(user.empresaId, novasIds);
   const conciliadasAntigas = financeiroOfxReaplicarAprendizado(user.empresaId);
-  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto });
+  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto, soNoSistema, saldoBanco: extrato.saldoBanco, saldoBancoData: extrato.saldoBancoData });
 });
 app.get("/api/financeiro/minha-empresa/contas/:contaId/ofx", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
@@ -25705,12 +25714,12 @@ app.post("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx/importar", blo
     return res.status(400).json({ error: `Não consegui ler o OFX: ${e.message}` });
   }
   if (!extrato.transacoes.length) return res.status(400).json({ error: "Não encontrei nenhuma transação nesse arquivo — confira se é mesmo um .ofx exportado do banco." });
-  const { novasIds } = financeiroOfxGravarExtrato(empresaId, contaId, extrato.transacoes);
+  const { novasIds, soNoSistema } = financeiroOfxGravarExtrato(empresaId, contaId, extrato.transacoes);
   const novas = novasIds.length;
   const conciliadasAuto = financeiroOfxAutoConciliar(empresaId, novasIds);
   // Reavalia também o que já estava pendente de importações anteriores (título emitido depois, regra nova).
   const conciliadasAntigas = financeiroOfxReaplicarAprendizado(empresaId);
-  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto });
+  res.json({ ok: true, total: extrato.transacoes.length, novas, duplicadas: extrato.transacoes.length - novas, conciliadasAuto, conciliadasAntigas, pendentes: novas - conciliadasAuto, soNoSistema, saldoBanco: extrato.saldoBanco, saldoBancoData: extrato.saldoBancoData });
 });
 app.get("/api/financeiro/empresas/:empresaId/contas/:contaId/ofx", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const user = (req as any).user;

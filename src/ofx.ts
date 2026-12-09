@@ -15,6 +15,8 @@ export interface OfxExtrato {
   contaBanco: string | null;
   dataInicio: string | null;
   dataFim: string | null;
+  saldoBanco: number | null; // saldo que o próprio banco informa no fim do arquivo (LEDGERBAL), quando vem
+  saldoBancoData: string | null;
 }
 
 function extrairTag(bloco: string, tag: string): string | null {
@@ -46,6 +48,12 @@ export function decodificarEntidades(s: string): string {
     .replace(/&#(\d{1,7});/g, (_, d) => String.fromCodePoint(Number(d)))
     .replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&apos;/gi, "'");
 }
+function saldoDoBanco(conteudo: string): { saldoBanco: number | null; saldoBancoData: string | null } {
+  const bloco = /<LEDGERBAL>[\s\S]*?(<\/LEDGERBAL>|<AVAILBAL>|<\/STMTRS>|$)/i.exec(conteudo)?.[0] || "";
+  const bruto = extrairTag(bloco, "BALAMT");
+  const v = bruto == null ? NaN : Number(bruto.replace(",", "."));
+  return { saldoBanco: Number.isFinite(v) ? v : null, saldoBancoData: parseDataOfx(extrairTag(bloco, "DTASOF")) };
+}
 export function parseOfx(conteudo: string): OfxExtrato {
   const blocos = conteudo.match(/<STMTTRN>[\s\S]*?<\/STMTTRN>/gi) || [];
   const transacoes: OfxTransacao[] = [];
@@ -71,5 +79,6 @@ export function parseOfx(conteudo: string): OfxExtrato {
     contaBanco: extrairTag(conteudo, "ACCTID"),
     dataInicio: parseDataOfx(extrairTag(conteudo, "DTSTART")),
     dataFim: parseDataOfx(extrairTag(conteudo, "DTEND")),
+    ...saldoDoBanco(conteudo),
   };
 }
