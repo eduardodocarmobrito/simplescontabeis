@@ -2091,7 +2091,7 @@ function setupCidadeIbge(comboId, apiPath, onEscolha){
   };
 }
 
-function openModal(html, larguraMax){ const m=document.getElementById('modalBody'); m.innerHTML='<button type="button" class="modal-close-x" onclick="closeModal()" title="Fechar" aria-label="Fechar">×</button>'+html; m.style.width = larguraMax || ''; document.getElementById('modalBg').classList.add('open'); }
+function openModal(html, larguraMax){ const m=document.getElementById('modalBody'); m.innerHTML='<button type="button" class="modal-close-x" onclick="closeModal()" title="Fechar" aria-label="Fechar">×</button>'+html; m.style.width = larguraMax || ''; m.style.maxHeight = ''; document.getElementById('modalBg').classList.add('open'); }
 function closeModal(){ document.getElementById('modalBg').classList.remove('open'); document.getElementById('modalBody').innerHTML=''; }
 // Só fecha ao clicar no fundo se o clique COMEÇOU no fundo — senão, selecionar texto num campo e
 // soltar o mouse fora do modal (o click cai no ancestral comum = modalBg) fechava o modal e perdia
@@ -4126,7 +4126,9 @@ function cardDetalheModal(c){
     <div id="cardDetalheBody"><div class="empty-state">Carregando…</div></div>
     ${consultaSefa? '<div id="efdSefaCobertura"></div>':''}
     <div class="modal-actions"><button class="btn" id="cdFechar">Fechar</button></div>
-  `, 'min(1100px, 95vw)');
+  `, c.tipo==='sefa_extrato' ? '100vw' : 'min(1100px, 95vw)');
+  // Extrato Fiscal: tabela larga (10 colunas) — ocupa a tela toda, na largura e na altura.
+  if(c.tipo==='sefa_extrato') document.getElementById('modalBody').style.maxHeight = 'calc(100vh - 24px)';
   document.getElementById('cdFechar').addEventListener('click', closeModal);
   if(impCfg){
     const fileEl = document.getElementById('sefaImpFile');
