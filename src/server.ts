@@ -12913,13 +12913,15 @@ function nfeListarDocumentosQuery(
       // CNPJ (por dígitos).
       subs.push(`d.emitente_cnpj LIKE ?`, `d.destinatario_cnpj LIKE ?`);
       p.push(`%${digits}%`, `%${digits}%`);
-      // NÚMERO da nota: NFS-e pelo <nNFSe> (dentro do XML); NF-e/NFC-e pela posição 26–34 da chave.
+      // NÚMERO da nota: NFS-e pelo <nNFSe> (dentro do XML); os demais (NF-e, NFC-e, CT-e, NF3-e...) pela
+      // posição 26–34 da chave de 44 dígitos — o leiaute é o mesmo. Antes só valia pra NF-e/NFC-e, e
+      // digitar o número de um CT-e não achava nada.
       // Casamento EXATO — digitar "40" acha o número 40, não pedaços de chave.
       subs.push(
         `(d.tipo = 'nfse' AND instr(d.xml,'<nNFSe>') > 0 AND instr(d.xml,'</nNFSe>') > instr(d.xml,'<nNFSe>') AND substr(d.xml, instr(d.xml,'<nNFSe>')+7, instr(d.xml,'</nNFSe>')-instr(d.xml,'<nNFSe>')-7) = ?)`
       );
       p.push(digits);
-      subs.push(`(d.tipo IN ('nfe','nfce') AND length(d.chave_acesso) = 44 AND CAST(substr(d.chave_acesso,26,9) AS INTEGER) = CAST(? AS INTEGER))`);
+      subs.push(`(d.tipo != 'nfse' AND length(d.chave_acesso) = 44 AND CAST(substr(d.chave_acesso,26,9) AS INTEGER) = CAST(? AS INTEGER))`);
       p.push(digits);
       // CHAVE de acesso: só quando o termo é um pedaço de chave de verdade (≥10 dígitos) — senão um
       // número curto ("40") casaria pedaços de várias chaves e "filtraria" tudo.
