@@ -12397,6 +12397,115 @@ async function nfeCompDominioPdf(){
   }catch(e){ toast(e.message,'err'); }
   finally{ if(btn){ btn.disabled = false; btn.textContent = '📄 Baixar relatório PDF'; } }
 }
+// ---------- Conciliação de fornecedores: Balancete (Domínio) × planilha do financeiro × Razão (opcional) ----------
+// Os três arquivos vão pro servidor (motor em balancete-comparativo.ts), nada fica gravado; a tela mostra
+// fornecedor a fornecedor o saldo do balancete × o em aberto da planilha na data final do balancete.
+let BAL_FIN = null; // { nomes, r, filtro, busca, abertos:Set }
+const BAL_FIN_ROTULO = { ok:'Confere', divergente:'Saldo diferente', so_balancete:'Só no balancete', so_planilha:'Só na planilha' };
+const balFinData = iso => iso && /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0,10).split('-').reverse().join('/') : '—';
+const balFinSaldo = v => fmtMoney(Math.abs(v)) + (v < -0.009 ? ' <span title="Saldo devedor" style="color:#d64545; font-weight:700;">D</span>' : '');
+function balFinAbrir(){
+  openModal(`<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>
+    <div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 14px;">Confere o <b>Saldo Atual</b> de cada conta de fornecedor do balancete com o que a planilha do financeiro tem <b>em aberto na data final do balancete</b> (faturado até a data e ainda não baixado nela). Com o razão, aponta em qual nota está a diferença. Nada é gravado.</div>
+    <div class="field"><label>1. Balancete do Domínio (PDF)</label><input type="file" id="bfBalancete" accept="application/pdf,.pdf"></div>
+    <div class="field"><label>2. Planilha de contas a pagar do financeiro (Excel)</label><input type="file" id="bfPlanilha" accept=".xls,.xlsx,.xlt,.xlsm,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div>
+    <div class="field"><label>3. Razão do Domínio (PDF) — opcional, aponta a nota</label><input type="file" id="bfRazao" accept="application/pdf,.pdf">
+      <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">Gere o razão das contas de fornecedores terminando na mesma data do balancete. Pode começar antes (o ano todo) — quanto mais longo, mais notas ele identifica.</div></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="bfRodar" onclick="balFinRodar()">Conciliar</button>
+    </div>`, '640px');
+}
+async function balFinRodar(){
+  const arq = id => { const el = document.getElementById(id); return el && el.files && el.files[0] ? el.files[0] : null; };
+  const bal = arq('bfBalancete'), plan = arq('bfPlanilha'), raz = arq('bfRazao');
+  if(!bal){ toast('Escolha o PDF do balancete.','err'); return; }
+  if(!plan){ toast('Escolha a planilha do financeiro.','err'); return; }
+  const fd = new FormData(); fd.append('balancete', bal, bal.name); fd.append('planilha', plan, plan.name); if(raz) fd.append('razao', raz, raz.name);
+  const titulo = `<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>`;
+  openModal(titulo + rtWaterBarIndetHtml('🤖 Lendo o balancete, a planilha'+(raz?' e o razão':'')+' e conferindo fornecedor a fornecedor…', esc(bal.name)), '640px');
+  try{
+    const r = await api('/nfe/conciliar-fornecedores', { method:'POST', body: fd });
+    const pend = r.totais.divergentes + r.totais.soBalancete + r.totais.soPlanilha;
+    BAL_FIN = { nomes:{ bal:bal.name, plan:plan.name, raz:raz?raz.name:'' }, r, filtro: pend ? 'conferir' : 'ok', busca:'', abertos:new Set() };
+    balFinRender();
+  }catch(e){
+    openModal(titulo + `<div class="card" style="border-left:4px solid #d64545;"><b>Não deu pra conciliar.</b><div style="margin-top:6px;">${esc(e.message)}</div></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn" onclick="balFinAbrir()">Escolher os arquivos de novo</button><button class="btn" onclick="closeModal()">Fechar</button></div>`, '640px');
+  }
+}
+function balFinFiltrar(f){ if(BAL_FIN){ BAL_FIN.filtro = f; balFinRender(); } }
+function balFinAlternar(k){ if(!BAL_FIN) return; BAL_FIN.abertos.has(k) ? BAL_FIN.abertos.delete(k) : BAL_FIN.abertos.add(k); balFinLista(); }
+function balFinItens(){
+  const r = BAL_FIN.r, f = BAL_FIN.filtro, q = normalizaTxt(BAL_FIN.busca||'');
+  return r.itens.map((i,k)=>({i,k})).filter(({i})=>(f==='todos' || (f==='conferir' ? i.situacao!=='ok' : i.situacao===f))
+    && (!q || normalizaTxt([i.nome, i.conta?i.conta.codigo:'', ...(i.planilha?i.planilha.nomes:[])].join(' ')).includes(q)));
+}
+function balFinDetalhe(i){
+  const p = i.planilha, z = i.razao;
+  const tit = p && p.titulos.length ? `<div style="font-weight:700; margin:10px 0 4px;">Títulos na planilha do financeiro${p.nomes.length?` <span style="font-weight:normal; color:var(--ink-soft);">— ${p.nomes.map(esc).join(' · ')}</span>`:''}</div>
+    <table class="data-table" style="font-size:12px; margin:0;"><thead><tr><th>Nº Doc</th><th>Faturamento</th><th>Vencimento</th><th>Baixa</th><th>Histórico</th><th style="text-align:right;">Valor</th><th>Na data do balancete</th></tr></thead><tbody>
+    ${p.titulos.map(t=>`<tr${t.aberto?'':' style="color:var(--ink-soft);"'}><td class="cd-nw">${esc(t.doc||'—')}${t.parcela?` <span style="color:var(--ink-soft);">(${esc(t.parcela)})</span>`:''}</td><td class="cd-nw">${balFinData(t.faturamento)}</td><td class="cd-nw">${balFinData(t.vencimento)}</td><td class="cd-nw">${balFinData(t.baixa)}</td><td style="white-space:normal;">${esc(t.historico||'—')}</td><td class="cd-nw" style="text-align:right;">${fmtMoney(t.valor)}</td><td class="cd-nw">${t.aberto?'<span class="tag warn" style="font-size:10.5px;">Em aberto</span>':esc(t.motivoFora)}</td></tr>`).join('')}
+    <tr><td colspan="5" style="text-align:right; font-weight:700;">Em aberto na data</td><td class="cd-nw" style="text-align:right; font-weight:700;">${fmtMoney(p.aberto)}</td><td></td></tr></tbody></table>` : '<div style="margin-top:8px; color:var(--ink-soft);">Nenhum título deste fornecedor na planilha.</div>';
+  let raz = '';
+  if(z){
+    const cor = m => /sem título|sem nota|segue em aberto|diferença/.test(m) ? 'color:#d64545; font-weight:600;' : /em aberto/.test(m) ? '' : 'color:var(--ink-soft);';
+    raz = `${z.resumo.length?`<div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(214,69,69,.08); border:1px solid rgba(214,69,69,.35);"><b>O que o razão aponta:</b><ul style="margin:6px 0 0 18px; padding:0;">${z.resumo.map(x=>`<li style="margin-bottom:3px;">${esc(x)}</li>`).join('')}</ul></div>`:''}
+      <div style="font-weight:700; margin:10px 0 4px;">Razão da conta <span style="font-weight:normal; color:var(--ink-soft);">— saldo anterior ${z.saldoAnterior===null?'—':balFinSaldo(z.saldoAnterior)} · débitos ${fmtMoney(z.totalDebito)} · créditos ${fmtMoney(z.totalCredito)} · saldo final ${z.saldoFinal===null?'—':balFinSaldo(z.saldoFinal)}${z.bateComBalancete?' ✓ igual ao balancete':' <b style="color:#d64545;">≠ balancete</b>'}</span></div>
+      <div style="max-height:340px; overflow:auto; border:1px solid var(--rule,#e5eae7); border-radius:8px;"><table class="data-table" style="font-size:12px; margin:0;"><thead><tr><th>Data</th><th>Lançamento</th><th>Nota</th><th>Histórico</th><th style="text-align:right;">Débito</th><th style="text-align:right;">Crédito</th><th>Situação</th></tr></thead><tbody>
+      ${z.lancamentos.map(l=>`<tr><td class="cd-nw">${balFinData(l.data)}</td><td class="cd-nw">${esc(l.numero||'—')}</td><td class="cd-nw">${esc(l.nota||'—')}</td><td style="white-space:normal;">${esc([l.contrapartida,l.historico].filter(Boolean).join(' — '))}</td><td class="cd-nw" style="text-align:right;">${l.debito?fmtMoney(l.debito):''}</td><td class="cd-nw" style="text-align:right;">${l.credito?fmtMoney(l.credito):''}</td><td style="white-space:normal; ${cor(l.marca)}">${esc(l.marca)}</td></tr>`).join('')}
+      </tbody></table></div>`;
+  } else if(BAL_FIN.r.temRazao && i.conta){
+    raz = '<div style="margin-top:8px; color:var(--ink-soft);">O razão enviado não traz esta conta.</div>';
+  }
+  const c = i.conta;
+  const conta = c ? `<div style="font-size:12px; color:var(--ink-soft);">Balancete — conta ${esc(c.codigo)} · ${esc(c.classificacao)} · saldo anterior ${balFinSaldo(c.saldoAnterior)} · débito ${fmtMoney(c.debito)} · crédito ${fmtMoney(c.credito)} · saldo atual ${balFinSaldo(c.saldoAtual)}</div>` : '';
+  return `<tr><td></td><td colspan="5" style="background:var(--paper); white-space:normal;">${conta}${raz}${tit}</td></tr>`;
+}
+function balFinLista(){
+  const box = document.getElementById('bfLista'); if(!box || !BAL_FIN) return;
+  const lista = balFinItens();
+  const cor = s => s==='ok' ? 'rgba(46,204,143,.14)' : s==='divergente' ? 'rgba(214,69,69,.14)' : 'rgba(240,180,40,.20)';
+  box.innerHTML = lista.length ? `<table class="data-table" style="font-size:12.5px;"><thead><tr><th style="width:28px;"></th><th>Situação</th><th>Fornecedor / o que foi encontrado</th><th style="text-align:right;">Saldo no balancete</th><th style="text-align:right;">Em aberto na planilha</th><th style="text-align:right;">Diferença</th></tr></thead><tbody>
+    ${lista.map(({i,k})=>{ const ab = BAL_FIN.abertos.has(k); const alerta = i.razao ? i.razao.resumo.length : 0; return `<tr style="cursor:pointer;" onclick="balFinAlternar(${k})">
+      <td style="vertical-align:top;">${ab?'▾':'▸'}</td>
+      <td style="vertical-align:top;"><span style="display:inline-block; padding:2px 9px; border-radius:10px; font-size:11.5px; font-weight:700; white-space:nowrap; background:${cor(i.situacao)};">${esc(BAL_FIN_ROTULO[i.situacao]||i.situacao)}</span></td>
+      <td style="white-space:normal; vertical-align:top; min-width:380px;"><b>${esc(i.nome)}</b>${i.conta?` <span style="color:var(--ink-soft); font-size:11.5px;">conta ${esc(i.conta.codigo)}</span>`:''}${i.nomeAproximado?` <span class="tag muted" style="font-size:10px;" title="O nome na planilha é parecido, não idêntico — confira se é o mesmo fornecedor">nome aproximado: ${esc(i.planilha.nomes.join(' · '))}</span>`:''}${i.motivo?`<div style="margin-top:3px;">${esc(i.motivo)}</div>`:''}${alerta?`<div style="margin-top:3px; color:#d64545;">O razão aponta ${alerta} ponto(s) — clique para ver.</div>`:''}</td>
+      <td class="cd-nw" style="vertical-align:top; text-align:right;">${i.conta?balFinSaldo(i.saldoBalancete):'—'}</td>
+      <td class="cd-nw" style="vertical-align:top; text-align:right;">${i.planilha?fmtMoney(i.abertoPlanilha):'—'}</td>
+      <td class="cd-nw" style="vertical-align:top; text-align:right; ${i.situacao!=='ok'?'color:#d64545; font-weight:700;':''}">${fmtMoney(i.diferenca)}</td></tr>${ab?balFinDetalhe(i):''}`; }).join('')}
+    </tbody></table>` : '<div class="empty-state">Nada nesta lista.</div>';
+}
+function balFinRender(){
+  const r = BAL_FIN && BAL_FIN.r; if(!r) return;
+  const t = r.totais, pend = t.divergentes + t.soBalancete + t.soPlanilha;
+  const banner = pend
+    ? `<div style="padding:12px 14px; border-radius:10px; background:rgba(214,69,69,.12); border:1px solid rgba(214,69,69,.5); font-weight:700; font-size:14px;">⚠️ ${pend} fornecedor(es) a conferir. <span style="font-weight:normal;">${t.divergentes} com saldo diferente, ${t.soBalancete} só no balancete e ${t.soPlanilha} só na planilha. Clique na linha para ver os títulos${r.temRazao?' e os lançamentos do razão':''}.</span></div>`
+    : `<div style="padding:12px 14px; border-radius:10px; background:rgba(46,204,143,.14); border:1px solid rgba(46,204,143,.5); font-weight:700; font-size:14px;">✅ Tudo certo — o saldo de fornecedores do balancete bate com a planilha do financeiro.</div>`;
+  const avisos = r.avisos.length ? `<div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(240,180,40,.14); border:1px solid rgba(240,180,40,.55); font-size:12.5px;"><b>Leitura dos arquivos:</b><br>${r.avisos.map(esc).join('<br>')}</div>` : '';
+  const card = (rot, val, cor) => `<div style="flex:1; min-width:150px; border:1px solid var(--rule,#e5eae7); border-radius:10px; padding:8px 12px;"><div style="font-size:11px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.3px;">${rot}</div><div style="font-size:16px; font-weight:700; white-space:nowrap; ${cor?'color:'+cor+';':''}">${val}</div></div>`;
+  const chip = (f, rot, n) => `<button class="btn small${BAL_FIN.filtro===f?' primary':''}" onclick="balFinFiltrar('${f}')">${rot} (${n})</button>`;
+  openModal(`<h3 style="margin-top:0;">⚖️ Balancete × Financeiro — conciliar fornecedores</h3>
+    <div style="font-size:13px; color:var(--ink-soft); margin:-4px 0 10px;"><b style="color:var(--ink);">${esc(r.empresaNome||'Empresa')}</b> · Balancete ${balFinData(r.periodo.de)} a ${balFinData(r.periodo.ate)} · posição em <b>${balFinData(r.dataCorte)}</b> · planilha: ${esc(r.planilha.titulo)}${r.planilha.emissaoTexto?' — '+esc(r.planilha.emissaoTexto):''}, ${r.planilha.titulos} título(s) a pagar${r.temRazao?` · razão ${balFinData(r.razaoPeriodo.de)} a ${balFinData(r.razaoPeriodo.ate)}`:' · <b>sem razão</b> (envie o razão para apontar a nota)'}</div>
+    ${banner}${avisos}
+    <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:12px;">
+      ${card('Fornecedores no balancete', fmtMoney(t.balancete))}${card('Em aberto na planilha (na data)', fmtMoney(t.planilhaAberto))}${card('Diferença (balancete − planilha)', fmtMoney(t.diferenca), Math.abs(t.diferenca)>0.009?'#d64545':'#159873')}
+      ${card('Conferem', t.conferem, '#159873')}${card('A conferir', pend, pend?'#d64545':'#159873')}</div>
+    <div style="font-size:12px; color:var(--ink-soft); margin-top:8px;">"Em aberto na data" = título faturado até ${balFinData(r.dataCorte)} e sem baixa até esse dia (baixa depois da data ainda conta como aberto). A planilha só traz o que o financeiro incluiu no período dela${r.planilha.periodoTexto?' ('+esc(r.planilha.periodoTexto)+')':''}.</div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; margin:14px 0 8px;">
+      ${chip('conferir','A conferir',pend)}${chip('divergente','Saldo diferente',t.divergentes)}${chip('so_balancete','Só no balancete',t.soBalancete)}${chip('so_planilha','Só na planilha',t.soPlanilha)}${chip('ok','Conferem',t.conferem)}${chip('todos','Todos',r.itens.length)}
+      <div class="field" style="margin:0 0 0 auto; width:300px;"><label>Buscar fornecedor</label><input id="bfBusca" placeholder="Nome ou código da conta…" value="${esc(BAL_FIN.busca)}"></div>
+    </div>
+    <div id="bfLista" style="max-height:calc(100vh - 420px); min-height:220px; overflow:auto; border:1px solid var(--rule,#e5eae7); border-radius:10px;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+      <button class="btn" onclick="balFinAbrir()">Conciliar outros arquivos</button>
+      <button class="btn" onclick="closeModal()">Fechar</button>
+    </div>`, '100vw');
+  document.getElementById('modalBody').style.maxHeight = 'calc(100vh - 24px)';
+  balFinLista();
+  const b = document.getElementById('bfBusca');
+  if(b) b.addEventListener('input', ()=>{ BAL_FIN.busca = b.value; balFinLista(); });
+}
 async function reformaMontar(painel, urlApi, urlPdf, silencioso){
   const seq = ++RT_SEQ;
   const paginaAtual = STATE.page;
@@ -13242,7 +13351,7 @@ async function pageNfeBusca(){
       <div class="card">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
           <h3 style="margin:0;">Documentos</h3>
-          ${STATE.user && STATE.user.perfil!=='Cliente' ? `<button class="btn small" id="btnNfeCompDominio" title="Lê o PDF do relatório &quot;Acompanhamento de Entradas&quot; do Domínio e confere nota a nota com as entradas do site no mesmo período — aponta cada diferença ou dá tudo certo (só escritório)">📑 Ler PDF do Domínio — comparar entradas</button><input type="file" id="nfeCompDominioInput" accept="application/pdf,.pdf" style="display:none;">` : ''}
+          ${STATE.user && STATE.user.perfil!=='Cliente' ? `<div style="display:flex; gap:8px; flex-wrap:wrap;"><button class="btn small" id="btnNfeConcForn" onclick="balFinAbrir()" title="Confere o saldo de cada fornecedor no Balancete do Domínio com o que a planilha de contas a pagar do financeiro tem em aberto na mesma data — e, com o Razão, aponta a nota com problema (só escritório)">⚖️ Balancete × Financeiro — conciliar fornecedores</button><button class="btn small" id="btnNfeCompDominio" title="Lê o PDF do relatório &quot;Acompanhamento de Entradas&quot; do Domínio e confere nota a nota com as entradas do site no mesmo período — aponta cada diferença ou dá tudo certo (só escritório)">📑 Ler PDF do Domínio — comparar entradas</button><input type="file" id="nfeCompDominioInput" accept="application/pdf,.pdf" style="display:none;"></div>` : ''}
         </div>
         <div class="tabs" style="margin:12px 0;">
           <div class="tab" data-direcao="emitida">Notas emitidas</div>

@@ -41,6 +41,7 @@ import * as onedrive from "./onedrive";
 import * as gdrive from "./gdrive";
 import * as radRfb from "./rad-rfb";
 import * as dominioComparativo from "./dominio-comparativo";
+import * as balanceteComparativo from "./balancete-comparativo";
 import * as cfopOperacao from "./cfop-operacao";
 import * as nf3e from "./nf3e";
 import * as integracontador from "./integracontador";
@@ -15479,6 +15480,27 @@ app.post("/api/nfe/comparativo-dominio", blockCliente, requirePermissao("nfe-bus
     }
   }
   res.json({ ...resultado, empresaId: empresa.id, empresaNome: empresa.nome, empresaDiferenteDaTela: !!(telaEmpresaId && telaEmpresaId !== empresa.id) });
+});
+// Conciliação de fornecedores: Balancete (PDF do Domínio) × planilha de contas a pagar do financeiro do cliente
+// (Excel) × Razão (PDF do Domínio, opcional) — motor em balancete-comparativo.ts. Nada é gravado: os três
+// arquivos são lidos na memória e o resultado volta pra tela. SÓ ESCRITÓRIO, como o comparativo acima.
+app.post("/api/nfe/conciliar-fornecedores", blockCliente, requirePermissao("nfe-busca", "visualizar"),
+  upload.fields([{ name: "balancete", maxCount: 1 }, { name: "planilha", maxCount: 1 }, { name: "razao", maxCount: 1 }]), async (req, res) => {
+  const arqs = ((req as any).files || {}) as Record<string, Express.Multer.File[]>;
+  const fBal = arqs.balancete?.[0], fPlan = arqs.planilha?.[0], fRaz = arqs.razao?.[0];
+  const ehPdf = (f?: Express.Multer.File) => !!f && f.buffer?.subarray(0, 5).toString("latin1") === "%PDF-";
+  if (!fBal?.buffer?.length) return res.status(400).json({ error: "Envie o PDF do Balancete do Domínio." });
+  if (!fPlan?.buffer?.length) return res.status(400).json({ error: "Envie a planilha de contas a pagar do financeiro (Excel)." });
+  if (!ehPdf(fBal)) return res.status(400).json({ error: "O arquivo do balancete não é um PDF." });
+  if (fRaz?.buffer?.length && !ehPdf(fRaz)) return res.status(400).json({ error: "O arquivo do razão não é um PDF." });
+  try {
+    const bal = await balanceteComparativo.lerBalancete(fBal.buffer);
+    const plan = balanceteComparativo.lerPlanilhaFinanceiro(fPlan.buffer);
+    const razao = fRaz?.buffer?.length ? await balanceteComparativo.lerRazao(fRaz.buffer) : null;
+    res.json(balanceteComparativo.conciliarFornecedores(bal, plan, razao));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message || "Não consegui ler os arquivos." });
+  }
 });
 
 // ---------- Exportação de XML pro OneDrive (direto da nuvem, sem agente local) ----------

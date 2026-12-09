@@ -52,6 +52,7 @@
     "playwright": "1.62.1",
     "qrcode": "^1.5.4",
     "tesseract.js": "^7.0.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "xml-crypto": "^6.1.2"
   },
   "devDependencies": {
