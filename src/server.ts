@@ -25480,6 +25480,7 @@ function financeiroOfxAprender(empresaId: number, descBanco: string | null, terc
       }, 15000);
   }
   sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_ofx_aprendizado_recorrencia ON financeiro_ofx_aprendizado(empresa_id, chave_recorrencia)`);
+  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_financeiro_ofx_vinculo ON financeiro_ofx_transacoes(vinculo_tabela, vinculo_id)`);
 }
 // Baixa um título a partir de uma transação do extrato (fonte de verdade: data/conta do banco),
 // marca a transação como conciliada e aprende o terceiro pra esse texto de banco.
@@ -25869,7 +25870,8 @@ app.get("/api/financeiro/minha-empresa/pagar", requireCliente, requireModuloAtiv
                     p.origem, p.nfe_documento_id as nfeDocumentoId, p.tipo_documento_id as tipoDocumentoId, td.nome as tipoDocumentoNome, nd.tipo as docFiscalTipo,
                     p.conta_id as contaId, c.nome as contaNome, p.criado_em as criadoEm, p.natureza_id as naturezaId, n.nome as naturezaNome,
                     p.forma_pagamento_id as formaPagamentoId, fp.nome as formaPagamentoNome,
-                    nd.data_emissao as dataEmissaoNota
+                    nd.data_emissao as dataEmissaoNota,
+                    (SELECT group_concat(ox.descricao, ' | ') FROM financeiro_ofx_transacoes ox WHERE ox.vinculo_tabela = 'financeiro_pagar' AND ox.vinculo_id = p.id) as historicoBanco
              FROM financeiro_pagar p
              LEFT JOIN financeiro_contas c ON c.id = p.conta_id
              LEFT JOIN financeiro_tipos_documento td ON td.id = p.tipo_documento_id
@@ -25966,7 +25968,8 @@ app.get("/api/financeiro/minha-empresa/receber", requireCliente, requireModuloAt
                     r.origem, r.nfse_emissao_id as nfseEmissaoId, r.nfe_documento_id as nfeDocumentoId, r.tipo_documento_id as tipoDocumentoId, td.nome as tipoDocumentoNome, nd.tipo as docFiscalTipo,
                     r.conta_id as contaId, c.nome as contaNome, r.criado_em as criadoEm, r.natureza_id as naturezaId, n.nome as naturezaNome,
                     r.forma_pagamento_id as formaPagamentoId, fp.nome as formaPagamentoNome,
-                    COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota
+                    COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota,
+                    (SELECT group_concat(ox.descricao, ' | ') FROM financeiro_ofx_transacoes ox WHERE ox.vinculo_tabela = 'financeiro_receber' AND ox.vinculo_id = r.id) as historicoBanco
              FROM financeiro_receber r
              LEFT JOIN financeiro_contas c ON c.id = r.conta_id
              LEFT JOIN financeiro_tipos_documento td ON td.id = r.tipo_documento_id
@@ -26147,7 +26150,8 @@ app.get("/api/financeiro/empresas/:empresaId/pagar", blockCliente, requirePermis
                     p.origem, p.nfe_documento_id as nfeDocumentoId, p.tipo_documento_id as tipoDocumentoId, td.nome as tipoDocumentoNome, nd.tipo as docFiscalTipo,
                     p.conta_id as contaId, c.nome as contaNome, p.criado_em as criadoEm, p.natureza_id as naturezaId, n.nome as naturezaNome,
                     p.forma_pagamento_id as formaPagamentoId, fp.nome as formaPagamentoNome,
-                    nd.data_emissao as dataEmissaoNota
+                    nd.data_emissao as dataEmissaoNota,
+                    (SELECT group_concat(ox.descricao, ' | ') FROM financeiro_ofx_transacoes ox WHERE ox.vinculo_tabela = 'financeiro_pagar' AND ox.vinculo_id = p.id) as historicoBanco
              FROM financeiro_pagar p
              LEFT JOIN financeiro_contas c ON c.id = p.conta_id
              LEFT JOIN financeiro_tipos_documento td ON td.id = p.tipo_documento_id
@@ -26237,7 +26241,8 @@ app.get("/api/financeiro/empresas/:empresaId/receber", blockCliente, requirePerm
                     r.origem, r.nfse_emissao_id as nfseEmissaoId, r.nfe_documento_id as nfeDocumentoId, r.tipo_documento_id as tipoDocumentoId, td.nome as tipoDocumentoNome, nd.tipo as docFiscalTipo,
                     r.conta_id as contaId, c.nome as contaNome, r.criado_em as criadoEm, r.natureza_id as naturezaId, n.nome as naturezaNome,
                     r.forma_pagamento_id as formaPagamentoId, fp.nome as formaPagamentoNome,
-                    COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota
+                    COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota,
+                    (SELECT group_concat(ox.descricao, ' | ') FROM financeiro_ofx_transacoes ox WHERE ox.vinculo_tabela = 'financeiro_receber' AND ox.vinculo_id = r.id) as historicoBanco
              FROM financeiro_receber r
              LEFT JOIN financeiro_contas c ON c.id = r.conta_id
              LEFT JOIN financeiro_tipos_documento td ON td.id = r.tipo_documento_id

@@ -17679,7 +17679,7 @@ async function finRenderRelatorios(basePath, containerId){
         <div style="margin-left:auto; font-size:12px; color:var(--ink-soft);">${items.length} lançamento(s) · Total ${fmtMoney(total)} · Baixado ${fmtMoney(baixado)}</div>
       </div>
       ${items.length? `<div style="overflow-x:auto;"><table class="data-table" style="white-space:nowrap;">
-        <thead><tr><th>Vencimento</th><th>${quem}</th><th>Tipo Doc.</th><th>Valor</th><th>Baixado</th><th>Saldo</th><th>Status</th><th>Descrição</th></tr></thead>
+        <thead><tr><th>Vencimento</th><th>${quem}</th><th>Tipo Doc.</th><th>Valor</th><th>Baixado</th><th>Saldo</th><th>Status</th><th>Descrição</th><th>Histórico do banco</th></tr></thead>
         <tbody>${items.map(i=>{ const bx = i.status==='pago'?(i.valor||0):(i.valorPago||0); const saldo=(i.valor||0)-bx; const st={pendente:['Pendente','warn'],pago:['Baixado','ok'],atrasado:['Atrasado','bad'],cancelado:['Cancelado','muted']}[i.status]||[i.status,'muted'];
           return `<tr>
             <td>${i.vencimento?fmtDateIso(String(i.vencimento).slice(0,10)):'—'}</td>
@@ -17690,6 +17690,7 @@ async function finRenderRelatorios(basePath, containerId){
             <td style="${saldo>0.004?'color:var(--debit); font-weight:600;':'color:var(--ink-soft);'}">${fmtMoney(saldo)}</td>
             <td><span class="tag ${st[1]}">${st[0]}</span></td>
             <td style="white-space:normal;">${esc(i.descricao||'—')}</td>
+            <td style="white-space:normal; color:var(--ink-soft);">${esc(i.historicoBanco||'—')}</td>
           </tr>`; }).join('')}</tbody>
       </table></div>` : `<div class="empty-state">Nenhum lançamento desta natureza no período.</div>`}`;
     document.getElementById('finNatVoltar').addEventListener('click', carregarRelatorioNatureza);
