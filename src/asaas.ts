@@ -108,7 +108,7 @@ export async function consultarSaldo(cred?: CredAsaas): Promise<number> {
 }
 // Extrato da conta Asaas (GET /financialTransactions): cada linha é uma entrada ou saída de saldo — cobrança
 // recebida, taxa, transferência pro banco, estorno. O valor já vem com sinal (taxa e saída negativas).
-export interface MovimentoAsaas { id: string; data: string; valor: number; saldo: number | null; tipo: string; descricao: string; paymentId: string | null }
+export interface MovimentoAsaas { id: string; data: string; valor: number; saldo: number | null; tipo: string; descricao: string; paymentId: string | null; transferId: string | null }
 export async function listarExtrato(desde: string, ate: string, cred: CredAsaas): Promise<MovimentoAsaas[]> {
   const itens: MovimentoAsaas[] = [];
   for (let offset = 0; offset < 10000; offset += 100) {
@@ -117,11 +117,29 @@ export async function listarExtrato(desde: string, ate: string, cred: CredAsaas)
     for (const t of r.corpo.data) {
       const valor = Number(t.value), data = String(t.date || "").slice(0, 10);
       if (!t.id || !Number.isFinite(valor) || !/^\d{4}-\d{2}-\d{2}$/.test(data)) continue;
-      itens.push({ id: String(t.id), data, valor, saldo: typeof t.balance === "number" ? t.balance : null, tipo: String(t.type || ""), descricao: String(t.description || "").trim(), paymentId: t.paymentId ? String(t.paymentId) : null });
+      itens.push({ id: String(t.id), data, valor, saldo: typeof t.balance === "number" ? t.balance : null, tipo: String(t.type || ""), descricao: String(t.description || "").trim(), paymentId: t.paymentId ? String(t.paymentId) : null, transferId: t.transferId ? String(t.transferId) : null });
     }
     if (!r.corpo.hasMore) break;
   }
   return itens;
+}
+// TRANSFERÊNCIA por chave Pix saindo da conta Asaas (POST /transfers). Devolve { ok:false } quando o Asaas RECUSA
+// (resposta 4xx/5xx — nada foi criado) e LANÇA erro quando a resposta não chegou (rede/tempo esgotado): nesse caso
+// não dá pra saber se a transferência foi criada, e quem chama não pode tentar de novo sozinho.
+export interface TransferenciaAsaas { id: string; status: string; autorizada: boolean; valor: number; taxa: number; efetivadaEm: string | null; motivoFalha: string | null; comprovanteUrl: string | null; cpfCnpjDestino: string | null }
+function lerTransferencia(c: any): TransferenciaAsaas {
+  return { id: String(c.id), status: String(c.status || ""), autorizada: c.authorized !== false, valor: Number(c.value) || 0, taxa: Number(c.transferFee) || 0, efetivadaEm: c.effectiveDate ? String(c.effectiveDate).slice(0, 10) : null,
+    motivoFalha: c.failReason ? String(c.failReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.bankAccount?.cpfCnpj ? String(c.bankAccount.cpfCnpj).replace(/\D/g, "") : null };
+}
+export async function criarTransferenciaPix(params: { valor: number; chave: string; tipoChave: "CPF" | "CNPJ" | "EMAIL" | "PHONE" | "EVP"; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, operationType: "PIX", pixAddressKey: params.chave, pixAddressKeyType: params.tipoChave, description: params.descricao.slice(0, 140), externalReference: params.referencia }, cred);
+  if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
+  return { ok: true, transferencia: lerTransferencia(r.corpo) };
+}
+export async function consultarTransferencia(id: string, cred: CredAsaas): Promise<TransferenciaAsaas> {
+  const r = await chamarAsaas("GET", `/transfers/${encodeURIComponent(id)}`, undefined, cred);
+  if (!r.ok || !r.corpo?.id) throw new Error(mensagemErroAsaas(r));
+  return lerTransferencia(r.corpo);
 }
 export interface CobrancaAsaas {
   id: string;

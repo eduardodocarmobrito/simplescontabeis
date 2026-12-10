@@ -18307,6 +18307,7 @@ async function pageFinanceiro(){
       <div class="tab" data-tab="lancamentos">Lançamentos</div>
       <div class="tab" data-tab="honorarios">Honorários por empresa</div>
       <div class="tab" data-tab="avulsas">Cobranças avulsas</div>
+      <div class="tab" data-tab="pagamentos">Pagamentos (Asaas)</div>
       <div class="tab" data-tab="adiantamentos">Adiantamentos</div>
       <div class="tab" data-tab="contas">Contas</div>
       <div class="tab" data-tab="conciliacao">Conciliação</div>
@@ -18325,6 +18326,7 @@ function renderFinTabs(){
   main().querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.tab===FIN_TAB));
   if(FIN_TAB==='honorarios') renderHonorarios();
   else if(FIN_TAB==='avulsas') renderHonorariosAvulsas();
+  else if(FIN_TAB==='pagamentos') renderAsaasPagamentos();
   else if(FIN_TAB==='robo-boletos') renderHonorariosRobo();
   else if(FIN_TAB==='assinaturas' && STATE.user.perfil==='Administrador') renderAssinaturas();
   else if(FIN_TAB==='receber'||FIN_TAB==='pagar'||FIN_TAB==='adiantamentos'||FIN_TAB==='contas'||FIN_TAB==='conciliacao'||FIN_TAB==='naturezas'||FIN_TAB==='relatorios'||FIN_TAB==='cadastro') renderFinEmpresaScoped(FIN_TAB);
@@ -18964,6 +18966,229 @@ async function renderHonorariosAvulsas(){
   }
   if(podePostar) document.getElementById('avNova').addEventListener('click', ()=>honAvulsaModal(null, asaasCfg, carregar));
   carregar();
+}
+// ---- Financeiro › Pagamentos (Asaas): salários, fornecedores e retiradas de sócio por Pix ----
+const PG_TIPOS = { funcionario:'Funcionário', fornecedor:'Fornecedor', socio:'Sócio' };
+const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória' };
+const PG_STATUS = { rascunho:['A enviar','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
+let PG_FILTRO = 'todos';
+async function renderAsaasPagamentos(){
+  const podeEditar = can('financeiro','editar');
+  const box = document.getElementById('finContent');
+  box.innerHTML = `<div class="empty-state">Carregando…</div>`;
+  let d;
+  try{ d = await api('/financeiro/asaas-pagamentos'); }catch(e){ box.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
+  if(FIN_TAB!=='pagamentos') return;
+  const recarregar = ()=>renderAsaasPagamentos();
+  const favs = d.favorecidos, pgs = d.pagamentos;
+  const rascunhos = pgs.filter(p=>p.status==='rascunho');
+  const mesAtual = new Date().toISOString().slice(0,7);
+  const chaveFmt = x=>`${PG_PIX[x.pix_tipo]||x.pix_tipo}: ${esc(x.pix_chave)}`;
+  const dataBr = s=>s?String(s).slice(0,10).split('-').reverse().join('/'):'';
+  box.innerHTML = `
+    ${d.conectada?'':`<div class="card" style="border-left:4px solid #d64545; margin-bottom:12px;">A conta Asaas do escritório ainda não está conectada (Financeiro › Configuração envio de boletos). Dá pra cadastrar e preparar os pagamentos, mas não enviar.</div>`}
+    <div class="row" style="margin-bottom:12px; align-items:center; gap:14px; flex-wrap:wrap;">
+      <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">Saldo no Asaas</div><div style="font-size:19px; font-weight:700;">${d.saldo==null?'—':fmtMoney(d.saldo)}</div></div>
+      <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">A enviar (${rascunhos.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(rascunhos.reduce((s,p)=>s+p.valor,0))}</div></div>
+      <div style="flex:1;"></div>
+      ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
+    </div>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem por Pix da conta Asaas do escritório. Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. A despesa entra no Financeiro sozinha quando a saída aparece no extrato do Asaas (salário, fornecedor ou retirada, conforme o tipo do favorecido).</p>
+    <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
+      <h3 style="margin:0;">Pagamentos</h3>
+      <div class="field" style="margin:0; min-width:170px;"><label>Situação</label><select id="pgFiltro">
+        <option value="todos">Todas</option><option value="rascunho">A enviar</option><option value="andamento">Enviados / no banco</option><option value="pago">Pagos</option><option value="problema">Com problema</option></select></div>
+      <div style="flex:1;"></div>
+      <button class="btn small" id="pgAtualizar">🔄 Atualizar situação</button>
+      ${d.podeEnviar?`<button class="btn primary" id="pgEnviar" disabled>Pagar selecionados</button>`:''}
+    </div>
+    <div class="card" style="padding:0; overflow-x:auto; margin-bottom:22px;">
+      <table class="data-table" id="pgTabela">
+        <thead><tr><th style="width:28px;">${d.podeEnviar?'<input type="checkbox" id="pgTodos" title="Marcar todos os que estão a enviar">':''}</th><th>Favorecido</th><th>Descrição</th><th>Chave Pix</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
+        <tbody id="pgBody"></tbody>
+      </table>
+    </div>
+    <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
+      <h3 style="margin:0;">Favorecidos</h3>
+      <div class="field" style="margin:0; flex:1; min-width:220px; max-width:360px;"><label>Pesquisar</label><input id="pgFavBusca" placeholder="Nome, tipo ou chave…"></div>
+      <div style="flex:1;"></div>
+      ${podeEditar?`<button class="btn" id="pgFavNovo">+ Novo favorecido</button>`:''}
+    </div>
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table">
+        <thead><tr><th>Nome</th><th>Tipo</th><th>Chave Pix</th><th>Valor padrão</th><th>Descrição padrão</th><th></th></tr></thead>
+        <tbody id="pgFavBody">${favs.length?favs.map(f=>`
+          <tr data-fav="${f.id}" data-busca="${esc(normalizaTxt(f.nome+' '+PG_TIPOS[f.tipo]+' '+f.pix_chave))}">
+            <td>${esc(f.nome)}</td><td><span class="tag muted">${PG_TIPOS[f.tipo]||esc(f.tipo)}</span></td><td>${chaveFmt(f)}</td>
+            <td style="white-space:nowrap;">${f.valor_padrao>0?fmtMoney(f.valor_padrao):'—'}</td><td>${esc(f.descricao_padrao||'')}</td>
+            <td>${podeEditar?`<div style="display:flex; gap:4px; justify-content:flex-end;"><button class="btn small" data-fav-act="pagar">Pagar</button><button class="btn small" data-fav-act="edit">Editar</button><button class="btn small danger" data-fav-act="del">Excluir</button></div>`:''}</td>
+          </tr>`).join(''):`<tr><td colspan="6"><div class="empty-state">Nenhum favorecido cadastrado. Cadastre funcionários, fornecedores e sócios com a chave Pix de cada um.</div></td></tr>`}</tbody>
+      </table>
+    </div>`;
+  const filtroSel = document.getElementById('pgFiltro'); filtroSel.value = PG_FILTRO;
+  const noFiltro = p => PG_FILTRO==='todos' || (PG_FILTRO==='rascunho'&&p.status==='rascunho') || (PG_FILTRO==='andamento'&&['enviando','enviado','processando'].includes(p.status)) || (PG_FILTRO==='pago'&&p.status==='pago') || (PG_FILTRO==='problema'&&['falhou','verificar','cancelado'].includes(p.status));
+  const btnEnviar = document.getElementById('pgEnviar');
+  const marcados = ()=>[...document.querySelectorAll('.pgChk:checked')].map(c=>pgs.find(p=>p.id===Number(c.value))).filter(Boolean);
+  const atualizarBotao = ()=>{ if(!btnEnviar) return; const m = marcados(); btnEnviar.disabled = !m.length || !d.conectada; btnEnviar.textContent = m.length?`Pagar selecionados (${m.length}) — ${fmtMoney(m.reduce((s,p)=>s+p.valor,0))}`:'Pagar selecionados'; };
+  function desenhar(){
+    const lista = pgs.filter(noFiltro);
+    const body = document.getElementById('pgBody');
+    body.innerHTML = lista.length?lista.map(p=>{ const st = PG_STATUS[p.status]||[p.status,'muted']; return `
+      <tr data-pg="${p.id}">
+        <td>${d.podeEnviar&&p.status==='rascunho'?`<input type="checkbox" class="pgChk" value="${p.id}">`:''}</td>
+        <td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${PG_TIPOS[p.tipo]||''}${p.competencia?' · '+p.competencia.split('-').reverse().join('/'):''}</div></td>
+        <td style="white-space:normal; min-width:180px;">${esc(p.descricao||'')}</td>
+        <td style="font-size:12px;">${chaveFmt(p)}</td>
+        <td style="white-space:nowrap; font-weight:600;">${fmtMoney(p.valor)}</td>
+        <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
+        <td><div style="display:flex; gap:4px; justify-content:flex-end; flex-wrap:nowrap; white-space:nowrap;">
+          ${p.comprovante_url?`<a class="btn small" href="${esc(p.comprovante_url)}" target="_blank" rel="noopener">Comprovante</a>`:''}
+          ${p.status==='verificar'&&d.podeEnviar?`<button class="btn small" data-pg-act="saiu">Saiu no Asaas</button><button class="btn small" data-pg-act="naosaiu">Não saiu</button>`:''}
+          ${p.status==='rascunho'&&podeEditar?`<button class="btn small" data-pg-act="edit">Editar</button><button class="btn small danger" data-pg-act="del">Excluir</button>`:''}
+        </div></td>
+      </tr>`; }).join(''):`<tr><td colspan="7"><div class="empty-state">Nenhum pagamento nesta situação.</div></td></tr>`;
+    body.querySelectorAll('.pgChk').forEach(c=>c.addEventListener('change', atualizarBotao));
+    body.querySelectorAll('[data-pg-act]').forEach(b=>b.addEventListener('click', async ()=>{
+      const p = pgs.find(x=>x.id===Number(b.closest('tr').dataset.pg)); if(!p) return;
+      const act = b.dataset.pgAct;
+      try{
+        if(act==='edit') return pgPagamentoModal(favs, p, recarregar);
+        if(act==='del'){ if(!confirmar(`Excluir o pagamento de ${fmtMoney(p.valor)} para ${p.nome}? Ele ainda não foi enviado.`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'DELETE' }); toast('Pagamento excluído.','ok'); }
+        else if(act==='saiu'){ if(!confirmar(`Você conferiu no Asaas e a transferência de ${fmtMoney(p.valor)} para ${p.nome} SAIU? Ela fica marcada como paga.`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'PUT', body:{ resolver:'saiu' } }); }
+        else if(act==='naosaiu'){ if(!confirmar(`Você conferiu no Asaas e a transferência de ${fmtMoney(p.valor)} para ${p.nome} NÃO saiu? Ela volta para "A enviar".`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'PUT', body:{ resolver:'naosaiu' } }); }
+        recarregar();
+      }catch(e){ toast(e.message,'err'); }
+    }));
+    const todos = document.getElementById('pgTodos'); if(todos) todos.checked = false;
+    atualizarBotao();
+  }
+  desenhar();
+  filtroSel.addEventListener('change', ()=>{ PG_FILTRO = filtroSel.value; desenhar(); });
+  const todos = document.getElementById('pgTodos');
+  if(todos) todos.addEventListener('change', ()=>{ document.querySelectorAll('.pgChk').forEach(c=>{ c.checked = todos.checked; }); atualizarBotao(); });
+  document.getElementById('pgFavBusca').addEventListener('input', ev=>{ const q = normalizaTxt(ev.target.value); document.querySelectorAll('#pgFavBody tr[data-busca]').forEach(tr=>{ tr.style.display = !q || tr.dataset.busca.includes(q) ? '' : 'none'; }); });
+  document.getElementById('pgAtualizar').addEventListener('click', async ev=>{ const b = ev.currentTarget; b.disabled = true; try{ await api('/financeiro/asaas-pagamentos/atualizar', { method:'POST' }); recarregar(); }catch(e){ toast(e.message,'err'); b.disabled = false; } });
+  if(podeEditar){
+    document.getElementById('pgFavNovo').addEventListener('click', ()=>pgFavorecidoModal(null, recarregar));
+    document.getElementById('pgNovo').addEventListener('click', ()=>{ if(!favs.length) return toast('Cadastre primeiro um favorecido.','err'); pgPagamentoModal(favs, null, recarregar); });
+    document.getElementById('pgFolha').addEventListener('click', ()=>pgFolhaModal(mesAtual, recarregar));
+    document.querySelectorAll('[data-fav-act]').forEach(b=>b.addEventListener('click', async ()=>{
+      const f = favs.find(x=>x.id===Number(b.closest('tr').dataset.fav)); if(!f) return;
+      if(b.dataset.favAct==='edit') return pgFavorecidoModal(f, recarregar);
+      if(b.dataset.favAct==='pagar') return pgPagamentoModal(favs, null, recarregar, f);
+      if(!confirmar(`Excluir o favorecido ${f.nome}? Os pagamentos já feitos continuam no histórico.`)) return;
+      try{ await api('/financeiro/asaas-favorecidos/'+f.id, { method:'DELETE' }); toast('Favorecido excluído.','ok'); recarregar(); }catch(e){ toast(e.message,'err'); }
+    }));
+  }
+  if(btnEnviar) btnEnviar.addEventListener('click', ()=>{
+    const m = marcados(); if(!m.length) return;
+    const total = Math.round(m.reduce((s,p)=>s+p.valor,0)*100)/100;
+    const falta = d.saldo!=null && d.saldo < total;
+    openModal(`
+      <h3>Confirmar pagamentos pelo Asaas</h3>
+      <p style="font-size:13px; margin:0 0 10px;">Confira nome, chave Pix e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>Pix não tem como desfazer</b>.</p>
+      <div style="max-height:320px; overflow:auto; border:1px solid var(--line,#e3e6ea); border-radius:8px;">
+        <table class="data-table"><thead><tr><th>Favorecido</th><th>Chave Pix</th><th style="text-align:right;">Valor</th></tr></thead>
+        <tbody>${m.map(p=>`<tr><td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${esc(p.descricao||'')}</div></td><td style="font-size:12px;">${chaveFmt(p)}</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(p.valor)}</td></tr>`).join('')}</tbody></table>
+      </div>
+      <div style="display:flex; justify-content:space-between; margin:12px 0 4px; font-size:15px;"><span>${m.length} pagamento(s)</span><b>Total: ${fmtMoney(total)}</b></div>
+      <div style="font-size:12.5px; color:${falta?'#d64545':'var(--ink-soft)'};">Saldo no Asaas: ${d.saldo==null?'não consegui consultar':fmtMoney(d.saldo)}${falta?' — não cobre o total.':''}</div>
+      <label class="checkbox-row" style="margin-top:12px;"><input type="checkbox" id="pgConfChk"> Conferi os favorecidos, as chaves e os valores.</label>
+      <div class="modal-actions">
+        <button class="btn" onclick="closeModal()">Cancelar</button>
+        <button class="btn primary" id="pgConfOk" disabled>Pagar ${fmtMoney(total)}</button>
+      </div>`, 640);
+    const ok = document.getElementById('pgConfOk');
+    document.getElementById('pgConfChk').addEventListener('change', ev=>{ ok.disabled = !ev.target.checked; });
+    ok.addEventListener('click', async ()=>{
+      ok.disabled = true; ok.textContent = 'Enviando… não feche';
+      try{
+        const r = await api('/financeiro/asaas-pagamentos/enviar', { method:'POST', body:{ ids:m.map(p=>p.id), totalConfirmado:total } });
+        closeModal();
+        const partes = [`${r.enviados} enviado(s)`]; if(r.recusados) partes.push(`${r.recusados} recusado(s) pelo Asaas`); if(r.verificar) partes.push(`${r.verificar} para conferir no Asaas`);
+        toast(partes.join(' · ')+'.', r.recusados||r.verificar?'err':'ok');
+      }catch(e){ closeModal(); toast(e.message,'err'); }
+      recarregar();
+    });
+  });
+}
+function pgFavorecidoModal(f, aoSalvar){
+  openModal(`
+    <h3>${f?'Editar favorecido':'Novo favorecido'}</h3>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:2;"><label>Nome</label><input id="pgfNome" maxlength="120" value="${f?esc(f.nome):''}"></div>
+      <div class="field" style="flex:1;"><label>Tipo</label><select id="pgfTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${f&&f.tipo===k?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
+    </div>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Tipo da chave Pix</label><select id="pgfPixTipo">${Object.keys(PG_PIX).map(k=>`<option value="${k}" ${f&&f.pix_tipo===k?'selected':''}>${PG_PIX[k]}</option>`).join('')}</select></div>
+      <div class="field" style="flex:2;"><label>Chave Pix</label><input id="pgfPixChave" maxlength="120" autocomplete="off" value="${f?esc(f.pix_chave):''}"></div>
+    </div>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Valor padrão (R$) — opcional</label><input id="pgfValor" inputmode="decimal" value="${f&&f.valor_padrao>0?fmtMoedaCampo(f.valor_padrao):''}"></div>
+      <div class="field" style="flex:2;"><label>Descrição padrão — opcional</label><input id="pgfDesc" maxlength="120" value="${f&&f.descricao_padrao?esc(f.descricao_padrao):''}" placeholder="Ex.: Salário, Pró-labore, Aluguel"></div>
+    </div>
+    <div style="font-size:12px; color:var(--ink-soft);">Com valor padrão, o favorecido entra no "Gerar pagamentos do mês". Mudar a chave aqui não altera pagamentos já preparados.</div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="pgfSalvar">Salvar</button>
+    </div>`);
+  ligarMascaraMoeda(document.getElementById('pgfValor'), 'R$ ');
+  document.getElementById('pgfSalvar').addEventListener('click', async ev=>{
+    const body = { nome:document.getElementById('pgfNome').value.trim(), tipo:document.getElementById('pgfTipo').value, pixTipo:document.getElementById('pgfPixTipo').value, pixChave:document.getElementById('pgfPixChave').value.trim(), valorPadrao:moedaInputParaNumero(document.getElementById('pgfValor'))||0, descricaoPadrao:document.getElementById('pgfDesc').value.trim() };
+    const btn = ev.currentTarget; btn.disabled = true;
+    try{ await api('/financeiro/asaas-favorecidos'+(f?'/'+f.id:''), { method:f?'PUT':'POST', body }); closeModal(); toast('Favorecido salvo.','ok'); aoSalvar(); }
+    catch(e){ toast(e.message,'err'); btn.disabled = false; }
+  });
+}
+function pgPagamentoModal(favs, p, aoSalvar, favInicial){
+  openModal(`
+    <h3>${p?'Editar pagamento':'Novo pagamento'}</h3>
+    ${p?`<div class="field"><label>Favorecido</label><input value="${esc(p.nome)}" disabled></div>`:`<div class="field"><label>Favorecido</label>${comboSelectHtml('pgpFav','Buscar favorecido…')}</div>`}
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="pgpValor" inputmode="decimal" value="${p?fmtMoedaCampo(p.valor):''}"></div>
+      <div class="field" style="flex:2;"><label>Descrição</label><input id="pgpDesc" maxlength="120" value="${p&&p.descricao?esc(p.descricao):''}"></div>
+    </div>
+    <div style="font-size:12px; color:var(--ink-soft);">Fica como "A enviar". O dinheiro só sai quando o Administrador confirmar o envio.</div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="pgpSalvar">Salvar</button>
+    </div>`);
+  const elValor = document.getElementById('pgpValor'), elDesc = document.getElementById('pgpDesc');
+  ligarMascaraMoeda(elValor, 'R$ ');
+  const preencher = f=>{ if(!f) return; if(f.valor_padrao>0 && !elValor.value){ elValor.value = fmtMoedaCampo(f.valor_padrao); elValor.dispatchEvent(new Event('input')); } if(f.descricao_padrao && !elDesc.value) elDesc.value = f.descricao_padrao; };
+  if(!p){
+    setupComboSelect('pgpFav', favs.map(f=>({ id:f.id, label:`${f.nome} — ${PG_TIPOS[f.tipo]}` })), id=>preencher(favs.find(f=>f.id===Number(id))));
+    if(favInicial){ document.querySelector('#pgpFav .combo-value').value = favInicial.id; document.querySelector('#pgpFav .combo-input').value = `${favInicial.nome} — ${PG_TIPOS[favInicial.tipo]}`; preencher(favInicial); }
+  }
+  document.getElementById('pgpSalvar').addEventListener('click', async ev=>{
+    const body = { valor:moedaInputParaNumero(elValor), descricao:elDesc.value.trim() };
+    if(!p) body.favorecidoId = Number(document.querySelector('#pgpFav .combo-value').value)||null;
+    const btn = ev.currentTarget; btn.disabled = true;
+    try{ await api('/financeiro/asaas-pagamentos'+(p?'/'+p.id:''), { method:p?'PUT':'POST', body }); closeModal(); toast('Pagamento salvo como "A enviar".','ok'); aoSalvar(); }
+    catch(e){ toast(e.message,'err'); btn.disabled = false; }
+  });
+}
+function pgFolhaModal(mesAtual, aoSalvar){
+  openModal(`
+    <h3>Gerar pagamentos do mês</h3>
+    <p style="font-size:13px; margin:0 0 10px;">Cria um pagamento "A enviar" para cada favorecido do tipo escolhido que tem valor padrão. Quem já tem pagamento nessa competência não é repetido. Nada é enviado aqui.</p>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Tipo</label><select id="pgfoTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}">${PG_TIPOS[k]}</option>`).join('')}</select></div>
+      <div class="field" style="flex:1;"><label>Competência</label><input type="month" id="pgfoComp" value="${mesAtual}"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="pgfoOk">Gerar</button>
+    </div>`);
+  document.getElementById('pgfoOk').addEventListener('click', async ev=>{
+    const btn = ev.currentTarget; btn.disabled = true;
+    try{
+      const r = await api('/financeiro/asaas-pagamentos/folha', { method:'POST', body:{ tipo:document.getElementById('pgfoTipo').value, competencia:document.getElementById('pgfoComp').value } });
+      closeModal();
+      toast(`${r.criados} pagamento(s) criado(s)`+(r.jaTinham?`, ${r.jaTinham} já existia(m)`:'')+(r.semValorPadrao?`, ${r.semValorPadrao} sem valor padrão ficaram de fora`:'')+'.', r.criados?'ok':'err');
+      aoSalvar();
+    }catch(e){ toast(e.message,'err'); btn.disabled = false; }
+  });
 }
 async function honAvulsaModal(a, asaasCfg, aoSalvar){
   const empresas = a ? [] : await empresasAtivas();
