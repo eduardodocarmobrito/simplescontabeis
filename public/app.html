@@ -18929,7 +18929,8 @@ async function renderHonorariosAvulsas(){
     </div>
     <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Cobrança de honorários fora da mensalidade (abertura de empresa, alteração contratual, declaração, serviço extra). O boleto sai pela conta Asaas do escritório e a baixa entra sozinha quando o cliente paga.</p>
     <div class="card" style="padding:0; overflow-x:auto;">
-      <table class="data-table">
+      <style>#avTabela td, #avTabela th { font-size:12px; padding-left:8px; padding-right:8px; } #avTabela .tag { font-size:10.5px; } #avTabela .btn.small { font-size:11.5px; padding:4px 8px; }</style>
+      <table class="data-table" id="avTabela">
         <thead><tr><th>Empresa</th><th>Descrição</th><th>Valor</th><th>Vencimento</th><th>Status</th><th>Boleto</th><th></th></tr></thead>
         <tbody id="avBody"><tr><td colspan="7"><div class="empty-state">Carregando…</div></td></tr></tbody>
       </table>
@@ -18942,11 +18943,11 @@ async function renderHonorariosAvulsas(){
     const body = document.getElementById('avBody'); if(!body) return;
     body.innerHTML = itens.length ? itens.map(a=>`
       <tr data-id="${a.id}">
-        <td style="white-space:normal; min-width:150px;">${esc(a.empresaNome)}</td>
-        <td style="white-space:normal; min-width:160px;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
+        <td style="white-space:normal; min-width:190px;">${esc(a.empresaNome)}</td>
+        <td style="white-space:normal; min-width:220px;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
         <td style="white-space:nowrap;">${fmtMoney(a.valor)}</td>
         <td style="white-space:nowrap;">${a.vencimento.split('-').reverse().join('/')}</td>
-        <td><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.status==='pago'&&a.data_pagamento?`<div style="font-size:11px; color:var(--ink-soft);">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}${a.asaas_payment_id?`<div style="margin-top:4px;">${honAsaasTagHtml(a)}</div>`:''}</td>
+        <td style="white-space:nowrap;"><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.asaas_payment_id?' '+honAsaasTagHtml(a):''}${a.status==='pago'&&a.data_pagamento?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}</td>
         <td>${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar, true)
           : (podePostar && asaasCfg.conectada && a.status!=='pago' && a.status!=='cancelado' ? `<button class="btn small" data-asaas-gerar="${a.id}">🏦 Gerar boleto</button>` : '<span class="tag muted">Sem boleto</span>')+(a.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(a.asaas_erro)}</div>`:'')}</td>
         <td>${podeEditar?`<div style="display:flex; flex-wrap:nowrap; white-space:nowrap; gap:4px; justify-content:flex-end;">${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}<button class="btn small" data-act="edit">Editar</button><button class="btn small danger" data-act="del">Excluir</button></div>`:''}</td>
