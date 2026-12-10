@@ -4712,6 +4712,7 @@ app.use("/api", (req, res, next) => {
     req.path.startsWith("/externa/") ||
     req.path === "/asaas/webhook" ||
     req.path === "/asaas/webhook-honorarios" ||
+    req.path === "/asaas/validar-saque" ||
     req.path === "/whatsapp/webhook" ||
     req.path === "/autentique/webhook" ||
     req.path.startsWith("/cadastro") ||
@@ -28236,6 +28237,56 @@ sqlite.exec(`
 `);
 // Servidor reiniciou no meio de um envio: não dá pra saber se o Asaas recebeu. Nunca volta pra rascunho sozinho.
 sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'verificar', erro = 'O sistema reiniciou durante o envio. Confira no Asaas se a transferência saiu ANTES de pagar de novo.' WHERE status = 'enviando'`).run();
+// ---- Validação de saque (Asaas › Integrações › Segurança) ----
+// Com ela habilitada no Asaas, TODO saque pedido pela API só sai depois que o Asaas pergunta aqui e recebe
+// APPROVED. O site só aprova o que ele mesmo disparou (um asaas_pagamentos em envio, com o mesmo valor):
+// a chave de API sozinha, se vazar, não consegue tirar dinheiro da conta. Qualquer dúvida → REFUSED.
+try { sqlite.exec(`ALTER TABLE honorarios_asaas_config ADD COLUMN saque_token TEXT`); } catch { /* já existe */ }
+sqlite.exec(`CREATE TABLE IF NOT EXISTS asaas_saque_validacoes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, escritorio_id INTEGER NOT NULL, em TEXT NOT NULL DEFAULT (datetime('now')),
+  tipo TEXT, transfer_id TEXT, valor REAL, decisao TEXT NOT NULL, motivo TEXT, pagamento_id INTEGER
+)`);
+app.post("/api/asaas/validar-saque", (req, res) => {
+  const token = String(req.headers["asaas-access-token"] || "");
+  const cfg = token.length >= 32 ? (sqlite.prepare(`SELECT escritorio_id FROM honorarios_asaas_config WHERE saque_token = ?`).get(token) as any) : null;
+  if (!cfg) return res.status(403).json({ status: "REFUSED", refuseReason: "Token inválido." });
+  const tipo = String(req.body?.type || "");
+  const t = req.body?.transfer || {};
+  const transferId = t.id ? String(t.id) : "";
+  const valor = Math.round((Number(t.value) || 0) * 100) / 100;
+  const decidir = (aprovar: boolean, motivo: string, pagamentoId: number | null) => {
+    sqlite.prepare(`INSERT INTO asaas_saque_validacoes (escritorio_id, tipo, transfer_id, valor, decisao, motivo, pagamento_id) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(cfg.escritorio_id, tipo || null, transferId || null, valor || null, aprovar ? "aprovado" : "recusado", motivo, pagamentoId);
+    console.log(`[asaas-saque] ${aprovar ? "APROVADO" : "RECUSADO"} ${tipo} ${transferId} ${valor.toFixed(2)} — ${motivo}`);
+    res.json(aprovar ? { status: "APPROVED" } : { status: "REFUSED", refuseReason: motivo });
+  };
+  if (tipo !== "TRANSFER" || !transferId || !(valor > 0)) return decidir(false, "Saque que o Simples Contábeis não disparou.", null);
+  const emEnvio = sqlite.prepare(`SELECT id, valor, asaas_transfer_id FROM asaas_pagamentos WHERE escritorio_id = ? AND status IN ('enviando','enviado','processando')`).all(cfg.escritorio_id) as any[];
+  const ref = String(t.externalReference || "");
+  // Acha o pagamento: pelo id da transferência (já gravado), pela referência que o site mandou, ou — quando a
+  // pergunta chega antes da resposta da criação e sem referência — pelo ÚNICO envio em curso com esse valor.
+  let pg = emEnvio.find((p) => p.asaas_transfer_id === transferId) || (ref ? emEnvio.find((p) => `sc-pg-${p.id}` === ref) : undefined);
+  if (!pg && !ref) {
+    const candidatos = emEnvio.filter((p) => !p.asaas_transfer_id && Math.abs(p.valor - valor) < 0.005);
+    if (candidatos.length === 1) pg = candidatos[0];
+  }
+  if (!pg) return decidir(false, "Transferência não foi disparada pelo Simples Contábeis.", null);
+  if (Math.abs(pg.valor - valor) >= 0.005) return decidir(false, "Valor diferente do pagamento confirmado no Simples Contábeis.", pg.id);
+  if (sqlite.prepare(`SELECT 1 FROM asaas_saque_validacoes WHERE pagamento_id = ? AND decisao = 'aprovado' AND transfer_id <> ?`).get(pg.id, transferId)) return decidir(false, "Este pagamento já foi aprovado para outra transferência.", pg.id);
+  decidir(true, "Pagamento confirmado pelo Administrador no Simples Contábeis.", pg.id);
+});
+// Endereço e token pra colar na tela de Segurança do Asaas. O token nasce aqui e só o Administrador vê.
+app.post("/api/financeiro/asaas-pagamentos/protecao", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const user = (req as any).user;
+  if (user.perfil !== "Administrador") return res.status(403).json({ error: "Só o Administrador vê os dados da proteção de saque." });
+  const cfg = honAsaasCfg(user.escritorioId);
+  let token = cfg.saque_token as string | null;
+  if (!token || req.body?.novo === true) {
+    token = "saq" + crypto.randomBytes(30).toString("base64url");
+    sqlite.prepare(`UPDATE honorarios_asaas_config SET saque_token = ? WHERE escritorio_id = ?`).run(token, user.escritorioId);
+  }
+  res.json({ url: `${HON_APP_URL}/api/asaas/validar-saque`, token });
+});
 const ASAAS_PG_TIPOS = ["funcionario", "fornecedor", "socio"];
 const ASAAS_PIX_TIPOS = ["CPF", "CNPJ", "EMAIL", "PHONE", "EVP"];
 function asaasPixNormalizar(tipo: string, chave: string): { chave?: string; error?: string } {
@@ -28275,6 +28326,7 @@ app.get("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("fina
   if (cfg.api_key_cifrada) { try { saldo = await asaas.consultarSaldo(honAsaasCred(user.escritorioId)); } catch { /* segue sem saldo */ } }
   res.json({
     conectada: !!cfg.api_key_cifrada, contaVinculada: !!cfg.conta_financeiro_id, saldo, podeEnviar: user.perfil === "Administrador",
+    protecao: { preparada: !!cfg.saque_token, ultima: sqlite.prepare(`SELECT em, decisao, valor, motivo FROM asaas_saque_validacoes WHERE escritorio_id = ? ORDER BY id DESC LIMIT 1`).get(user.escritorioId) || null },
     favorecidos: sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1 ORDER BY tipo, nome COLLATE NOCASE`).all(user.escritorioId),
     pagamentos: sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE escritorio_id = ? ORDER BY (status = 'rascunho') DESC, id DESC LIMIT 500`).all(user.escritorioId),
   });

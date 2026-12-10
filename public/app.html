@@ -18993,6 +18993,11 @@ async function renderAsaasPagamentos(){
       <div style="flex:1;"></div>
       ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
     </div>
+    ${d.podeEnviar?`<div class="card" style="padding:10px 14px; margin:0 0 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <div style="flex:1; min-width:260px; font-size:12.5px;"><b>Proteção de saque</b> — o Asaas pergunta ao site antes de soltar cada transferência pedida pela API; o site só aprova o que foi confirmado aqui.
+        <div style="color:var(--ink-soft); margin-top:2px;">${d.protecao&&d.protecao.ultima?`Última consulta do Asaas: ${dataBr(d.protecao.ultima.em)} — ${d.protecao.ultima.decisao}${d.protecao.ultima.valor?' ('+fmtMoney(d.protecao.ultima.valor)+')':''}${d.protecao.ultima.decisao==='recusado'&&d.protecao.ultima.motivo?': '+esc(d.protecao.ultima.motivo):''}`:'O Asaas ainda não consultou o site. Habilite em Asaas › Integrações › Segurança › Validação de saque via Webhook.'}</div></div>
+      <button class="btn small" id="pgProtecao">Endereço e token para o Asaas</button>
+    </div>`:''}
     <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem por Pix da conta Asaas do escritório. Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. A despesa entra no Financeiro sozinha quando a saída aparece no extrato do Asaas (salário, fornecedor ou retirada, conforme o tipo do favorecido).</p>
     <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
       <h3 style="margin:0;">Pagamentos</h3>
@@ -19080,6 +19085,18 @@ async function renderAsaasPagamentos(){
       try{ await api('/financeiro/asaas-favorecidos/'+f.id, { method:'DELETE' }); toast('Favorecido excluído.','ok'); recarregar(); }catch(e){ toast(e.message,'err'); }
     }));
   }
+  const btnProt = document.getElementById('pgProtecao');
+  if(btnProt) btnProt.addEventListener('click', async ()=>{
+    let r; try{ r = await api('/financeiro/asaas-pagamentos/protecao', { method:'POST', body:{} }); }catch(e){ return toast(e.message,'err'); }
+    openModal(`
+      <h3>Validação de saque via Webhook</h3>
+      <p style="font-size:13px; margin:0 0 10px;">No Asaas, em Integrações › Segurança, clique em "Habilitar validação" e preencha:</p>
+      <div class="field"><label>URL do Webhook</label><div class="row" style="gap:6px;"><input id="pgProtUrl" readonly value="${esc(r.url)}" style="flex:1;"><button class="btn small" data-copiar="pgProtUrl">Copiar</button></div></div>
+      <div class="field"><label>Token de autenticação</label><div class="row" style="gap:6px;"><input id="pgProtTok" readonly value="${esc(r.token)}" style="flex:1;"><button class="btn small" data-copiar="pgProtTok">Copiar</button></div></div>
+      <div style="font-size:12.5px; color:var(--ink-soft);">E-mail para notificação de erros: o seu. Deixe <b>desmarcado</b> "Validar também saques via interface" — marcado, o site recusaria os saques que você fizer direto no aplicativo do Asaas. Não passe este token a ninguém.</div>
+      <div class="modal-actions"><button class="btn primary" onclick="closeModal()">Fechar</button></div>`, 620);
+    document.querySelectorAll('[data-copiar]').forEach(b=>b.addEventListener('click', async ()=>{ try{ await navigator.clipboard.writeText(document.getElementById(b.dataset.copiar).value); toast('Copiado.','ok'); }catch(_){ document.getElementById(b.dataset.copiar).select(); } }));
+  });
   if(btnEnviar) btnEnviar.addEventListener('click', ()=>{
     const m = marcados(); if(!m.length) return;
     const total = Math.round(m.reduce((s,p)=>s+p.valor,0)*100)/100;
