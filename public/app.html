@@ -18804,13 +18804,19 @@ function assinaturaPagarModal(i, comp, aoSalvar){
 }
 // ---- Boleto de honorários no Asaas do escritório: célula e ações compartilhadas por Lançamentos e Cobranças avulsas ----
 const HON_ASAAS_STATUS = { PENDING:'Aguardando pagamento', OVERDUE:'Vencido', RECEIVED:'Pago', CONFIRMED:'Pago', RECEIVED_IN_CASH:'Baixado (recebido direto)', REFUNDED:'Estornado' };
-function honAsaasCelulaHtml(l, urlPdf, podeEditar){
+// Etiqueta com a situação do boleto no Asaas.
+function honAsaasTagHtml(l){
   const pago = ['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(l.asaas_status);
-  return `<div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center; min-width:230px; max-width:340px;"><span class="tag ${pago?'ok':l.asaas_status==='OVERDUE'?'bad':'warn'}" title="Boleto gerado na conta Asaas do escritório${l.asaas_vencimento?' — vencimento do boleto: '+l.asaas_vencimento.split('-').reverse().join('/'):''}">🏦 ${esc(HON_ASAAS_STATUS[l.asaas_status]||'Asaas')}</span>
-    ${l.boleto_path?`<a class="btn small" href="${urlPdf}" target="_blank" rel="noopener">PDF</a>`:''}
-    ${l.asaas_linha_digitavel?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">Copiar código</button>`:''}
-    ${l.asaas_invoice_url?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">Copiar link</button>`:''}
-    ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">Cancelar boleto</button>`:''}
+  return `<span class="tag ${pago?'ok':l.asaas_status==='OVERDUE'?'bad':'warn'}" style="white-space:nowrap;" title="Boleto gerado na conta Asaas do escritório${l.asaas_vencimento?' — vencimento do boleto: '+l.asaas_vencimento.split('-').reverse().join('/'):''}">🏦 ${esc(HON_ASAAS_STATUS[l.asaas_status]||'Asaas')}</span>`;
+}
+// umaLinha (Cobranças avulsas): só os botões, lado a lado e com nomes curtos — a etiqueta vai na coluna Status.
+function honAsaasCelulaHtml(l, urlPdf, podeEditar, umaLinha){
+  const pago = ['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(l.asaas_status);
+  return `<div style="display:flex; gap:4px; align-items:center; ${umaLinha?'flex-wrap:nowrap; white-space:nowrap;':'flex-wrap:wrap; min-width:230px; max-width:340px;'}">${umaLinha?'':honAsaasTagHtml(l)}
+    ${l.boleto_path?`<a class="btn small" href="${urlPdf}" target="_blank" rel="noopener" title="Abrir o PDF do boleto">PDF</a>`:''}
+    ${l.asaas_linha_digitavel?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">${umaLinha?'Código':'Copiar código'}</button>`:''}
+    ${l.asaas_invoice_url?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">${umaLinha?'Link':'Copiar link'}</button>`:''}
+    ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">${umaLinha?'Cancelar':'Cancelar boleto'}</button>`:''}
     </div>${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`;
 }
 function honAsaasLigarAcoes(raiz, basePath, recarregar){
@@ -18854,14 +18860,14 @@ async function renderHonorariosAvulsas(){
     const body = document.getElementById('avBody'); if(!body) return;
     body.innerHTML = itens.length ? itens.map(a=>`
       <tr data-id="${a.id}">
-        <td style="white-space:normal; min-width:190px;">${esc(a.empresaNome)}</td>
-        <td style="white-space:normal; min-width:220px;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
+        <td style="white-space:normal; min-width:150px;">${esc(a.empresaNome)}</td>
+        <td style="white-space:normal; min-width:160px;">${esc(a.descricao)}${a.observacao?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(a.observacao)}</div>`:''}</td>
         <td style="white-space:nowrap;">${fmtMoney(a.valor)}</td>
         <td style="white-space:nowrap;">${a.vencimento.split('-').reverse().join('/')}</td>
-        <td><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.status==='pago'&&a.data_pagamento?`<div style="font-size:11px; color:var(--ink-soft);">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}</td>
-        <td>${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar)
+        <td><span class="tag ${a.status==='pago'?'ok':a.status==='atrasado'?'bad':a.status==='cancelado'?'muted':'warn'}">${a.status}</span>${a.status==='pago'&&a.data_pagamento?`<div style="font-size:11px; color:var(--ink-soft);">${a.data_pagamento.slice(0,10).split('-').reverse().join('/')}${a.forma_pagamento?' · '+esc(a.forma_pagamento):''}</div>`:''}${a.asaas_payment_id?`<div style="margin-top:4px;">${honAsaasTagHtml(a)}</div>`:''}</td>
+        <td>${a.asaas_payment_id ? honAsaasCelulaHtml(a, '/api/financeiro/honorarios-avulsas/'+a.id+'/boleto', podeEditar, true)
           : (podePostar && asaasCfg.conectada && a.status!=='pago' && a.status!=='cancelado' ? `<button class="btn small" data-asaas-gerar="${a.id}">🏦 Gerar boleto</button>` : '<span class="tag muted">Sem boleto</span>')+(a.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(a.asaas_erro)}</div>`:'')}</td>
-        <td>${podeEditar?`<div style="display:flex; flex-wrap:wrap; gap:4px; justify-content:flex-end; min-width:150px;">${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}<button class="btn small" data-act="edit">Editar</button><button class="btn small danger" data-act="del">Excluir</button></div>`:''}</td>
+        <td>${podeEditar?`<div style="display:flex; flex-wrap:nowrap; white-space:nowrap; gap:4px; justify-content:flex-end;">${a.status!=='pago'&&a.status!=='cancelado'?`<button class="btn small" data-act="pago">Marcar pago</button>`:''}<button class="btn small" data-act="edit">Editar</button><button class="btn small danger" data-act="del">Excluir</button></div>`:''}</td>
       </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nenhuma cobrança avulsa.</div></td></tr>`;
     honAsaasLigarAcoes(body, '/financeiro/honorarios-avulsas', carregar);
     body.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click', async ()=>{
