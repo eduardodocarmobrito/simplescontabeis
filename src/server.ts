@@ -24612,17 +24612,34 @@ function financeiroTransferenciaExcluir(empresaId: number, id: number): { ok?: b
   sqlite.prepare(`DELETE FROM financeiro_transferencias WHERE id=?`).run(id);
   return { ok: true };
 }
+// Data de corte do relatório, por empresa: "considerar só títulos com vencimento de tal data em diante". Serve pra
+// quem começou a usar o Financeiro no meio do caminho e tem título antigo em aberto que não quer ver somado em
+// A receber/A pagar nem no fluxo projetado. Os títulos antigos continuam nas listas — só saem das contas do relatório.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS financeiro_relatorio_config (empresa_id INTEGER PRIMARY KEY, desde TEXT)`);
+function financeiroRelatorioDesde(empresaId: number): string | null {
+  const r = sqlite.prepare(`SELECT desde FROM financeiro_relatorio_config WHERE empresa_id = ?`).get(empresaId) as any;
+  return r?.desde && /^\d{4}-\d{2}-\d{2}$/.test(r.desde) ? r.desde : null;
+}
+function financeiroRelatorioDefinirDesde(empresaId: number, body: any): { ok?: boolean; desde?: string | null; error?: string } {
+  const bruto = String(body?.desde || "").trim();
+  if (bruto && !/^\d{4}-\d{2}-\d{2}$/.test(bruto)) return { error: "Data inválida." };
+  sqlite.prepare(`INSERT INTO financeiro_relatorio_config (empresa_id, desde) VALUES (?, ?) ON CONFLICT(empresa_id) DO UPDATE SET desde = excluded.desde`).run(empresaId, bruto || null);
+  return { ok: true, desde: bruto || null };
+}
 function financeiroRelatorio(empresaId: number, granularidade: "dia" | "semana" | "mes" = "semana") {
   const hoje = new Date().toISOString().slice(0, 10);
+  const desde = financeiroRelatorioDesde(empresaId);
+  // Vai no fim das consultas de título em aberto; '0001-01-01' quando não há corte.
+  const corteSql = ` AND date(vencimento) >= date('${desde || "0001-01-01"}')`;
   const contasAtivas = financeiroContasComSaldo(empresaId).filter((c: any) => c.ativo);
   const saldoTotalContas = contasAtivas.reduce((s: number, c: any) => s + (c.saldoAtual || 0), 0);
 
   const resumoLado = (tabela: "financeiro_pagar" | "financeiro_receber") => {
     const pendente = sqlite
-      .prepare(`SELECT COUNT(*) as qtd, COALESCE(SUM(valor),0) as valor FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) >= date(?)`)
+      .prepare(`SELECT COUNT(*) as qtd, COALESCE(SUM(valor),0) as valor FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) >= date(?)${corteSql}`)
       .get(empresaId, hoje) as any;
     const atrasado = sqlite
-      .prepare(`SELECT COUNT(*) as qtd, COALESCE(SUM(valor),0) as valor FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) < date(?)`)
+      .prepare(`SELECT COUNT(*) as qtd, COALESCE(SUM(valor),0) as valor FROM ${tabela} WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) < date(?)${corteSql}`)
       .get(empresaId, hoje) as any;
     const campoData = tabela === "financeiro_pagar" ? "data_pagamento" : "data_recebimento";
     const baixadoMes = sqlite
@@ -24640,10 +24657,10 @@ function financeiroRelatorio(empresaId: number, granularidade: "dia" | "semana" 
     : new Date(hojeDate.getTime() + N * (granularidade === "dia" ? 1 : 7) * 86400000);
   const fimHorizonteIso = fimHorizonte.toISOString().slice(0, 10);
   const pendentesReceber = sqlite
-    .prepare(`SELECT vencimento, valor FROM financeiro_receber WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) <= date(?)`)
+    .prepare(`SELECT vencimento, valor FROM financeiro_receber WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) <= date(?)${corteSql}`)
     .all(empresaId, fimHorizonteIso) as any[];
   const pendentesPagar = sqlite
-    .prepare(`SELECT vencimento, valor FROM financeiro_pagar WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) <= date(?)`)
+    .prepare(`SELECT vencimento, valor FROM financeiro_pagar WHERE empresa_id = ? AND status = 'pendente' AND date(vencimento) <= date(?)${corteSql}`)
     .all(empresaId, fimHorizonteIso) as any[];
   const indiceDe = (vencimentoIso: string) => {
     const v = new Date(vencimentoIso + "T00:00:00");
@@ -24674,6 +24691,7 @@ function financeiroRelatorio(empresaId: number, granularidade: "dia" | "semana" 
     receber: resumoLado("financeiro_receber"),
     fluxoCaixa,
     granularidade,
+    desde,
   };
 }
 // ---- Renegociação de título ----
@@ -24975,6 +24993,11 @@ function granularidadeDaQuery(req: express.Request): "dia" | "semana" | "mes" {
   const g = String(req.query.granularidade || "");
   return g === "dia" || g === "mes" ? g : "semana";
 }
+app.put("/api/financeiro/minha-empresa/relatorios/desde", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
+  const r = financeiroRelatorioDefinirDesde((req as any).user.empresaId, req.body);
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json(r);
+});
 app.get("/api/financeiro/minha-empresa/relatorios", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   res.json(financeiroRelatorio((req as any).user.empresaId, granularidadeDaQuery(req)));
 });
@@ -26080,6 +26103,13 @@ app.delete("/api/financeiro/empresas/:empresaId/contas/:id", blockCliente, requi
   if (emUso.c > 0) return res.status(409).json({ error: "Esta conta já está usada em algum título — desative em vez de excluir." });
   sqlite.prepare(`DELETE FROM financeiro_contas WHERE id = ?`).run(Number(req.params.id));
   res.json({ ok: true });
+});
+app.put("/api/financeiro/empresas/:empresaId/relatorios/desde", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const empresaId = Number(req.params.empresaId);
+  if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const r = financeiroRelatorioDefinirDesde(empresaId, req.body);
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json(r);
 });
 app.get("/api/financeiro/empresas/:empresaId/relatorios", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);

@@ -17293,6 +17293,8 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
 // Drill-down do "Resumo de títulos": lista QUAIS títulos compõem cada número (a vencer / vencido /
 // baixado este mês), pedido do usuário. Busca a lista completa de pagar/receber e filtra no cliente
 // com os mesmos critérios dos buckets do backend (pendente>=hoje, pendente<hoje, pago no mês atual).
+// Data de corte do relatório da empresa aberta ("considerar só vencimento de tal data em diante"); '' = sem corte.
+let FIN_REL_DESDE = '';
 async function finAbrirTitulosResumo(basePath, tipo, bucket, label){
   openModal(`<h3 style="margin:0 0 12px;">${esc(label)}</h3><div id="finDrillBody"><div class="empty-state">Carregando…</div></div>`, bucket==='aberto'?'860px':'660px');
   let items;
@@ -17303,12 +17305,14 @@ async function finAbrirTitulosResumo(basePath, tipo, bucket, label){
   const ehReceber = tipo==='receber';
   const dataBaixaDe = it => ehReceber ? it.dataRecebimento : it.dataPagamento;
   let filtro;
-  if(bucket==='pendente') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) >= hoje;
-  else if(bucket==='atrasado') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) < hoje;
-  else if(bucket==='aberto') filtro = it => it.status==='pendente';
+  const noCorte = it => !FIN_REL_DESDE || String(it.vencimento).slice(0,10) >= FIN_REL_DESDE;
+  if(bucket==='pendente') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) >= hoje && noCorte(it);
+  else if(bucket==='atrasado') filtro = it => it.status==='pendente' && String(it.vencimento).slice(0,10) < hoje && noCorte(it);
+  else if(bucket==='aberto') filtro = it => it.status==='pendente' && noCorte(it);
   else filtro = it => it.status==='pago' && dataBaixaDe(it) && String(dataBaixaDe(it)).slice(0,7)===mes;
   const lista = items.filter(filtro);
   const total = lista.reduce((s,it)=>s+(Number(it.valor)||0),0);
+  const foraDoCorte = bucket==='baixadoMes' ? [] : items.filter(it=>it.status==='pendente' && !noCorte(it));
   const body = document.getElementById('finDrillBody');
   if(!body) return;
   if(!lista.length){ body.innerHTML = `<div class="empty-state">Nenhum título nesse grupo.</div>`; return; }
@@ -17332,7 +17336,7 @@ async function finAbrirTitulosResumo(basePath, tipo, bucket, label){
     const corV = ehReceber ? 'var(--accent-deep)' : 'var(--debit)';
     body.innerHTML = `
       <div class="card" style="margin:0 0 12px; background:var(--paper);">
-        <div style="font-size:12px; color:var(--ink-soft); margin-bottom:6px;">Como se chega nesse número: todo título lançado em ${ehReceber?'A Receber':'A Pagar'} que ainda não foi baixado.</div>
+        <div style="font-size:12px; color:var(--ink-soft); margin-bottom:6px;">Como se chega nesse número: todo título lançado em ${ehReceber?'A Receber':'A Pagar'} que ainda não foi baixado${FIN_REL_DESDE?`, com vencimento de <b>${fmtDateIso(FIN_REL_DESDE)}</b> em diante`:''}.${foraDoCorte.length?` Ficaram de fora ${foraDoCorte.length} título(s) mais antigo(s), somando ${fmtMoney(foraDoCorte.reduce((s,it)=>s+(Number(it.valor)||0),0))} — continuam em aberto na lista de ${ehReceber?'A Receber':'A Pagar'}.`:''}</div>
         <table class="data-table" style="font-size:13px;">
           <tbody>
             <tr><td>A vencer (vencimento de hoje em diante)</td><td style="text-align:right;">${aVencer.length} título(s)</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(soma(aVencer))}</td></tr>
@@ -17409,6 +17413,7 @@ async function finRenderRelatorios(basePath, containerId){
     try{ d = await api(basePath+'/relatorios?granularidade='+gran); }
     catch(e){ box.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
     gran = d.granularidade || gran;
+    FIN_REL_DESDE = d.desde || '';
     const info = GRAN_INFO[gran] || GRAN_INFO.semana;
     const resultadoProjetado = d.receber.pendente.valor + d.receber.atrasado.valor - d.pagar.pendente.valor - d.pagar.atrasado.valor;
     const maxFluxo = Math.max(...d.fluxoCaixa.map(f=>Math.max(f.entradas,f.saidas)), 1);
@@ -17421,7 +17426,8 @@ async function finRenderRelatorios(basePath, containerId){
     };
     const btnGran = g=>`<button type="button" class="btn small fin-gran${g===gran?' primary':''}" data-gran="${g}" style="${g===gran?'':'background:var(--paper);'}">${GRAN_INFO[g].label}</button>`;
     box.innerHTML = `
-    <div class="row" style="gap:8px; justify-content:flex-end; margin-bottom:10px;">
+    <div class="row" style="gap:8px; justify-content:flex-end; align-items:flex-end; flex-wrap:wrap; margin-bottom:10px;">
+      <div class="field" style="margin:0 auto 0 0; min-width:230px;"><label title="Títulos em aberto com vencimento anterior a esta data ficam fora de A receber, A pagar e do fluxo projetado. Deixe em branco pra considerar tudo.">Considerar vencimentos a partir de</label><input id="finRelDesde" type="date" value="${esc(FIN_REL_DESDE)}"></div>
       <a class="btn small" href="/api${basePath}/relatorios/pdf" target="_blank" rel="noopener">📄 Exportar PDF</a>
       <a class="btn small" href="/api${basePath}/relatorios/csv">📊 Exportar Excel</a>
     </div>
@@ -17476,6 +17482,10 @@ async function finRenderRelatorios(basePath, containerId){
     </div>
     <div id="finRelExtras"></div>`;
     box.querySelectorAll('.fin-gran').forEach(b=> b.addEventListener('click', ()=> render(b.dataset.gran)));
+    document.getElementById('finRelDesde').addEventListener('change', async ev=>{
+      try{ await api(basePath+'/relatorios/desde', { method:'PUT', body:{ desde: ev.target.value } }); render(gran); }
+      catch(e){ toast(e.message,'err'); ev.target.value = FIN_REL_DESDE; }
+    });
     box.querySelectorAll('.fin-drill').forEach(el=> el.addEventListener('click', ()=> finAbrirTitulosResumo(basePath, el.dataset.tipo, el.dataset.bucket, el.dataset.label)));
     document.getElementById('finRelExtras').innerHTML = `
     <div class="card" style="margin-top:12px;">
