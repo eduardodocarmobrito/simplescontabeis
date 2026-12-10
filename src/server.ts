@@ -28431,6 +28431,24 @@ app.post("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("fin
   const competencia = /^\d{4}-\d{2}$/.test(String(req.body?.competencia || "")) ? String(req.body.competencia) : null;
   res.json({ ok: true, id: asaasPgCriarRascunho(user.escritorioId, f, valor, String(req.body?.descricao || "").trim() || f.descricao_padrao || null, competencia, user.nome || user.email || "") });
 });
+// Comprovante da transferência (página oficial do Asaas, com opção de baixar/imprimir). Se o endereço ainda não
+// foi gravado — o Asaas só gera depois que o Pix conclui —, busca na hora e guarda.
+app.get("/api/financeiro/asaas-pagamentos/:id/comprovante", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
+  const user = (req as any).user;
+  const p = sqlite.prepare(`SELECT id, asaas_transfer_id, comprovante_url FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ?`).get(Number(req.params.id), user.escritorioId) as any;
+  if (!p) return res.status(404).send("Pagamento não encontrado.");
+  let url: string | null = p.comprovante_url;
+  if (!url && p.asaas_transfer_id) {
+    try {
+      url = (await asaas.consultarTransferencia(p.asaas_transfer_id, honAsaasCred(user.escritorioId))).comprovanteUrl;
+      if (url) sqlite.prepare(`UPDATE asaas_pagamentos SET comprovante_url = ? WHERE id = ?`).run(url, p.id);
+    } catch (e: any) { return res.status(502).send(`Não consegui buscar o comprovante no Asaas: ${e?.message || e}`); }
+  }
+  let ok = false;
+  try { const h = new URL(url || "").hostname; ok = h === "asaas.com" || h.endsWith(".asaas.com"); } catch { /* endereço inválido */ }
+  if (!url || !ok) return res.status(404).send("O Asaas ainda não gerou o comprovante desta transferência. Tente de novo em alguns minutos.");
+  res.redirect(url);
+});
 app.put("/api/financeiro/asaas-pagamentos/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const user = (req as any).user, id = Number(req.params.id);
   const l = sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ?`).get(id, user.escritorioId) as any;

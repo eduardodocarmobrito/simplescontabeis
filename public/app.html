@@ -19047,7 +19047,7 @@ async function renderAsaasPagamentos(){
         <td style="white-space:nowrap; font-weight:600;">${fmtMoney(p.valor)}</td>
         <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
         <td><div style="display:flex; gap:4px; justify-content:flex-end; flex-wrap:nowrap; white-space:nowrap;">
-          ${p.comprovante_url?`<a class="btn small" href="${esc(p.comprovante_url)}" target="_blank" rel="noopener">Comprovante</a>`:''}
+          ${p.comprovante_url||(p.status==='pago'&&p.asaas_transfer_id)?`<a class="btn small" href="/api/financeiro/asaas-pagamentos/${p.id}/comprovante" target="_blank" rel="noopener" title="Comprovante da transferência" aria-label="Comprovante da transferência" style="padding:4px 8px;">📎</a>`:''}
           ${p.status==='verificar'&&d.podeEnviar?`<button class="btn small" data-pg-act="saiu">Saiu no Asaas</button><button class="btn small" data-pg-act="naosaiu">Não saiu</button>`:''}
           ${p.status==='rascunho'&&podeEditar?`<button class="btn small" data-pg-act="edit">Editar</button><button class="btn small danger" data-pg-act="del">Excluir</button>`:''}
         </div></td>
