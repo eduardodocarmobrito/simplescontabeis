@@ -26052,7 +26052,11 @@ app.get("/api/financeiro/empresas/:empresaId/contas", blockCliente, requirePermi
   const empresaId = Number(req.params.empresaId);
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   const items = financeiroContasComSaldo(empresaId);
-  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo })) });
+  // Conta ligada à conta Asaas do escritório (saldo e extrato vêm de lá) — ver honAsaasSincronizarExtrato.
+  const cfgAsaas = honAsaasCfg((req as any).user.escritorioId);
+  const asaasConectada = !!cfgAsaas.api_key_cifrada;
+  const contaAsaas = Number(cfgAsaas.conta_financeiro_id) || 0;
+  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo, asaas: asaasConectada && r.id === contaAsaas, asaasPodeVincular: asaasConectada && !contaAsaas })) });
 });
 app.get("/api/financeiro/empresas/:empresaId/contas/:id/saldo-mensal", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);
@@ -28021,6 +28025,108 @@ setInterval(() => {
   } catch (e: any) { console.error("[honorarios-asaas] geração automática:", e.message); }
 }, 30 * 60_000);
 
+// ---- Conta do Financeiro ligada à conta Asaas do escritório ----
+// Uma conta cadastrada em Financeiro › Contas (da empresa do próprio escritório) representa a conta Asaas. Ligada,
+// o EXTRATO do Asaas entra nela como entra o .ofx de um banco — cobrança recebida, taxa, transferência pro banco —
+// e passa pela mesma conciliação (baixa automática do título de mesmo valor, aprendizado, "A revisar"). O id do
+// movimento no Asaas faz o papel do FITID, então sincronizar de novo nunca duplica. O saldo mostrado ao lado é o
+// que o próprio Asaas informa, pra conferir com o saldo calculado da conta.
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(honorarios_asaas_config)`).all() as any[];
+  if (!cols.some((c) => c.name === "conta_financeiro_id")) sqlite.exec(`ALTER TABLE honorarios_asaas_config ADD COLUMN conta_financeiro_id INTEGER`);
+  if (!cols.some((c) => c.name === "extrato_sinc_em")) sqlite.exec(`ALTER TABLE honorarios_asaas_config ADD COLUMN extrato_sinc_em TEXT`);
+  if (!cols.some((c) => c.name === "extrato_erro")) sqlite.exec(`ALTER TABLE honorarios_asaas_config ADD COLUMN extrato_erro TEXT`);
+}
+const HON_ASAAS_TIPO_EXTRATO: Record<string, string> = {
+  PAYMENT_RECEIVED: "Cobrança recebida", PAYMENT_FEE: "Taxa de cobrança", TRANSFER: "Transferência", TRANSFER_FEE: "Taxa de transferência",
+  PAYMENT_REVERSAL: "Estorno de cobrança", PAYMENT_FEE_REVERSAL: "Estorno de taxa", REFUND_REQUEST_FEE: "Taxa de estorno", PIX_TRANSACTION_DEBIT: "Pix enviado",
+  PIX_TRANSACTION_CREDIT: "Pix recebido", BILL_PAYMENT: "Pagamento de conta", NOTIFICATION_FEE: "Taxa de notificação", RECEIVABLE_ANTICIPATION_GROSS_CREDIT: "Antecipação",
+};
+function honAsaasContaVinculada(escritorioId: number): { cfg: any; conta: any } | null {
+  const cfg = honAsaasCfg(escritorioId);
+  if (!cfg.api_key_cifrada || !cfg.conta_financeiro_id) return null;
+  const conta = sqlite.prepare(`SELECT c.id, c.empresa_id, c.nome FROM financeiro_contas c JOIN empresas e ON e.id = c.empresa_id WHERE c.id = ? AND e.escritorio_id = ?`).get(cfg.conta_financeiro_id, escritorioId) as any;
+  return conta ? { cfg, conta } : null;
+}
+const honAsaasSincronizando = new Set<number>();
+async function honAsaasSincronizarExtrato(escritorioId: number): Promise<{ total: number; novas: number; conciliadasAuto: number; pendentes: number; saldoAsaas: number | null }> {
+  const v = honAsaasContaVinculada(escritorioId);
+  if (!v) throw new Error("Nenhuma conta do Financeiro está ligada ao Asaas.");
+  if (honAsaasSincronizando.has(escritorioId)) throw new Error("Já há uma atualização do Asaas em andamento — aguarde alguns segundos.");
+  honAsaasSincronizando.add(escritorioId);
+  try {
+    const cred = honAsaasCred(escritorioId);
+    // Do último movimento já gravado menos 5 dias (o Asaas lança taxa/estorno com data retroativa); na primeira vez, 1 ano.
+    const ultimo = (sqlite.prepare(`SELECT MAX(data) d FROM financeiro_ofx_transacoes WHERE conta_id = ?`).get(v.conta.id) as any)?.d as string | null;
+    const base = ultimo ? new Date(Date.parse(ultimo + "T12:00:00Z") - 5 * 86400000) : new Date(Date.now() - 365 * 86400000);
+    const hoje = new Date().toISOString().slice(0, 10);
+    const movimentos = await asaas.listarExtrato(base.toISOString().slice(0, 10), hoje, cred);
+    const transacoes: ofx.OfxTransacao[] = movimentos.map((m) => ({
+      fitid: `asaas:${m.id}`,
+      data: m.data,
+      valor: m.valor,
+      descricao: m.descricao || HON_ASAAS_TIPO_EXTRATO[m.tipo] || m.tipo || "Movimento Asaas",
+      tipoOfx: m.tipo.slice(0, 40),
+    }));
+    // Só o FITID decide o que é repetido: duas taxas iguais no mesmo dia são dois movimentos de verdade no Asaas.
+    const insert = sqlite.prepare(`INSERT OR IGNORE INTO financeiro_ofx_transacoes (empresa_id, conta_id, fitid, data, valor, descricao, tipo_ofx) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    const novasIds: number[] = [];
+    for (const t of transacoes) {
+      const r = insert.run(v.conta.empresa_id, v.conta.id, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
+      if (r.changes > 0) novasIds.push(Number(r.lastInsertRowid));
+    }
+    const conciliadasAuto = novasIds.length ? financeiroOfxAutoConciliar(v.conta.empresa_id, novasIds) : 0;
+    if (novasIds.length) financeiroOfxReaplicarAprendizado(v.conta.empresa_id);
+    let saldoAsaas: number | null = null;
+    try { saldoAsaas = await asaas.consultarSaldo(cred); } catch { /* segue sem o saldo */ }
+    sqlite.prepare(`UPDATE honorarios_asaas_config SET extrato_sinc_em = datetime('now'), extrato_erro = NULL WHERE escritorio_id = ?`).run(escritorioId);
+    return { total: transacoes.length, novas: novasIds.length, conciliadasAuto, pendentes: novasIds.length - conciliadasAuto, saldoAsaas };
+  } catch (e: any) {
+    sqlite.prepare(`UPDATE honorarios_asaas_config SET extrato_erro = ? WHERE escritorio_id = ?`).run(String(e?.message || e).slice(0, 300), escritorioId);
+    throw e;
+  } finally { honAsaasSincronizando.delete(escritorioId); }
+}
+// Atualiza sozinho a cada 30 minutos (e 3 minutos depois de o servidor subir).
+async function honAsaasSincronizarTodos(): Promise<void> {
+  for (const c of sqlite.prepare(`SELECT escritorio_id FROM honorarios_asaas_config WHERE api_key_cifrada IS NOT NULL AND conta_financeiro_id IS NOT NULL`).all() as any[]) {
+    try { const r = await honAsaasSincronizarExtrato(c.escritorio_id); if (r.novas) console.log(`[honorarios-asaas] extrato: ${r.novas} movimento(s) novo(s), ${r.conciliadasAuto} conciliado(s) — escritório ${c.escritorio_id}`); }
+    catch (e: any) { console.error(`[honorarios-asaas] extrato do escritório ${c.escritorio_id}: ${e?.message || e}`); }
+  }
+}
+setInterval(() => { honAsaasSincronizarTodos().catch(() => {}); }, 30 * 60_000);
+setTimeout(() => { honAsaasSincronizarTodos().catch(() => {}); }, 180_000);
+function honAsaasContaDaRota(req: express.Request): { escritorioId: number; empresaId: number; contaId: number } | null {
+  const user = (req as any).user, empresaId = Number(req.params.empresaId), contaId = Number(req.params.id);
+  if (!podeAcessarEmpresa(user, empresaId)) return null;
+  const conta = sqlite.prepare(`SELECT c.id FROM financeiro_contas c JOIN empresas e ON e.id = c.empresa_id WHERE c.id = ? AND c.empresa_id = ? AND e.escritorio_id = ?`).get(contaId, empresaId, user.escritorioId);
+  return conta ? { escritorioId: user.escritorioId, empresaId, contaId } : null;
+}
+app.put("/api/financeiro/empresas/:empresaId/contas/:id/asaas-vinculo", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const r = honAsaasContaDaRota(req);
+  if (!r) return res.status(404).json({ error: "Conta não encontrada." });
+  const cfg = honAsaasCfg(r.escritorioId);
+  if (!cfg.api_key_cifrada) return res.status(400).json({ error: "Conecte primeiro a conta Asaas do escritório em Financeiro › Configuração envio de boletos." });
+  if (req.body?.vincular) {
+    if (cfg.conta_financeiro_id && Number(cfg.conta_financeiro_id) !== r.contaId) return res.status(409).json({ error: "Já existe outra conta ligada ao Asaas. Desvincule aquela antes." });
+    sqlite.prepare(`UPDATE honorarios_asaas_config SET conta_financeiro_id = ? WHERE escritorio_id = ?`).run(r.contaId, r.escritorioId);
+  } else if (Number(cfg.conta_financeiro_id) === r.contaId) {
+    sqlite.prepare(`UPDATE honorarios_asaas_config SET conta_financeiro_id = NULL WHERE escritorio_id = ?`).run(r.escritorioId);
+  }
+  res.json({ ok: true });
+});
+app.post("/api/financeiro/empresas/:empresaId/contas/:id/asaas-sincronizar", blockCliente, requirePermissao("financeiro", "postar"), async (req, res) => {
+  const r = honAsaasContaDaRota(req);
+  if (!r || Number(honAsaasCfg(r.escritorioId).conta_financeiro_id) !== r.contaId) return res.status(404).json({ error: "Esta conta não está ligada ao Asaas." });
+  try { res.json({ ok: true, ...(await honAsaasSincronizarExtrato(r.escritorioId)) }); }
+  catch (e: any) { res.status(502).json({ error: `Não consegui atualizar pelo Asaas: ${e?.message || e}` }); }
+});
+app.get("/api/financeiro/empresas/:empresaId/contas/:id/asaas-saldo", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
+  const r = honAsaasContaDaRota(req);
+  const cfg = r ? honAsaasCfg(r.escritorioId) : null;
+  if (!r || !cfg || Number(cfg.conta_financeiro_id) !== r.contaId) return res.status(404).json({ error: "Esta conta não está ligada ao Asaas." });
+  try { res.json({ saldo: await asaas.consultarSaldo(honAsaasCred(r.escritorioId)), atualizadoEm: cfg.extrato_sinc_em || null, erro: cfg.extrato_erro || null }); }
+  catch (e: any) { res.status(502).json({ error: `Não consegui consultar o saldo no Asaas: ${e?.message || e}` }); }
+});
 function honAsaasCfgPublica(cfg: any) {
   return { conectada: !!cfg.api_key_cifrada, contaNome: cfg.conta_nome || "", contaCnpj: cfg.conta_cnpj || "", contaEmail: cfg.conta_email || "", avisoPagamentoOk: !!cfg.webhook_id, avisoPagamentoErro: cfg.webhook_erro || "",
     geracaoAutomatica: !!cfg.geracao_automatica, diaGeracao: Number(cfg.dia_geracao) || 1, ultimaGeracao: cfg.ultima_geracao || "", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentual: Number(cfg.juros_percentual) || 0, avisoAsaas: !!cfg.aviso_asaas };

@@ -16187,13 +16187,15 @@ async function finRenderContas(basePath, containerId, podeEditar){
         <tbody>
           ${items.length? items.map(c=>`
             <tr>
-              <td><b>${esc(c.nome)}</b></td>
+              <td><b>${esc(c.nome)}</b>${c.asaas?' <span class="tag ok" style="font-size:10.5px;" title="Ligada à conta Asaas do escritório: o extrato e o saldo vêm de lá">🔗 Asaas</span>':''}</td>
               <td>${TIPO_LABEL[c.tipo]||c.tipo}</td>
               <td style="white-space:nowrap;">${c.numero?`${c.agencia?esc(c.agencia)+' / ':''}${esc(c.numero)}`:'<span class="mut">—</span>'}</td>
               <td>${fmtMoney(c.saldoInicial||0)}</td>
-              <td style="font-weight:600; ${c.saldoAtual<0?'color:var(--debit);':''}">${fmtMoney(c.saldoAtual||0)}</td>
+              <td style="font-weight:600; ${c.saldoAtual<0?'color:var(--debit);':''}">${fmtMoney(c.saldoAtual||0)}${c.asaas?`<div class="finAsaasSaldo" data-id="${c.id}" data-calc="${c.saldoAtual||0}" style="font-weight:400; font-size:11.5px; color:var(--ink-soft); white-space:nowrap;">no Asaas: consultando…</div>`:''}</td>
               <td><span class="tag ${c.ativo?'ok':'muted'}">${c.ativo?'Ativa':'Inativa'}</span></td>
               <td style="text-align:right; white-space:nowrap;">
+                ${c.asaas?`<button class="btn small" data-id="${c.id}" data-act="asaas-sinc" title="Busca agora no Asaas as cobranças recebidas, taxas e transferências">🔄 Atualizar do Asaas</button>${podeEditar?` <button class="btn small" data-id="${c.id}" data-act="asaas-desvincular" title="Deixa de buscar o extrato do Asaas para esta conta (nada é apagado)">Desvincular</button>`:''}`:''}
+                ${!c.asaas&&c.asaasPodeVincular&&podeEditar&&c.ativo?`<button class="btn small" data-id="${c.id}" data-act="asaas-vincular" title="Esta conta passa a receber o extrato e mostrar o saldo da conta Asaas do escritório">🔗 Vincular ao Asaas</button>`:''}
                 ${ehCliente?`<button class="btn small" data-id="${c.id}" data-act="conciliar">📄 Conciliar extrato</button>`:''}
                 ${podeEditar?`<button class="btn small" data-id="${c.id}" data-act="editar">Editar</button>
                 <button class="btn small" data-id="${c.id}" data-act="excluir">Excluir</button>`:''}
@@ -16233,6 +16235,30 @@ async function finRenderContas(basePath, containerId, podeEditar){
   }));
   finSaldoMensalRender(basePath, items);
   const recarregar = ()=>finRenderContas(basePath, containerId, podeEditar);
+  // Conta ligada ao Asaas: saldo que o Asaas informa (pra comparar com o calculado), atualizar e vincular.
+  box.querySelectorAll('.finAsaasSaldo').forEach(async el=>{
+    try{
+      const r = await api(`${basePath}/contas/${el.dataset.id}/asaas-saldo`);
+      const dif = Math.round((Number(el.dataset.calc) - r.saldo)*100)/100;
+      el.innerHTML = `no Asaas: <b>${fmtMoney(r.saldo)}</b>${Math.abs(dif)>=0.01?` <span style="color:var(--debit);" title="Diferença entre o saldo calculado aqui e o saldo do Asaas — costuma ser movimento ainda em A revisar na Conciliação">· diferença ${fmtMoney(dif)}</span>`:' <span style="color:var(--credit);">✓ confere</span>'}${r.erro?`<div style="color:var(--debit); white-space:normal;">${esc(r.erro)}</div>`:''}`;
+    }catch(e){ el.textContent = 'no Asaas: não consegui consultar'; el.title = e.message; }
+  });
+  box.querySelectorAll('[data-act="asaas-sinc"]').forEach(b=>b.addEventListener('click', async ()=>{
+    b.disabled = true; b.textContent = 'Atualizando…';
+    try{ const r = await api(`${basePath}/contas/${b.dataset.id}/asaas-sincronizar`, { method:'POST' }); toast(r.novas?`${r.novas} movimento(s) novo(s) do Asaas · ${r.conciliadasAuto} conciliado(s) sozinho(s) · ${r.pendentes} pra revisar na Conciliação.`:'Nenhum movimento novo no Asaas.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  box.querySelectorAll('[data-act="asaas-vincular"],[data-act="asaas-desvincular"]').forEach(b=>b.addEventListener('click', async ()=>{
+    const vincular = b.dataset.act==='asaas-vincular';
+    if(!vincular && !confirmar('Desvincular esta conta do Asaas? O que já foi trazido continua aqui; só para de atualizar.')) return;
+    try{
+      await api(`${basePath}/contas/${b.dataset.id}/asaas-vinculo`, { method:'PUT', body:{ vincular } });
+      if(vincular){ try{ await api(`${basePath}/contas/${b.dataset.id}/asaas-sincronizar`, { method:'POST' }); }catch(_){} }
+      toast(vincular?'Conta ligada ao Asaas.':'Conta desvinculada do Asaas.','ok');
+    }catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
   if(!podeEditar) return;
   document.getElementById('btnNovaConta').addEventListener('click', ()=>finContaModal(basePath, null, recarregar));
   const btnTransferir = document.getElementById('btnTransferir');
@@ -16464,6 +16490,7 @@ async function finRenderConciliacao(basePath, containerId){
         <select id="concilConta">${ativas.map(c=>`<option value="${c.id}" ${c.id===FIN_CONCIL_CONTA?'selected':''}>${esc(c.nome)} (${TIPO_LABEL[c.tipo]||c.tipo})</option>`).join('')}</select>
       </div>
       <button class="btn primary" id="btnConcilImportar">⬆️ Importar extrato (.ofx)</button>
+      <button class="btn primary" id="btnConcilAsaas" style="display:none;" title="Busca agora no Asaas as cobranças recebidas, taxas e transferências desta conta">🔄 Atualizar do Asaas</button>
       <input type="file" id="concilInput" accept=".ofx" style="display:none;">
       ${dateFieldHtml('concilDe','De',FIN_CONCIL_DE)}
       ${dateFieldHtml('concilAte','Até',FIN_CONCIL_ATE)}
@@ -16480,7 +16507,24 @@ async function finRenderConciliacao(basePath, containerId){
   `;
   const marcarTab = ()=> box.querySelectorAll('#concilTabs .tab').forEach(x=>x.classList.toggle('active', x.dataset.status===FIN_CONCIL_STATUS));
   marcarTab();
-  document.getElementById('concilConta').addEventListener('change', e=>{ FIN_CONCIL_CONTA = Number(e.target.value); document.getElementById('concilResultado').innerHTML=''; carregar(); });
+  // Conta ligada ao Asaas não importa .ofx: o extrato vem direto do Asaas.
+  const ajustarBotoesConta = ()=>{
+    const ehAsaas = !!(ativas.find(c=>c.id===FIN_CONCIL_CONTA)||{}).asaas;
+    document.getElementById('btnConcilImportar').style.display = ehAsaas ? 'none' : '';
+    document.getElementById('btnConcilAsaas').style.display = ehAsaas ? '' : 'none';
+  };
+  ajustarBotoesConta();
+  document.getElementById('btnConcilAsaas').addEventListener('click', async ev=>{
+    const b = ev.currentTarget, resEl = document.getElementById('concilResultado');
+    b.disabled = true; resEl.innerHTML = '<div class="empty-state" style="padding:8px;">Buscando no Asaas…</div>';
+    try{
+      const r = await api(basePath+'/contas/'+FIN_CONCIL_CONTA+'/asaas-sincronizar', { method:'POST' });
+      resEl.innerHTML = `<div class="card" style="margin:0 0 10px; background:var(--paper);"><b>${r.novas}</b> movimento(s) novo(s) do Asaas · <b style="color:#059669;">${r.conciliadasAuto} baixado(s) automaticamente</b> · <b>${r.pendentes}</b> pra revisar.${r.saldoAsaas!=null?`<div style="margin-top:6px; font-size:12.5px;">Saldo na conta Asaas agora: <b>${fmtMoney(r.saldoAsaas)}</b></div>`:''}</div>`;
+      FIN_CONCIL_STATUS = 'pendente'; marcarTab(); carregar();
+    }catch(e){ resEl.innerHTML=''; toast(e.message,'err'); }
+    b.disabled = false;
+  });
+  document.getElementById('concilConta').addEventListener('change', e=>{ FIN_CONCIL_CONTA = Number(e.target.value); document.getElementById('concilResultado').innerHTML=''; ajustarBotoesConta(); carregar(); });
   setupDatePicker('concilDe','concilDe_text');
   setupDatePicker('concilAte','concilAte_text');
   document.getElementById('concilDe').addEventListener('change', e=>{ FIN_CONCIL_DE = e.target.value; pintarItens(); });

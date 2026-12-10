@@ -106,6 +106,23 @@ export async function consultarSaldo(cred?: CredAsaas): Promise<number> {
   if (!r.ok || typeof r.corpo?.balance !== "number") throw new Error(mensagemErroAsaas(r));
   return r.corpo.balance;
 }
+// Extrato da conta Asaas (GET /financialTransactions): cada linha é uma entrada ou saída de saldo — cobrança
+// recebida, taxa, transferência pro banco, estorno. O valor já vem com sinal (taxa e saída negativas).
+export interface MovimentoAsaas { id: string; data: string; valor: number; saldo: number | null; tipo: string; descricao: string; paymentId: string | null }
+export async function listarExtrato(desde: string, ate: string, cred: CredAsaas): Promise<MovimentoAsaas[]> {
+  const itens: MovimentoAsaas[] = [];
+  for (let offset = 0; offset < 10000; offset += 100) {
+    const r = await chamarAsaas("GET", `/financialTransactions?startDate=${desde}&finishDate=${ate}&limit=100&offset=${offset}&order=asc`, undefined, cred);
+    if (!r.ok || !Array.isArray(r.corpo?.data)) throw new Error(mensagemErroAsaas(r));
+    for (const t of r.corpo.data) {
+      const valor = Number(t.value), data = String(t.date || "").slice(0, 10);
+      if (!t.id || !Number.isFinite(valor) || !/^\d{4}-\d{2}-\d{2}$/.test(data)) continue;
+      itens.push({ id: String(t.id), data, valor, saldo: typeof t.balance === "number" ? t.balance : null, tipo: String(t.type || ""), descricao: String(t.description || "").trim(), paymentId: t.paymentId ? String(t.paymentId) : null });
+    }
+    if (!r.corpo.hasMore) break;
+  }
+  return itens;
+}
 export interface CobrancaAsaas {
   id: string;
   status: string;
