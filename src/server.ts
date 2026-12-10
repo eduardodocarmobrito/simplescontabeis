@@ -24609,6 +24609,8 @@ function financeiroTransferenciaCriar(empresaId: number, body: any, userId: numb
 function financeiroTransferenciaExcluir(empresaId: number, id: number): { ok?: boolean; error?: string } {
   const existe = sqlite.prepare(`SELECT id FROM financeiro_transferencias WHERE id=? AND empresa_id=?`).get(id, empresaId);
   if (!existe) return { error: "Transferência não encontrada." };
+  // Transação do extrato que estava conciliada com esta transferência volta pra "A revisar".
+  sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'pendente', vinculo_tabela = NULL, vinculo_id = NULL WHERE vinculo_tabela = 'financeiro_transferencias' AND vinculo_id = ?`).run(id);
   sqlite.prepare(`DELETE FROM financeiro_transferencias WHERE id=?`).run(id);
   return { ok: true };
 }
@@ -25496,12 +25498,30 @@ function financeiroOfxConciliarTitulo(ofxRow: any, tabela: "financeiro_pagar" | 
 //    vencedor CLARO (score forte E bem à frente do 2º), senão deixa pra revisão;
 //  - 0 candidatos → revisão (pode ser um grupo 1-para-vários, que é só sugerido, nunca auto).
 // Nunca dá baixa no escuro — boa prática de conciliação.
+// O outro lado de uma TRANSFERÊNCIA ENTRE CONTAS já registrada (ex.: saque do Asaas pra conta do banco): a entrada
+// no extrato do banco casa com a transferência — mesma conta, mesmo valor, até 4 dias de diferença — em vez de
+// virar receita nova. Cada transferência casa com uma transação só por conta.
+function financeiroOfxCasarTransferencia(t: any): boolean {
+  const lado = t.valor >= 0 ? "conta_destino_id" : "conta_origem_id";
+  const tr = sqlite
+    .prepare(
+      `SELECT tr.id FROM financeiro_transferencias tr
+       WHERE tr.empresa_id = ? AND tr.${lado} = ? AND ABS(tr.valor - ?) < 0.005 AND ABS(julianday(tr.data) - julianday(?)) <= 4
+         AND NOT EXISTS (SELECT 1 FROM financeiro_ofx_transacoes o WHERE o.vinculo_tabela = 'financeiro_transferencias' AND o.vinculo_id = tr.id AND o.conta_id = ?)
+       ORDER BY ABS(julianday(tr.data) - julianday(?)), tr.id LIMIT 1`
+    )
+    .get(t.empresa_id, t.conta_id, Math.abs(t.valor), t.data, t.conta_id, t.data) as any;
+  if (!tr) return false;
+  sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = 'financeiro_transferencias', vinculo_id = ? WHERE id = ?`).run(tr.id, t.id);
+  return true;
+}
 function financeiroOfxAutoConciliar(empresaId: number, transIds: number[]): number {
   let n = 0;
   for (const id of transIds) {
     const t = sqlite.prepare(`SELECT * FROM financeiro_ofx_transacoes WHERE id = ? AND status = 'pendente'`).get(id) as any;
     if (!t) continue;
     if (financeiroOfxEhDuplicataDeConciliada(t)) continue;
+    if (financeiroOfxCasarTransferencia(t)) { n++; continue; }
     const tabela: "financeiro_pagar" | "financeiro_receber" = t.valor >= 0 ? "financeiro_receber" : "financeiro_pagar";
     const campoTerceiro = tabela === "financeiro_pagar" ? "fornecedor" : "cliente_nome";
     const matches = sqlite
@@ -28053,6 +28073,39 @@ function honAsaasContaVinculada(escritorioId: number): { cfg: any; conta: any } 
   const conta = sqlite.prepare(`SELECT c.id, c.empresa_id, c.nome FROM financeiro_contas c JOIN empresas e ON e.id = c.empresa_id WHERE c.id = ? AND e.escritorio_id = ?`).get(cfg.conta_financeiro_id, escritorioId) as any;
   return conta ? { cfg, conta } : null;
 }
+// Movimentos do Asaas que não precisam de revisão (pedido do usuário, 2026-12-10):
+//  - TAXA (boleto, Pix, transferência, notificação): vira despesa já paga na natureza "Tarifas Boletos";
+//  - TRANSFERÊNCIA pro banco (saque): vira "Transferência entre contas" Asaas → conta bancária da empresa. Só quando
+//    a empresa tem UMA conta do tipo banco ativa além da do Asaas; com mais de uma não dá pra saber o destino e o
+//    movimento fica em "A revisar". A entrada correspondente no extrato do banco casa com essa transferência
+//    (financeiroOfxCasarTransferencia), sem virar receita.
+const HON_ASAAS_NATUREZA_TARIFA = "Tarifas Boletos";
+function honAsaasClassificarMovimentos(empresaId: number, contaId: number): { tarifas: number; transferencias: number } {
+  let tarifas = 0, transferencias = 0;
+  const pendentes = sqlite.prepare(`SELECT * FROM financeiro_ofx_transacoes WHERE conta_id = ? AND status = 'pendente' AND fitid LIKE 'asaas:%' AND valor < 0`).all(contaId) as any[];
+  if (!pendentes.length) return { tarifas, transferencias };
+  const bancos = sqlite.prepare(`SELECT id, nome FROM financeiro_contas WHERE empresa_id = ? AND ativo = 1 AND tipo = 'banco' AND id <> ?`).all(empresaId, contaId) as any[];
+  const contaNome = (sqlite.prepare(`SELECT nome FROM financeiro_contas WHERE id = ?`).get(contaId) as any)?.nome || "Asaas";
+  for (const t of pendentes) {
+    const tipo = String(t.tipo_ofx || "").toUpperCase(), valor = Math.abs(t.valor);
+    const ehTaxa = (/FEE/.test(tipo) && !/REVERSAL/.test(tipo)) || (!tipo && /^taxa\b/i.test(t.descricao || ""));
+    if (ehTaxa) {
+      const naturezaId = naturezaCriar(empresaId, { nome: HON_ASAAS_NATUREZA_TARIFA }).id || null;
+      const info = sqlite
+        .prepare(`INSERT INTO financeiro_pagar (empresa_id, descricao, fornecedor, valor, vencimento, status, data_pagamento, conta_id, origem, natureza_id) VALUES (?, ?, 'Asaas', ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+        .run(empresaId, t.descricao || "Taxa do Asaas", valor, t.data, t.data, contaId, naturezaId);
+      sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = 'financeiro_pagar', vinculo_id = ? WHERE id = ?`).run(Number(info.lastInsertRowid), t.id);
+      tarifas++;
+    } else if (tipo === "TRANSFER" && bancos.length === 1) {
+      const info = sqlite
+        .prepare(`INSERT INTO financeiro_transferencias (empresa_id, conta_origem_id, conta_destino_id, valor, data, descricao) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(empresaId, contaId, bancos[0].id, valor, t.data, `Transferência ${contaNome} → ${bancos[0].nome} (automática pelo extrato do Asaas)`);
+      sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = 'financeiro_transferencias', vinculo_id = ? WHERE id = ?`).run(Number(info.lastInsertRowid), t.id);
+      transferencias++;
+    }
+  }
+  return { tarifas, transferencias };
+}
 const honAsaasSincronizando = new Set<number>();
 async function honAsaasSincronizarExtrato(escritorioId: number): Promise<{ total: number; novas: number; conciliadasAuto: number; pendentes: number; saldoAsaas: number | null }> {
   const v = honAsaasContaVinculada(escritorioId);
@@ -28080,12 +28133,14 @@ async function honAsaasSincronizarExtrato(escritorioId: number): Promise<{ total
       const r = insert.run(v.conta.empresa_id, v.conta.id, t.fitid, t.data, t.valor, t.descricao, t.tipoOfx);
       if (r.changes > 0) novasIds.push(Number(r.lastInsertRowid));
     }
-    const conciliadasAuto = novasIds.length ? financeiroOfxAutoConciliar(v.conta.empresa_id, novasIds) : 0;
-    if (novasIds.length) financeiroOfxReaplicarAprendizado(v.conta.empresa_id);
+    const auto = honAsaasClassificarMovimentos(v.conta.empresa_id, v.conta.id);
+    const conciliadasAuto = auto.tarifas + auto.transferencias + (novasIds.length ? financeiroOfxAutoConciliar(v.conta.empresa_id, novasIds) : 0);
+    // Reaplica nos pendentes da empresa: a transferência recém-criada pode casar com uma entrada que já estava no extrato do banco.
+    if (novasIds.length || auto.transferencias) financeiroOfxReaplicarAprendizado(v.conta.empresa_id);
     let saldoAsaas: number | null = null;
     try { saldoAsaas = await asaas.consultarSaldo(cred); } catch { /* segue sem o saldo */ }
     sqlite.prepare(`UPDATE honorarios_asaas_config SET extrato_sinc_em = datetime('now'), extrato_erro = NULL WHERE escritorio_id = ?`).run(escritorioId);
-    return { total: transacoes.length, novas: novasIds.length, conciliadasAuto, pendentes: novasIds.length - conciliadasAuto, saldoAsaas };
+    return { total: transacoes.length, novas: novasIds.length, conciliadasAuto, pendentes: Math.max(0, novasIds.length - conciliadasAuto), saldoAsaas };
   } catch (e: any) {
     sqlite.prepare(`UPDATE honorarios_asaas_config SET extrato_erro = ? WHERE escritorio_id = ?`).run(String(e?.message || e).slice(0, 300), escritorioId);
     throw e;
