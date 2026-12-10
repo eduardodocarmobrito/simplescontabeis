@@ -18998,7 +18998,7 @@ async function renderAsaasPagamentos(){
         <div style="color:var(--ink-soft); margin-top:2px;">${d.protecao&&d.protecao.ultima?`Última consulta do Asaas: ${dataBr(d.protecao.ultima.em)} — ${d.protecao.ultima.decisao}${d.protecao.ultima.valor?' ('+fmtMoney(d.protecao.ultima.valor)+')':''}${d.protecao.ultima.decisao==='recusado'&&d.protecao.ultima.motivo?': '+esc(d.protecao.ultima.motivo):''}`:'O Asaas ainda não consultou o site. Habilite em Asaas › Integrações › Segurança › Validação de saque via Webhook.'}</div></div>
       <button class="btn small" id="pgProtecao">Endereço e token para o Asaas</button>
     </div>`:''}
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem por Pix da conta Asaas do escritório. Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. A despesa entra no Financeiro sozinha quando a saída aparece no extrato do Asaas (salário, fornecedor ou retirada, conforme o tipo do favorecido).</p>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem por Pix da conta Asaas do escritório. Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o Pix sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
     <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
       <h3 style="margin:0;">Pagamentos</h3>
       <div class="field" style="margin:0; min-width:170px;"><label>Situação</label><select id="pgFiltro">
@@ -19024,7 +19024,7 @@ async function renderAsaasPagamentos(){
         <thead><tr><th>Nome</th><th>Tipo</th><th>Chave Pix</th><th>Valor padrão</th><th>Descrição padrão</th><th></th></tr></thead>
         <tbody id="pgFavBody">${favs.length?favs.map(f=>`
           <tr data-fav="${f.id}" data-busca="${esc(normalizaTxt(f.nome+' '+PG_TIPOS[f.tipo]+' '+f.pix_chave))}">
-            <td>${esc(f.nome)}</td><td><span class="tag muted">${PG_TIPOS[f.tipo]||esc(f.tipo)}</span></td><td>${chaveFmt(f)}</td>
+            <td>${esc(f.nome)}</td><td><span class="tag muted">${PG_TIPOS[f.tipo]||esc(f.tipo)}</span>${f.recorrente?` <span class="tag ok" title="Sobe sozinho para pagamento todo mês">Todo mês · dia ${f.dia_pagamento}</span>`:''}</td><td>${chaveFmt(f)}</td>
             <td style="white-space:nowrap;">${f.valor_padrao>0?fmtMoney(f.valor_padrao):'—'}</td><td>${esc(f.descricao_padrao||'')}</td>
             <td>${podeEditar?`<div style="display:flex; gap:4px; justify-content:flex-end;"><button class="btn small" data-fav-act="pagar">Pagar</button><button class="btn small" data-fav-act="edit">Editar</button><button class="btn small danger" data-fav-act="del">Excluir</button></div>`:''}</td>
           </tr>`).join(''):`<tr><td colspan="6"><div class="empty-state">Nenhum favorecido cadastrado. Cadastre funcionários, fornecedores e sócios com a chave Pix de cada um.</div></td></tr>`}</tbody>
@@ -19041,7 +19041,7 @@ async function renderAsaasPagamentos(){
     body.innerHTML = lista.length?lista.map(p=>{ const st = PG_STATUS[p.status]||[p.status,'muted']; return `
       <tr data-pg="${p.id}">
         <td>${d.podeEnviar&&p.status==='rascunho'?`<input type="checkbox" class="pgChk" value="${p.id}">`:''}</td>
-        <td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${PG_TIPOS[p.tipo]||''}${p.competencia?' · '+p.competencia.split('-').reverse().join('/'):''}</div></td>
+        <td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${PG_TIPOS[p.tipo]||''}${p.competencia?' · '+p.competencia.split('-').reverse().join('/'):''}${p.vencimento&&p.status==='rascunho'?' · vence '+dataBr(p.vencimento):''}</div></td>
         <td style="white-space:normal; min-width:180px;">${esc(p.descricao||'')}</td>
         <td style="font-size:12px;">${chaveFmt(p)}</td>
         <td style="white-space:nowrap; font-weight:600;">${fmtMoney(p.valor)}</td>
@@ -19144,16 +19144,20 @@ function pgFavorecidoModal(f, aoSalvar){
       <div class="field" style="flex:1;"><label>Valor padrão (R$) — opcional</label><input id="pgfValor" inputmode="decimal" value="${f&&f.valor_padrao>0?fmtMoedaCampo(f.valor_padrao):''}"></div>
       <div class="field" style="flex:2;"><label>Descrição padrão — opcional</label><input id="pgfDesc" maxlength="120" value="${f&&f.descricao_padrao?esc(f.descricao_padrao):''}" placeholder="Ex.: Salário, Pró-labore, Aluguel"></div>
     </div>
-    <div style="font-size:12px; color:var(--ink-soft);">Com valor padrão, o favorecido entra no "Gerar pagamentos do mês". Mudar a chave aqui não altera pagamentos já preparados.</div>
+    <div class="row" style="gap:12px; align-items:flex-end;">
+      <label class="checkbox-row" style="flex:2; margin-bottom:14px;"><input type="checkbox" id="pgfRec" ${f&&f.recorrente?'checked':''}> Repetir todo mês (quando o mês virar, o pagamento sobe sozinho como "A enviar")</label>
+      <div class="field" style="flex:1;"><label>Dia do vencimento</label><input id="pgfDia" type="number" min="1" max="31" value="${f&&f.dia_pagamento?f.dia_pagamento:5}"></div>
+    </div>
+    <div style="font-size:12px; color:var(--ink-soft);">Com valor padrão, o favorecido entra no "Gerar pagamentos do mês". Marcando "todo mês", o pagamento do mês atual já é preparado ao salvar, se ainda não existir. Mudar a chave aqui não altera pagamentos já preparados.</div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal()">Cancelar</button>
       <button class="btn primary" id="pgfSalvar">Salvar</button>
     </div>`);
   ligarMascaraMoeda(document.getElementById('pgfValor'), 'R$ ');
   document.getElementById('pgfSalvar').addEventListener('click', async ev=>{
-    const body = { nome:document.getElementById('pgfNome').value.trim(), tipo:document.getElementById('pgfTipo').value, pixTipo:document.getElementById('pgfPixTipo').value, pixChave:document.getElementById('pgfPixChave').value.trim(), valorPadrao:moedaInputParaNumero(document.getElementById('pgfValor'))||0, descricaoPadrao:document.getElementById('pgfDesc').value.trim() };
+    const body = { nome:document.getElementById('pgfNome').value.trim(), tipo:document.getElementById('pgfTipo').value, pixTipo:document.getElementById('pgfPixTipo').value, pixChave:document.getElementById('pgfPixChave').value.trim(), valorPadrao:moedaInputParaNumero(document.getElementById('pgfValor'))||0, descricaoPadrao:document.getElementById('pgfDesc').value.trim(), recorrente:document.getElementById('pgfRec').checked, diaPagamento:Number(document.getElementById('pgfDia').value)||5 };
     const btn = ev.currentTarget; btn.disabled = true;
-    try{ await api('/financeiro/asaas-favorecidos'+(f?'/'+f.id:''), { method:f?'PUT':'POST', body }); closeModal(); toast('Favorecido salvo.','ok'); aoSalvar(); }
+    try{ const r = await api('/financeiro/asaas-favorecidos'+(f?'/'+f.id:''), { method:f?'PUT':'POST', body }); closeModal(); toast(r.gerados?'Favorecido salvo e pagamento deste mês preparado.':'Favorecido salvo.','ok'); aoSalvar(); }
     catch(e){ toast(e.message,'err'); btn.disabled = false; }
   });
 }
@@ -19165,20 +19169,22 @@ function pgPagamentoModal(favs, p, aoSalvar, favInicial){
       <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="pgpValor" inputmode="decimal" value="${p?fmtMoedaCampo(p.valor):''}"></div>
       <div class="field" style="flex:2;"><label>Descrição</label><input id="pgpDesc" maxlength="120" value="${p&&p.descricao?esc(p.descricao):''}"></div>
     </div>
-    <div style="font-size:12px; color:var(--ink-soft);">Fica como "A enviar". O dinheiro só sai quando o Administrador confirmar o envio.</div>
+    <div class="field" style="max-width:220px;"><label>Vencimento</label>${dateInputHtml('pgpVenc', p&&p.vencimento?p.vencimento:new Date(Date.now()-3*3600000).toISOString().slice(0,10))}</div>
+    <div style="font-size:12px; color:var(--ink-soft);">Fica como "A enviar" e já entra em A Pagar com esse vencimento. O dinheiro só sai quando o Administrador confirmar o envio.</div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal()">Cancelar</button>
       <button class="btn primary" id="pgpSalvar">Salvar</button>
     </div>`);
   const elValor = document.getElementById('pgpValor'), elDesc = document.getElementById('pgpDesc');
   ligarMascaraMoeda(elValor, 'R$ ');
+  setupDatePicker('pgpVenc','pgpVenc_text');
   const preencher = f=>{ if(!f) return; if(f.valor_padrao>0 && !elValor.value){ elValor.value = fmtMoedaCampo(f.valor_padrao); elValor.dispatchEvent(new Event('input')); } if(f.descricao_padrao && !elDesc.value) elDesc.value = f.descricao_padrao; };
   if(!p){
     setupComboSelect('pgpFav', favs.map(f=>({ id:f.id, label:`${f.nome} — ${PG_TIPOS[f.tipo]}` })), id=>preencher(favs.find(f=>f.id===Number(id))));
     if(favInicial){ document.querySelector('#pgpFav .combo-value').value = favInicial.id; document.querySelector('#pgpFav .combo-input').value = `${favInicial.nome} — ${PG_TIPOS[favInicial.tipo]}`; preencher(favInicial); }
   }
   document.getElementById('pgpSalvar').addEventListener('click', async ev=>{
-    const body = { valor:moedaInputParaNumero(elValor), descricao:elDesc.value.trim() };
+    const body = { valor:moedaInputParaNumero(elValor), descricao:elDesc.value.trim(), vencimento:document.getElementById('pgpVenc').value };
     if(!p) body.favorecidoId = Number(document.querySelector('#pgpFav .combo-value').value)||null;
     const btn = ev.currentTarget; btn.disabled = true;
     try{ await api('/financeiro/asaas-pagamentos'+(p?'/'+p.id:''), { method:p?'PUT':'POST', body }); closeModal(); toast('Pagamento salvo como "A enviar".','ok'); aoSalvar(); }
