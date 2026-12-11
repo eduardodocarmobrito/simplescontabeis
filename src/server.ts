@@ -26570,7 +26570,7 @@ function financeiroRelatorioNatureza(empresaId: number, dataDe: string | null, d
     let sql = `SELECT r.natureza_id as naturezaId, COALESCE(n.nome, '(sem natureza)') as natureza, COUNT(*) as qtd,
                       SUM(r.valor) as total, SUM(CASE WHEN r.status='pago' THEN r.valor ELSE r.valor_pago END) as totalBaixado
                FROM ${tabela} r LEFT JOIN financeiro_naturezas n ON n.id = r.natureza_id
-               WHERE r.empresa_id = ?`;
+               WHERE r.empresa_id = ? AND r.status NOT IN ('cancelado','renegociado')`; // cancelado (ex.: NFS-e cancelada) e renegociado não são valor a receber/pagar
     const params: any[] = [empresaId];
     if (dataDe) { sql += ` AND date(r.vencimento) >= date(?)`; params.push(dataDe); }
     if (dataAte) { sql += ` AND date(r.vencimento) <= date(?)`; params.push(dataAte); }

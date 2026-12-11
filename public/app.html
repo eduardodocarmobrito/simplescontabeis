@@ -17689,7 +17689,7 @@ async function finRenderRelatorios(basePath, containerId){
     body.innerHTML = `<div class="empty-state">Carregando…</div>`;
     const qs = new URLSearchParams(); if(dataDe) qs.set('dataDe', dataDe); if(dataAte) qs.set('dataAte', dataAte);
     let items;
-    try{ const r = await api(basePath+'/'+tipo+(qs.toString()?'?'+qs.toString():'')); items = (r.items||[]).filter(i=>(natId==='')? (i.naturezaId==null) : (String(i.naturezaId)===String(natId))); }
+    try{ const r = await api(basePath+'/'+tipo+(qs.toString()?'?'+qs.toString():'')); items = (r.items||[]).filter(i=>i.status!=='cancelado' && i.status!=='renegociado').filter(i=>(natId==='')? (i.naturezaId==null) : (String(i.naturezaId)===String(natId))); }
     catch(e){ body.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
     const quem = tipo==='receber'?'Cliente':'Fornecedor';
     const total = items.reduce((s,i)=>s+(i.valor||0),0);
