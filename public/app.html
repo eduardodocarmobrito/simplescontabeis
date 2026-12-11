@@ -8807,6 +8807,7 @@ async function pageNotasEntrada(){
           <button class="btn small" id="btnNeBaixarLotePdf" disabled>Baixar selecionados — PDF</button>
           <button class="btn small" id="btnNeBaixarLoteAmbos" disabled>Baixar selecionados — XML + PDF</button>
           <span style="width:1px; height:18px; background:var(--rule);"></span>
+          <button class="btn small" id="btnNeExportarAnaliticoSel" disabled title="Mesmo PDF analítico, só com as notas marcadas na grade">📄 PDF analítico dos selecionados</button>
           <button class="btn small" id="btnNeExportarAnalitico" title="PDF por fornecedor (com os produtos de cada nota), do período filtrado">📄 Exportar PDF analítico</button>
           <button class="btn small" id="btnNeExportarUfDentro" title="Só notas dentro do seu Estado">📄 Dentro do Estado</button>
           <button class="btn small" id="btnNeExportarUfFora" title="Só notas fora do seu Estado">📄 Fora do Estado</button>
@@ -8833,16 +8834,18 @@ async function pageNotasEntrada(){
       });
       // Export PDF analítico (igual à tela do escritório) — abre a aba já no clique e, se der erro
       // (ex.: nenhuma nota fora do Estado), fecha e mostra toast amigável em vez do JSON cru.
-      const exportarAnaliticoPdfNe = (uf)=>{
+      const exportarAnaliticoPdfNe = (uf, ids)=>{
         const params = new URLSearchParams({ direcao });
         const tp = document.getElementById('neTipo').value; if(tp) params.set('tipo', tp);
         const bq = document.getElementById('neBusca').value.trim(); if(bq) params.set('busca', bq);
         const dd = document.getElementById('neDataDe').value; if(dd) params.set('dataDe', dd);
         const da = document.getElementById('neDataAte').value; if(da) params.set('dataAte', da);
         if(uf) params.set('uf', uf);
+        if(ids) params.set('ids', ids.join(','));
         const win = window.open('', '_blank');
         if(win){ try{ win.document.write('<p style="font:14px sans-serif;padding:16px">Gerando o PDF…</p>'); }catch(e){} }
-        fetch('/api/nfe/minha-empresa/documentos/exportar-analitico-pdf?'+params.toString(), { credentials:'include' }).then(async r=>{
+        (ids ? fetch('/api/nfe/minha-empresa/documentos/exportar-analitico-pdf', { method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body: JSON.stringify(Object.fromEntries(params)) })
+             : fetch('/api/nfe/minha-empresa/documentos/exportar-analitico-pdf?'+params.toString(), { credentials:'include' })).then(async r=>{
           if(!r.ok){ let msg='Não foi possível gerar o PDF.'; try{ const j=await r.json(); if(j&&j.error) msg=j.error; }catch(e){} if(win) win.close(); toast(msg,'err'); return; }
           const blob = await r.blob(); const u = URL.createObjectURL(blob);
           if(win) win.location = u; else window.open(u,'_blank');
@@ -8850,6 +8853,10 @@ async function pageNotasEntrada(){
         }).catch(e=>{ if(win) win.close(); toast('Não foi possível gerar o PDF: '+e.message, 'err'); });
       };
       document.getElementById('btnNeExportarAnalitico').addEventListener('click', ()=>exportarAnaliticoPdfNe());
+      document.getElementById('btnNeExportarAnaliticoSel').addEventListener('click', ()=>{
+        const ids = [...document.querySelectorAll('.neCheck:checked')].map(c=>c.dataset.id);
+        if(ids.length) exportarAnaliticoPdfNe(null, ids);
+      });
       document.getElementById('btnNeExportarUfDentro').addEventListener('click', ()=>exportarAnaliticoPdfNe('dentro'));
       document.getElementById('btnNeExportarUfFora').addEventListener('click', ()=>exportarAnaliticoPdfNe('fora'));
       let neBuscaTimer = null;
@@ -8878,6 +8885,7 @@ async function pageNotasEntrada(){
     const marcados = [...document.querySelectorAll('.neCheck:checked')];
     document.getElementById('neSelecionadosCount').textContent = marcados.length;
     const semSelecao = marcados.length===0;
+    { const bs = document.getElementById('btnNeExportarAnaliticoSel'); if(bs) bs.disabled = semSelecao; }
     document.getElementById('btnNeBaixarLoteXml').disabled = semSelecao;
     document.getElementById('btnNeBaixarLotePdf').disabled = semSelecao;
     document.getElementById('btnNeBaixarLoteAmbos').disabled = semSelecao;
@@ -13494,6 +13502,7 @@ async function pageNfeBusca(){
           <button class="btn small" id="btnNfeBaixarLoteXml" disabled>Baixar selecionados — XML</button>
           <button class="btn small" id="btnNfeBaixarLotePdf" disabled>Baixar selecionados — PDF</button>
           <button class="btn small" id="btnNfeBaixarLoteAmbos" disabled>Baixar selecionados — XML + PDF</button>
+          <button class="btn small" id="btnNfeExportarAnaliticoSel" disabled title="Mesmo PDF analítico (por fornecedor/cliente, com os produtos de cada nota), só com as notas marcadas na grade">📄 PDF analítico dos selecionados</button>
           <button class="btn small" id="btnNfeExportarAnalitico" title="PDF por fornecedor (com produtos de cada nota), do período filtrado abaixo — pra conferência interna">📄 Exportar PDF analítico (por fornecedor)</button>
           <button class="btn small" id="btnNfeExportarUfDentro" title="Mesmo relatório, só com as notas cujo emitente/destinatário (o outro lado da operação) está no mesmo Estado da empresa">📍 Exportar — dentro do Estado</button>
           <button class="btn small" id="btnNfeExportarUfFora" title="Mesmo relatório, só com as notas cujo emitente/destinatário está em outro Estado">📍 Exportar — fora do Estado</button>
@@ -13646,6 +13655,7 @@ async function pageNfeBusca(){
       document.getElementById('btnNfeBaixarLoteXml').disabled = semSelecao;
       document.getElementById('btnNfeBaixarLotePdf').disabled = semSelecao;
       document.getElementById('btnNfeBaixarLoteAmbos').disabled = semSelecao;
+      document.getElementById('btnNfeExportarAnaliticoSel').disabled = semSelecao;
     }
     function baixarLote(formato){
       const ids = [...document.querySelectorAll('.nfeDocCheck:checked')].map(c=>c.dataset.id);
@@ -13655,7 +13665,7 @@ async function pageNfeBusca(){
     document.getElementById('btnNfeBaixarLoteXml').addEventListener('click', ()=>baixarLote('xml'));
     document.getElementById('btnNfeBaixarLotePdf').addEventListener('click', ()=>baixarLote('pdf'));
     document.getElementById('btnNfeBaixarLoteAmbos').addEventListener('click', ()=>baixarLote('ambos'));
-    function exportarAnaliticoPdf(uf){
+    function exportarAnaliticoPdf(uf, ids){
       const tipo = document.querySelector('#nfeDocTipoCombo .combo-value').value;
       const busca = document.getElementById('nfeDocBusca').value.trim();
       const dataDe = document.getElementById('nfeDocDataDe').value;
@@ -13666,12 +13676,14 @@ async function pageNfeBusca(){
       if(dataDe) params.set('dataDe', dataDe);
       if(dataAte) params.set('dataAte', dataAte);
       if(uf) params.set('uf', uf);
+      if(ids) params.set('ids', ids.join(','));
       // Abre a aba JÁ no gesto do clique (evita bloqueio de pop-up); se o backend devolver um erro
       // (ex.: "Nenhuma nota fora do Estado encontrada"), fecha a aba e mostra um toast amigável em vez
       // de deixar o JSON cru aparecendo na tela.
       const win = window.open('', '_blank');
       if(win){ try{ win.document.write('<p style="font:14px sans-serif;padding:16px">Gerando o PDF…</p>'); }catch(e){} }
-      fetch('/api/nfe/documentos/exportar-analitico-pdf?'+params.toString(), { credentials:'include' }).then(async r=>{
+      (ids ? fetch('/api/nfe/documentos/exportar-analitico-pdf', { method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body: JSON.stringify(Object.fromEntries(params)) })
+           : fetch('/api/nfe/documentos/exportar-analitico-pdf?'+params.toString(), { credentials:'include' })).then(async r=>{
         if(!r.ok){
           let msg = 'Não foi possível gerar o PDF.';
           try{ const j = await r.json(); if(j && j.error) msg = j.error; }catch(e){}
@@ -13686,6 +13698,10 @@ async function pageNfeBusca(){
       }).catch(e=>{ if(win) win.close(); toast('Não foi possível gerar o PDF: '+e.message, 'err'); });
     }
     document.getElementById('btnNfeExportarAnalitico').addEventListener('click', ()=>exportarAnaliticoPdf());
+    document.getElementById('btnNfeExportarAnaliticoSel').addEventListener('click', ()=>{
+      const ids = [...document.querySelectorAll('.nfeDocCheck:checked')].map(c=>c.dataset.id);
+      if(ids.length) exportarAnaliticoPdf(null, ids);
+    });
     document.getElementById('btnNfeExportarUfDentro').addEventListener('click', ()=>exportarAnaliticoPdf('dentro'));
     document.getElementById('btnNfeExportarUfFora').addEventListener('click', ()=>exportarAnaliticoPdf('fora'));
     document.getElementById('nfeDocSelecionarTodos').addEventListener('change', (ev)=>{

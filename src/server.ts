@@ -15210,6 +15210,9 @@ async function nfeGerarAnaliticoPdf(user: any, empresaId: number, query: any, re
   if (direcao) { condicoes.push(`${direcaoExpr} = ?`); params.push(direcao); }
   if (dataDe) { condicoes.push(`${competenciaSql("d")} >= ?`); params.push(dataDe); }
   if (dataAte) { condicoes.push(`${competenciaSql("d")} <= ?`); params.push(dataAte); }
+  // Só as notas MARCADAS na grade (botão "PDF analítico dos selecionados"): os outros filtros continuam valendo.
+  const idsSel: number[] = [...new Set((Array.isArray(query.ids) ? query.ids : String(query.ids || "").split(",")).map((x: any) => Number(x)).filter((x: number) => Number.isInteger(x) && x > 0))] as number[];
+  if (idsSel.length) { condicoes.push(`d.id IN (SELECT value FROM json_each(?))`); params.push(JSON.stringify(idsSel)); }
   if (busca) {
     const digits = busca.replace(/\D/g, "");
     condicoes.push(`(norm_txt(d.emitente_nome) LIKE ? OR norm_txt(d.destinatario_nome) LIKE ? OR d.chave_acesso LIKE ? OR d.emitente_cnpj LIKE ? OR d.destinatario_cnpj LIKE ?)`);
@@ -15403,12 +15406,12 @@ async function nfeGerarAnaliticoPdf(user: any, empresaId: number, query: any, re
     <div class="cab">
       <h1>${escHtmlRelatorio(empresa.nome)} — Relatório Analítico ${tituloAgrupamento}</h1>
       <p><b>CNPJ:</b> ${escHtmlRelatorio(fmtCnpjRelatorio(empresa.cnpj))}</p>
-      <p><b>${escHtmlRelatorio(periodoLinha)}</b> — conferência interna</p>
+      <p><b>${escHtmlRelatorio(periodoLinha)}</b> — conferência interna${idsSel.length ? ` — <b>somente as ${rows.length} nota${rows.length === 1 ? "" : "s"} selecionada${rows.length === 1 ? "" : "s"}</b>` : ""}</p>
     </div>
-    <div style="margin-top:10px;">
+    ${idsSel.length ? "" : `<div style="margin-top:10px;">
       <div class="painel" style="margin-right:3%;">${nfePainelPerfilHtmlRelatorio(dash)}</div>
       <div class="painel">${nfePainelImpostosHtmlRelatorio(dash)}</div>
-    </div>
+    </div>`}
     ${blocosFornecedor}
     <div><span class="tag-total">Total geral: R$ ${fmtMoedaRelatorio(totalGeral)}</span></div>
     ${canceladasHtml}
@@ -15429,11 +15432,23 @@ app.get("/api/nfe/documentos/exportar-analitico-pdf", blockCliente, requirePermi
   if (!empresaId || !podeAcessarEmpresa(user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   await nfeGerarAnaliticoPdf(user, empresaId, req.query, res);
 });
+// Mesma coisa por POST: a lista de notas marcadas (ids) pode ser grande demais pra ir no endereço.
+app.post("/api/nfe/documentos/exportar-analitico-pdf", blockCliente, requirePermissao("nfe-busca", "visualizar"), async (req, res) => {
+  const user = (req as any).user;
+  const empresaId = req.body?.empresaId ? Number(req.body.empresaId) : null;
+  if (!empresaId || !podeAcessarEmpresa(user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  await nfeGerarAnaliticoPdf(user, empresaId, req.body || {}, res);
+});
 // Mesmo relatório na tela do cliente (só a própria empresa) — pedido: botões de export iguais ao escritório.
 app.get("/api/nfe/minha-empresa/documentos/exportar-analitico-pdf", requireCliente, requireModuloAtivo("nfe-busca"), async (req, res) => {
   const user = (req as any).user;
   if (!user.empresaId || !escritorioTemModulo(user.escritorioId, "busca_xml_nfe")) return res.status(404).json({ error: "Recurso não disponível." });
   await nfeGerarAnaliticoPdf(user, user.empresaId, req.query, res);
+});
+app.post("/api/nfe/minha-empresa/documentos/exportar-analitico-pdf", requireCliente, requireModuloAtivo("nfe-busca"), async (req, res) => {
+  const user = (req as any).user;
+  if (!user.empresaId || !escritorioTemModulo(user.escritorioId, "busca_xml_nfe")) return res.status(404).json({ error: "Recurso não disponível." });
+  await nfeGerarAnaliticoPdf(user, user.empresaId, req.body || {}, res);
 });
 
 // ---------- Comparativo Domínio x site (entradas) ----------
