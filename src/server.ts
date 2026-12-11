@@ -28437,6 +28437,27 @@ function asaasCodigoDetectar(codigo: string): { forma: "pix_qr" | "boleto"; codi
   if (/^\d{44,48}$/.test(dig)) return { forma: "boleto", codigo: dig };
   return null;
 }
+// QR Code COMPOSTO: além da cobrança (campo 26), traz no campo 80 um convite de Pix Automático (débito recorrente).
+// O Asaas não lê nem paga código com esse campo. Pela regra do Pix, quem não usa o Pix Automático paga só a cobrança:
+// então o campo 80 é retirado e o verificador (CRC16, campo 63) é recalculado. Devolve null se não for composto.
+function asaasCrc16(txt: string): string {
+  let crc = 0xffff;
+  for (const b of Buffer.from(txt, "utf8")) { crc ^= b << 8; for (let i = 0; i < 8; i++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff; }
+  return crc.toString(16).toUpperCase().padStart(4, "0");
+}
+function asaasQrSemPixAutomatico(payload: string): string | null {
+  const campos: { id: string; valor: string }[] = [];
+  let i = 0;
+  while (i < payload.length) {
+    const id = payload.slice(i, i + 2), tam = Number(payload.slice(i + 2, i + 4));
+    if (!/^\d{2}$/.test(id) || !Number.isInteger(tam) || i + 4 + tam > payload.length) return null;
+    campos.push({ id, valor: payload.slice(i + 4, i + 4 + tam) });
+    i += 4 + tam;
+  }
+  if (!campos.some((c) => c.id === "80" && /br\.gov\.bcb\.pix/i.test(c.valor)) || !campos.some((c) => c.id === "26") || campos[campos.length - 1].id !== "63") return null;
+  const corpo = campos.filter((c) => c.id !== "80" && c.id !== "63").map((c) => c.id + String(c.valor.length).padStart(2, "0") + c.valor).join("") + "6304";
+  return corpo + asaasCrc16(corpo);
+}
 function asaasContaLer(b: any, nome: string): { conta?: asaas.ContaBancariaAsaas; error?: string } {
   const dig = (v: any) => String(v ?? "").replace(/\D/g, "");
   const conta: asaas.ContaBancariaAsaas = { banco: dig(b?.banco).padStart(3, "0").slice(-3), agencia: dig(b?.agencia), conta: dig(b?.conta), digito: String(b?.digito ?? "").trim().toUpperCase().slice(0, 2),
@@ -28576,7 +28597,16 @@ async function asaasCodigoLer(escritorioId: number, codigo: string): Promise<{ f
   if (!det) throw new Error("Não reconheci o código. Cole o Pix copia e cola inteiro (começa com 000201) ou a linha digitável do boleto (47 ou 48 dígitos).");
   const cred = honAsaasCred(escritorioId);
   if (det.forma === "pix_qr") {
-    const q = await asaas.decodificarQrPix(det.codigo, cred);
+    let q: asaas.LeituraQrPix, aviso: string | null = null;
+    try { q = await asaas.decodificarQrPix(det.codigo, cred); }
+    catch (e: any) {
+      const soCobranca = asaasQrSemPixAutomatico(det.codigo);
+      if (!soCobranca) throw e;
+      q = await asaas.decodificarQrPix(soCobranca, cred);
+      det.codigo = soCobranca;
+      aviso = "O código também trazia uma autorização de Pix Automático (débito todo mês). O site paga só esta cobrança, sem autorizar o débito recorrente.";
+    }
+    if (aviso) q = { ...q, motivo: q.motivo ? `${q.motivo} ${aviso}` : aviso };
     return { ...det, nome: q.recebedor, cpfCnpj: q.cpfCnpj, banco: q.banco, valor: q.valor, taxa: 0, vencimento: q.vencimento || q.expiracao, podeAlterarValor: q.podeAlterarValor || !(q.valor > 0), podePagar: q.podePagar, motivo: q.motivo, descricao: q.descricao };
   }
   const b = await asaas.simularBoleto(det.codigo, cred);
