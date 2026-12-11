@@ -20,6 +20,8 @@ export interface ConfigProposta {
   notifIncluido: boolean; notifMensal: number; notifDescontoPct: number; notifIsento: boolean;
   // Módulo opcional: NFS-e (emissão de nota de serviço pelo site). Só entra se incluído.
   nfseIncluido: boolean; nfseMensal: number; nfseDescontoPct: number; nfseIsento: boolean;
+  // Proposta no valor ANUAL: as 12 mensalidades viram um valor do ano, com desconto próprio (%) e parcelamento (1 a 12×).
+  cobrancaAnual: boolean; anualDescontoPct: number; anualParcelas: number;
 }
 export const NFSE_TITULO = "Módulo NFS-e: emissão da nota fiscal de serviço pelo site (padrão nacional), com cadastro de tomadores e serviços, DANFSe em PDF e XML guardado";
 // Valor de tabela sugerido do módulo NFS-e quando a proposta ainda não tem um (mesmo do catálogo de módulos).
@@ -158,7 +160,7 @@ export function montarAnalise(entradas: EmpresaEntrada[], periodo: { de: string;
 export type AnaliseProposta = ReturnType<typeof montarAnalise>;
 
 export function configPadrao(a: AnaliseProposta): ConfigProposta {
-  return { buscaMensal: a.sugestao.buscaMensal, reformaMensal: a.sugestao.reformaMensal, descontoPct: 0, implantacao: a.sugestao.implantacao, buscaDescontoPct: 0, buscaIsento: false, reformaDescontoPct: 0, reformaIsento: false, implantacaoDescontoPct: 0, implantacaoIsenta: false, implantacaoParcelas: 1, salarioAnalista: SALARIO_ANALISTA_PADRAO, dedicacaoPct: a.dedicacaoSugerida, validadeDias: 30, observacoes: "", notifIncluido: false, notifMensal: 0, notifDescontoPct: 0, notifIsento: false, nfseIncluido: false, nfseMensal: NFSE_MENSAL_PADRAO, nfseDescontoPct: 0, nfseIsento: false };
+  return { buscaMensal: a.sugestao.buscaMensal, reformaMensal: a.sugestao.reformaMensal, descontoPct: 0, implantacao: a.sugestao.implantacao, buscaDescontoPct: 0, buscaIsento: false, reformaDescontoPct: 0, reformaIsento: false, implantacaoDescontoPct: 0, implantacaoIsenta: false, implantacaoParcelas: 1, salarioAnalista: SALARIO_ANALISTA_PADRAO, dedicacaoPct: a.dedicacaoSugerida, validadeDias: 30, observacoes: "", notifIncluido: false, notifMensal: 0, notifDescontoPct: 0, notifIsento: false, nfseIncluido: false, nfseMensal: NFSE_MENSAL_PADRAO, nfseDescontoPct: 0, nfseIsento: false, cobrancaAnual: false, anualDescontoPct: 0, anualParcelas: 1 };
 }
 export function normalizarConfig(c: any, base: ConfigProposta): ConfigProposta {
   const n = (v: any, d: number, min = 0, max = 1e9) => { const x = Number(v); return Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : d; };
@@ -175,6 +177,8 @@ export function normalizarConfig(c: any, base: ConfigProposta): ConfigProposta {
     notifDescontoPct: r2(n(c?.notifDescontoPct, base.notifDescontoPct || 0, 0, 100)), notifIsento: c?.notifIsento !== undefined ? !!c.notifIsento : !!base.notifIsento,
     nfseIncluido: c?.nfseIncluido !== undefined ? !!c.nfseIncluido : !!base.nfseIncluido, nfseMensal: r2(n(c?.nfseMensal, base.nfseMensal ?? NFSE_MENSAL_PADRAO)),
     nfseDescontoPct: r2(n(c?.nfseDescontoPct, base.nfseDescontoPct || 0, 0, 100)), nfseIsento: c?.nfseIsento !== undefined ? !!c.nfseIsento : !!base.nfseIsento,
+    cobrancaAnual: c?.cobrancaAnual !== undefined ? !!c.cobrancaAnual : !!base.cobrancaAnual, anualDescontoPct: r2(n(c?.anualDescontoPct, base.anualDescontoPct || 0, 0, 100)),
+    anualParcelas: Math.round(n(c?.anualParcelas, base.anualParcelas || 1, 1, 12)),
   };
 }
 // Mesma conta da tela (app.html › propCalcular) — manter as duas iguais.
@@ -193,11 +197,15 @@ export function calcularValores(a: AnaliseProposta, c: ConfigProposta) {
   const analistaAno = Math.round(analistaMensal * 12 * (c.dedicacaoPct / 100));
   const credito = Math.round(a.totais.perda2027Ano);
   const economia = analistaAno + credito;
-  const investimentoAno1 = r2(mensal * 12 + implantacaoFinal);
+  // Valor do ano: 12 mensalidades; na cobrança anual, com o desconto do plano anual.
+  const anualBruto = r2(mensal * 12);
+  const anualDesconto = c.cobrancaAnual ? r2((anualBruto * (c.anualDescontoPct || 0)) / 100) : 0;
+  const anual = r2(anualBruto - anualDesconto);
+  const investimentoAno1 = r2(anual + implantacaoFinal);
   const liquido = Math.round(economia - investimentoAno1);
   const roi = investimentoAno1 > 0 ? Math.round((economia / investimentoAno1) * 10) / 10 : 0;
   const paybackMeses = economia > 0 ? Math.round((investimentoAno1 / (economia / 12)) * 10) / 10 : null;
-  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, nfseFinal, subtotal, descontoGeral, descontoValor, mensal, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
+  return { mensalBruto, buscaFinal, reformaFinal, notifFinal, nfseFinal, subtotal, descontoGeral, descontoValor, mensal, anualBruto, anualDesconto, anual, implantacaoFinal, analistaMensal, analistaAno, credito, economia, investimentoAno1, liquido, roi, paybackMeses };
 }
 
 // ---- Formatação ----
@@ -269,8 +277,9 @@ export function htmlProposta(a: AnaliseProposta, c: ConfigProposta, meta: { clie
     ["Vale-transporte, alimentação, posto de trabalho e equipamento", BENEFICIOS_ANALISTA],
   ];
   const analistaCheio = Math.round(v.analistaMensal * 12);
-  const barraModulo = analistaCheio ? Math.max(6, Math.min(100, ((v.mensal * 12) / analistaCheio) * 100)) : 100;
+  const barraModulo = analistaCheio ? Math.max(6, Math.min(100, (v.anual / analistaCheio) * 100)) : 100;
   const validade = (() => { const d = new Date(meta.data + "T12:00:00"); d.setDate(d.getDate() + c.validadeDias); return d.toISOString().slice(0, 10); })();
+  const anualForma = c.anualParcelas > 1 ? `em ${parcelasTexto(v.anual, c.anualParcelas)}` : "em pagamento único";
   const corpo = `
 <span class="capa-tag">Proposta comercial nº ${esc(meta.numero)} · Confidencial</span>
 <h1>Auditoria automática de notas fiscais e Reforma Tributária</h1>
@@ -290,7 +299,7 @@ Simples Contábeis · Redenção/PA, ${dataBR(meta.data)} · Proposta válida at
 <div class="num3">
 <div><div class="r">O que foi encontrado nas notas</div><div class="v">${num(t.notasComFalha)} de ${num(t.notas)}</div><div class="d">notas de compra com erro do fornecedor, de ${dataBR(a.periodo.de)} a ${dataBR(a.periodo.ate)}</div></div>
 <div><div class="r">Economia estimada</div><div class="v">${brl0(v.economia)}</div><div class="d">por ano, conforme o cálculo do item 4</div></div>
-<div><div class="r">Investimento</div><div class="v">${brl(v.mensal)}</div><div class="d">por mês${v.implantacaoFinal ? ` + implantação de ${brl(v.implantacaoFinal)}${c.implantacaoParcelas > 1 ? ` em ${c.implantacaoParcelas} parcelas` : ", uma vez"}` : ", sem implantação"}</div></div>
+<div><div class="r">Investimento</div><div class="v">${brl(c.cobrancaAnual ? v.anual : v.mensal)}</div><div class="d">${c.cobrancaAnual ? `por ano, ${anualForma}` : "por mês"}${v.implantacaoFinal ? ` + implantação de ${brl(v.implantacaoFinal)}${c.implantacaoParcelas > 1 ? ` em ${c.implantacaoParcelas} parcelas` : ", uma vez"}` : ", sem implantação"}</div></div>
 </div>
 <div class="bl aviso"><b class="q">O que o sistema não faz</b><ul>
 <li><b>É uma ferramenta de apoio à conferência.</b> Os cálculos e apontamentos são automáticos e não dispensam a verificação direta na Receita Federal nem a apuração oficial dos tributos pelo responsável pela escrituração.</li>
@@ -347,7 +356,7 @@ ${a.notificar.length ? `<h3>Fornecedores que já deveriam receber notificação$
 </table>
 <div class="barras">
   <div class="barra"><span>Analista dedicado (ano)</span><div class="trilho"><div class="enc" style="width:100%; background:#9c3a24;">${brl0(analistaCheio)} · trabalho manual, sujeito a falta, férias e rotatividade</div></div></div>
-  <div class="barra"><span>Módulo (mensalidades/ano)</span><div class="trilho"><div class="enc" style="width:${barraModulo.toFixed(1)}%; background:#2e8b57;">${brl0(v.mensal * 12)}</div></div></div>
+  <div class="barra"><span>${c.cobrancaAnual ? "Módulo (valor anual)" : "Módulo (mensalidades/ano)"}</span><div class="trilho"><div class="enc" style="width:${barraModulo.toFixed(1)}%; background:#2e8b57;">${brl0(v.anual)}</div></div></div>
 </div>
 <div class="destaque"><b>A máquina não tira férias, não se demite e não "deixa para amanhã".</b> Ela confere 100% das notas no dia em que chegam, com a tabela oficial da Receita atualizada automaticamente a cada 15 dias. O analista humano confere por amostragem e consulta a legislação à mão.</div>
 
@@ -373,14 +382,16 @@ ${eco.map((e, i) => `<div class="eco${e.quantificada ? "" : " q"}"><div class="n
     ...(c.nfseIncluido ? [[NFSE_TITULO, c.nfseMensal, c.nfseDescontoPct, c.nfseIsento, v.nfseFinal]] : []),
   ].map(([nome, tab, d, isento, fin]: any) => `<tr><td>${nome}</td><td class="num">${brl(tab)}</td><td class="num ok">${isento ? "isento" : d ? `${String(d).replace(".", ",")}%` : "—"}</td><td class="num">${isento ? "<b>isento</b>" : brl(fin)}</td></tr>`).join("")}
   ${v.descontoGeral ? `<tr><td colspan="3">Subtotal</td><td class="num">${brl(v.subtotal)}</td></tr><tr><td colspan="3"><b>Desconto especial (${String(c.descontoPct).replace(".", ",")}%)</b></td><td class="num ok">− ${brl(v.descontoGeral)}</td></tr>` : ""}
-  <tr class="total"><td colspan="3">Mensalidade${v.descontoValor ? ` <span style="font-size:9px; font-weight:600; color:#1f6e43;">(economia de ${brl(v.descontoValor)}/mês sobre a tabela de ${brl(v.mensalBruto)})</span>` : ""}</td><td class="num">${brl(v.mensal)}/mês</td></tr>
+  <tr${c.cobrancaAnual ? "" : ` class="total"`}><td colspan="3">${c.cobrancaAnual ? "Valor mensal de referência" : "Mensalidade"}${v.descontoValor ? ` <span style="font-size:9px; font-weight:600; color:#1f6e43;">(economia de ${brl(v.descontoValor)}/mês sobre a tabela de ${brl(v.mensalBruto)})</span>` : ""}</td><td class="num">${brl(v.mensal)}/mês</td></tr>
+  ${c.cobrancaAnual ? `${v.anualDesconto ? `<tr><td colspan="3">12 mensalidades</td><td class="num">${brl(v.anualBruto)}</td></tr><tr><td colspan="3"><b>Desconto do plano anual (${String(c.anualDescontoPct).replace(".", ",")}%)</b></td><td class="num ok">− ${brl(v.anualDesconto)}</td></tr>` : ""}
+  <tr class="total"><td colspan="3">Valor anual (12 meses de uso), ${anualForma}</td><td class="num">${brl(v.anual)}/ano</td></tr>` : ""}
   <tr><td>Implantação, cobrada uma vez: cadastro das inscrições, carga das notas do ano, primeira auditoria completa e primeira rodada de notificação aos fornecedores com falha${c.implantacaoParcelas > 1 && v.implantacaoFinal ? ` <b>— parcelada em ${parcelasTexto(v.implantacaoFinal, c.implantacaoParcelas)}</b>` : ""}</td><td class="num">${brl(c.implantacao)}</td><td class="num ok">${c.implantacaoIsenta ? "isenta" : c.implantacaoDescontoPct ? `${String(c.implantacaoDescontoPct).replace(".", ",")}%` : "—"}</td><td class="num">${v.implantacaoFinal ? brl(v.implantacaoFinal) : "<b>isenta</b>"}</td></tr>
 </table></div>
 <table class="t" style="break-inside:avoid">
   <thead><tr><th>Retorno no 1º ano</th><th class="num" style="width:24%">Valor</th></tr></thead>
   <tbody>
     <tr><td>Economia quantificada${v.credito && v.analistaAno ? ": crédito 2027 preservado + analista não contratado" : ""}</td><td class="num ok">${brl0(v.economia)}</td></tr>
-    <tr><td>Investimento: ${v.implantacaoFinal ? "implantação + " : ""}12 mensalidades</td><td class="num no">− ${brl0(v.investimentoAno1)}</td></tr>
+    <tr><td>Investimento: ${v.implantacaoFinal ? "implantação + " : ""}${c.cobrancaAnual ? "valor anual" : "12 mensalidades"}</td><td class="num no">− ${brl0(v.investimentoAno1)}</td></tr>
     <tr class="tot"><td>Ganho líquido estimado no 1º ano, sem contar as economias não quantificadas</td><td class="num">${brl0(v.liquido)}</td></tr>
     <tr><td>Retorno sobre o investimento</td><td class="num"><b>≈ ${vezes(v.roi)} vezes</b></td></tr>
     ${v.paybackMeses != null ? `<tr><td>Prazo para se pagar</td><td class="num"><b>${v.paybackMeses <= 1 ? "menos de 1 mês" : `cerca de ${Math.ceil(v.paybackMeses)} meses`}</b></td></tr>` : ""}
