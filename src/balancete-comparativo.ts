@@ -294,45 +294,83 @@ const fmt = (n: number) => (Number(n) || 0).toLocaleString("pt-BR", { minimumFra
 const fmtData = (iso: string | null) => (iso && /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0, 10).split("-").reverse().join("/") : "—");
 const perto = (a: number, b: number) => Math.abs(a - b) <= 0.011;
 
-function analisarRazao(rz: ContaRazao, conta: ContaBalancete, titulos: TituloItem[], inicioRazao: string): AnaliseRazao {
+export function analisarRazao(rz: ContaRazao, conta: ContaBalancete, titulos: TituloItem[], inicioRazao: string): AnaliseRazao {
   const lancs = rz.lancamentos.map((l) => ({ ...l, marca: "" }));
   const creditos = lancs.filter((l) => l.credito > 0), debitos = lancs.filter((l) => l.debito > 0);
-  // 1) Nota lançada e paga de uma vez: débito com o mesmo valor de um crédito anterior (ou do mesmo dia).
-  for (const d of debitos) {
-    const c = creditos.find((x) => !x.marca && perto(x.credito, d.debito) && x.data <= d.data);
-    if (c) { c.marca = `paga em ${fmtData(d.data)}`; d.marca = `pagamento${c.nota ? " da nota " + c.nota : ""} (lançamento ${c.numero || "s/nº"})`; }
-  }
-  // 2) Nota paga em parcelas iguais: a nota (créditos com o mesmo número) vale N × o valor de débitos repetidos depois dela.
-  type Grupo = { nota: string; data: string; lancs: typeof lancs; total: number; restante: number };
+  // Uma nota pode entrar em mais de um lançamento (produtos + frete, dois CFOPs): o que se paga é a soma deles.
+  type Grupo = { nota: string; data: string; lancs: typeof lancs; total: number; restante: number; parcela: number; nParc: number; pagas: number; parciais: number; ultimoPgto: string };
   const grupos: Grupo[] = [];
-  for (const c of creditos.filter((x) => !x.marca)) {
+  for (const c of creditos) {
     const g = c.nota ? grupos.find((x) => x.nota === c.nota) : undefined;
     if (g) { g.lancs.push(c); g.total = r2(g.total + c.credito); g.restante = g.total; }
-    else grupos.push({ nota: c.nota, data: c.data, lancs: [c], total: c.credito, restante: c.credito });
+    else grupos.push({ nota: c.nota, data: c.data, lancs: [c], total: c.credito, restante: c.credito, parcela: 0, nParc: 0, pagas: 0, parciais: 0, ultimoPgto: "" });
   }
-  for (const g of grupos) {
-    const livres = debitos.filter((d) => !d.marca && d.data >= g.data);
-    for (const v of [...new Set(livres.map((d) => d.debito))].sort((a, b) => b - a)) {
-      const n = Math.round(g.total / v);
-      if (n < 2 || n > 36 || Math.abs(n * v - g.total) > 0.05) continue;
-      const pagas = livres.filter((d) => perto(d.debito, v)).slice(0, n);
-      pagas.forEach((d, k) => (d.marca = `parcela ${k + 1}/${n}${g.nota ? " da nota " + g.nota : ""}`));
-      g.restante = r2(g.total - pagas.length * v);
-      const txt = pagas.length === n ? `paga em ${n} parcelas de R$ ${fmt(v)}` : `${pagas.length} de ${n} parcelas de R$ ${fmt(v)} pagas — resta R$ ${fmt(g.restante)}`;
-      g.lancs.forEach((c) => (c.marca = txt));
-      break;
+  const refG = (g: Grupo) => (g.nota ? " da nota " + g.nota : ` do lançamento ${g.lancs[0].numero || "s/nº"}`);
+  const baixa = (g: Grupo, d: (typeof lancs)[number], marca: string) => { g.restante = r2(g.restante - d.debito); if (g.restante < 0.011) g.restante = 0; g.ultimoPgto = d.data; d.marca = marca; };
+  // 1) Pagamentos na ordem em que aconteceram. Cada um procura, nesta ordem: a nota citada no próprio histórico;
+  //    a nota cujo saldo é exatamente o valor pago (primeiro a que já vinha sendo paga em parcelas, depois a mais
+  //    antiga); a próxima parcela de uma nota parcelada; ou a 1ª parcela de uma nota que vale N × o valor pago.
+  const emOrdem = [...debitos].sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+  for (const d of emOrdem) {
+    const cand = grupos.filter((g) => g.restante > 0.009 && g.data <= d.data);
+    const citada = d.nota ? cand.find((g) => g.nota === d.nota && d.debito <= g.restante + 0.011) : undefined;
+    if (citada) { if (!perto(citada.restante, d.debito)) citada.parciais++; baixa(citada, d, `pagamento${refG(citada)} (citada no histórico)`); continue; }
+    const exatas = cand.filter((g) => perto(g.restante, d.debito));
+    const exata = exatas.find((g) => g.restante < g.total - 0.009) || exatas[0];
+    if (exata) {
+      if (exata.parcela) { exata.pagas++; baixa(exata, d, `parcela ${exata.pagas}/${exata.nParc}${refG(exata)}`); }
+      else baixa(exata, d, `pagamento${refG(exata)}`);
+      continue;
     }
+    const emCurso = cand.find((g) => g.parcela && perto(g.parcela, d.debito) && g.restante >= d.debito - 0.011);
+    if (emCurso) { emCurso.pagas++; baixa(emCurso, d, `parcela ${emCurso.pagas}/${emCurso.nParc}${refG(emCurso)}`); continue; }
+    const nova = cand.find((g) => { if (!perto(g.restante, g.total)) return false; const n = Math.round(g.total / d.debito); return n >= 2 && n <= 36 && Math.abs(n * d.debito - g.total) <= 0.05; });
+    if (nova) { nova.parcela = d.debito; nova.nParc = Math.round(nova.total / d.debito); nova.pagas = 1; baixa(nova, d, `parcela 1/${nova.nParc}${refG(nova)}`); }
   }
-  // 2b) Nota paga com diferença pequena (juros, desconto, retenção): um débito a até 5 dias da nota e a até 0,5% do valor.
+  // 2) Nota paga com diferença pequena (juros, desconto, retenção): um débito a até 5 dias da nota e a até 0,5% do valor.
   const dias = (a: string, b: string | null) => (b ? Math.abs(Date.parse(a) - Date.parse(b)) / 86400000 : 9999);
   const comDiferenca: { g: Grupo; d: LancRazao; dif: number }[] = [];
   for (const g of grupos.filter((x) => perto(x.restante, x.total))) {
     const d = debitos.filter((x) => !x.marca && dias(g.data, x.data) <= 5 && Math.abs(x.debito - g.total) <= g.total * 0.005).sort((a, b) => Math.abs(a.debito - g.total) - Math.abs(b.debito - g.total))[0];
     if (!d) continue;
     const dif = r2(g.total - d.debito);
-    d.marca = `pagamento${g.nota ? " da nota " + g.nota : ""} com diferença de R$ ${fmt(dif)}`;
+    if (perto(dif, 0)) { baixa(g, d, `pagamento${refG(g)}`); continue; } // mesmo valor, pago poucos dias antes de a nota ser lançada
+    d.marca = `pagamento${refG(g)} com diferença de R$ ${fmt(dif)}`;
     g.lancs.forEach((c) => (c.marca = `paga em ${fmtData(d.data)} com diferença de R$ ${fmt(dif)}`));
-    g.restante = 0; comDiferenca.push({ g, d, dif });
+    g.restante = 0; g.ultimoPgto = d.data; comDiferenca.push({ g, d, dif });
+  }
+  // 3) Pagamentos sem nota identificada (valor que junta várias notas, pagamento por conta, cheque): quitam primeiro
+  //    o saldo que vinha de antes; o que passar disso abate as notas em aberto, da mais antiga para a mais nova. Assim
+  //    o que resta em aberto nas notas é exatamente o saldo da conta. Só se aplica quando as notas comportam o excedente.
+  let anteriorQuitado = false;
+  if (rz.saldoAnterior !== null && rz.saldoAnterior > -0.011) {
+    const livres = emOrdem.filter((x) => !x.marca);
+    let excedente = r2(livres.reduce((a, d) => a + d.debito, 0) - Math.max(0, rz.saldoAnterior));
+    const ultima = livres.length ? livres[livres.length - 1].data : "";
+    const cabe = (gs: Grupo[]) => r2(gs.reduce((a, g) => a + g.restante, 0)) >= excedente - 0.011;
+    const todas = grupos.filter((g) => g.restante > 0.009).sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+    const ateUltima = todas.filter((g) => g.data <= ultima);
+    const abertas = cabe(ateUltima) ? ateUltima : todas; // de preferência só notas anteriores ao último pagamento
+    if (livres.length && excedente > 0.009 && cabe(abertas)) {
+      const tocadas: Grupo[] = [];
+      for (const g of abertas) {
+        if (excedente < 0.011) break;
+        const usa = Math.min(g.restante, excedente);
+        g.restante = r2(g.restante - usa); if (g.restante < 0.011) g.restante = 0;
+        excedente = r2(excedente - usa); g.ultimoPgto = ultima; g.parciais++; tocadas.push(g);
+      }
+      const refs = tocadas.map((g) => g.nota || `lançamento ${g.lancs[0].numero || "s/nº"}`).join(", ");
+      for (const d of livres) d.marca = rz.saldoAnterior > 0.009 ? `pagamento sem nota identificada: abatido do saldo anterior e da(s) nota(s) ${refs}` : `pagamento sem nota identificada: abatido da(s) nota(s) ${refs}`;
+      anteriorQuitado = true;
+    }
+  }
+  for (const g of grupos) {
+    if (g.lancs.some((c) => c.marca)) continue;
+    const pago = r2(g.total - g.restante);
+    let txt = "";
+    if (g.restante < 0.011) txt = g.nParc && !g.parciais ? `paga em ${g.nParc} parcelas de R$ ${fmt(g.parcela)}` : g.parciais ? `quitada até ${fmtData(g.ultimoPgto)}` : `paga em ${fmtData(g.ultimoPgto)}`;
+    else if (pago > 0.009) txt = g.nParc && !g.parciais ? `${g.pagas} de ${g.nParc} parcelas de R$ ${fmt(g.parcela)} pagas — resta R$ ${fmt(g.restante)}` : `paga em parte (R$ ${fmt(pago)}) — resta R$ ${fmt(g.restante)}`;
+    if (txt) g.lancs.forEach((c) => (c.marca = txt));
   }
   const emAberto = grupos.filter((g) => g.restante > 0.009);
   const debSoltos = debitos.filter((d) => !d.marca);
@@ -362,6 +400,19 @@ function analisarRazao(rz: ContaRazao, conta: ContaBalancete, titulos: TituloIte
       valorDiferente.push({ g, resta, naPlanilha, n: mesmaNota.length });
     }
   }
+  // 3b) O que sobrou dos dois lados e fecha no total: notas pagas em parte × parcelas em aberto da planilha. Com o
+  //     total igual não há pendência; com diferença pequena (até 0,5%), a pendência é só essa diferença.
+  let difTotal: { contab: number; plan: number; notas: string } | null = null;
+  {
+    const gs = emAberto.filter((g) => g.restante > 0.009), ts = doPeriodo.filter((t) => !usados.has(t));
+    const a = r2(gs.reduce((x, g) => x + g.restante, 0)), b = somaT(ts);
+    if (gs.length && ts.length && Math.abs(a - b) <= Math.max(0.011, b * 0.005)) {
+      const notas = gs.map((g) => g.nota || `lançamento ${g.lancs[0].numero || "s/nº"}`).join(", ");
+      if (!perto(a, b)) difTotal = { contab: a, plan: b, notas };
+      for (const g of gs) casa(g, [], `confere no total com ${ts.length} título(s) da planilha (R$ ${fmt(b)})`);
+      ts.forEach((t) => usados.add(t));
+    }
+  }
   const semTitulo = emAberto.filter((g) => g.restante > 0.009);
   semTitulo.forEach((g) => g.lancs.forEach((c) => (c.marca = (c.marca ? c.marca + "; " : "") + "em aberto na contabilidade, sem título em aberto na planilha")));
   const notasSoContabilidade = semTitulo.flatMap((g) => g.lancs);
@@ -375,18 +426,20 @@ function analisarRazao(rz: ContaRazao, conta: ContaBalancete, titulos: TituloIte
   }
   const totalDebito = r2(debitos.reduce((a, l) => a + l.debito, 0)), totalCredito = r2(creditos.reduce((a, l) => a + l.credito, 0));
   const saldoFinal = rz.saldoAnterior === null ? null : r2(rz.saldoAnterior + totalCredito - totalDebito);
-  const contabAnt = rz.saldoAnterior === null ? null : r2(rz.saldoAnterior - debSoltos.reduce((a, l) => a + l.debito, 0));
+  const contabAnt = rz.saldoAnterior === null ? null : anteriorQuitado ? 0 : r2(rz.saldoAnterior - debSoltos.reduce((a, l) => a + l.debito, 0));
   const planAnt = somaT(antigos);
   const pontos: PontoRazao[] = [];
   const resumo = { push: (texto: string, tipo: TipoPonto, ref: string, data: string | null, valor: number) => { pontos.push({ tipo, ref, data, valor: r2(valor), texto }); } };
   for (const g of semTitulo) {
     const c = g.lancs[0];
-    resumo.push(`${g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº")} de ${fmtData(g.data)}, R$ ${fmt(g.total)}${perto(g.restante, g.total) ? "" : ` (resta R$ ${fmt(g.restante)})`}: em aberto na contabilidade e a planilha não tem título em aberto desse valor — conferir se já foi paga e falta a baixa na contabilidade (lançamento ${g.lancs.map((x) => x.numero || "s/nº").join(", ")}).`, "so_contabilidade", g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº"), g.data, g.restante);
+    resumo.push(`${g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº")} de ${fmtData(g.data)}, R$ ${fmt(g.total)}${perto(g.restante, g.total) ? "" : `, paga em parte (R$ ${fmt(g.total - g.restante)}), resta R$ ${fmt(g.restante)}`}: em aberto na contabilidade e a planilha não tem título em aberto desse valor — conferir se já foi paga e falta a baixa na contabilidade (lançamento ${g.lancs.map((x) => x.numero || "s/nº").join(", ")}).`, "so_contabilidade", g.nota ? "Nota " + g.nota : "Lançamento " + (c.numero || "s/nº"), g.data, g.restante);
   }
   for (const v of valorDiferente) resumo.push(`Nota ${v.g.nota} de ${fmtData(v.g.data)}: na contabilidade resta R$ ${fmt(v.resta)} e a planilha tem ${v.n} título(s) do doc ${v.g.nota} em aberto somando R$ ${fmt(v.naPlanilha)} — diferença de R$ ${fmt(v.resta - v.naPlanilha)} (parcela paga sem baixa na contabilidade, ou baixada a mais).`, "valor_diferente", "Nota " + v.g.nota, v.g.data, v.resta - v.naPlanilha);
+  if (difTotal) resumo.push(`Nota(s) ${difTotal.notas}: na contabilidade resta R$ ${fmt(difTotal.contab)} e os títulos em aberto na planilha somam R$ ${fmt(difTotal.plan)} — diferença de R$ ${fmt(difTotal.contab - difTotal.plan)} (arredondamento de parcelas, juros ou desconto).`, "valor_diferente", "Nota(s) " + difTotal.notas, null, difTotal.contab - difTotal.plan);
   if (comDiferenca.length) resumo.push(`${comDiferenca.length} nota(s) paga(s) com valor diferente do lançado (${comDiferenca.map((x) => `${x.g.nota ? "nota " + x.g.nota : "lançamento " + (x.g.lancs[0].numero || "s/nº")}: R$ ${fmt(x.dif)}`).join("; ")}) — a diferença somada, R$ ${fmt(comDiferenca.reduce((a, x) => a + x.dif, 0))}, fica no saldo da conta até ser ajustada (juros, desconto ou retenção).`, "paga_com_diferenca", `${comDiferenca.length} nota(s)`, null, comDiferenca.reduce((a, x) => a + x.dif, 0));
   for (const t of titulosSoPlanilha) resumo.push(`Título doc ${t.doc || "s/nº"} de ${fmtData(t.faturamento)}, R$ ${fmt(t.valor)} (${t.historico || "sem histórico"}): em aberto na planilha e sem nota em aberto desse valor no razão — conferir se a nota foi lançada.`, "so_planilha", "Doc " + (t.doc || "s/nº"), t.faturamento, t.valor);
-  for (const p of pagos) resumo.push(`Pagamento de R$ ${fmt(p.lanc.debito)} em ${fmtData(p.lanc.data)} (lançamento ${p.lanc.numero || "s/nº"}): a planilha ainda mostra em aberto o título doc ${p.titulo.doc || "s/nº"} desse valor.`, "pago_contabilidade", "Doc " + (p.titulo.doc || "s/nº"), p.lanc.data, p.lanc.debito);
+  // Com o saldo da conta igual ao em aberto da planilha, esse pagamento foi de saldo anterior: não é pendência.
+  if (!perto(conta.saldoAtual, somaT(abertos))) for (const p of pagos) resumo.push(`Pagamento de R$ ${fmt(p.lanc.debito)} em ${fmtData(p.lanc.data)} (lançamento ${p.lanc.numero || "s/nº"}): a planilha ainda mostra em aberto o título doc ${p.titulo.doc || "s/nº"} desse valor.`, "pago_contabilidade", "Doc " + (p.titulo.doc || "s/nº"), p.lanc.data, p.lanc.debito);
   const soltos = debSoltos.filter((d) => !pagos.some((p) => p.lanc === d));
   if (soltos.length && rz.saldoAnterior !== null && r2(soltos.reduce((a, d) => a + d.debito, 0)) > rz.saldoAnterior + 0.009) {
     resumo.push(`Há ${soltos.length} pagamento(s) sem nota correspondente somando R$ ${fmt(soltos.reduce((a, d) => a + d.debito, 0))}, mais do que o saldo que vinha de antes (R$ ${fmt(rz.saldoAnterior)}) — conferir os lançamentos ${soltos.slice(0, 12).map((d) => d.numero || "s/nº").join(", ")}${soltos.length > 12 ? "…" : ""}.`, "pagamento_sem_nota", `${soltos.length} lançamento(s)`, null, soltos.reduce((a, d) => a + d.debito, 0));
@@ -491,6 +544,20 @@ export function conciliarFornecedores(bal: Balancete, plan: PlanilhaFinanceiro, 
     totais: { balancete: somaContas, planilhaAberto, diferenca: r2(somaContas - planilhaAberto), conferem: n("ok"), divergentes: n("divergente"), soBalancete: n("so_balancete"), soPlanilha: n("so_planilha") },
     avisos, itens,
   };
+}
+
+// Refaz a análise do razão de uma análise já gravada (os lançamentos ficam guardados no resultado), para que
+// correções na regra de casamento valham também para as análises antigas, sem reenviar os arquivos.
+export function reanalisarFornecedores(r: ResultadoFornecedores): ResultadoFornecedores {
+  const inicio = r.razaoPeriodo?.de || r.periodo.de || r.dataCorte.slice(0, 8) + "01";
+  for (const i of r.itens) {
+    if (!i.razao || !i.conta || !Array.isArray(i.razao.lancamentos)) continue;
+    try {
+      const lancs: LancRazao[] = i.razao.lancamentos.map((l) => ({ data: l.data, numero: l.numero, contrapartida: l.contrapartida, historico: l.historico, debito: l.debito, credito: l.credito, nota: l.nota }));
+      i.razao = analisarRazao({ codigo: i.conta.codigo, classificacao: i.conta.classificacao, nome: i.conta.nome, saldoAnterior: i.razao.saldoAnterior, lancamentos: lancs }, i.conta, i.planilha ? i.planilha.titulos : [], inicio);
+    } catch { /* mantém a análise gravada */ }
+  }
+  return r;
 }
 
 // ---------------------------------------------------------------- 5) Relatórios (PDF e Excel)

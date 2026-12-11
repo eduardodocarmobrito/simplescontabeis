@@ -15590,12 +15590,12 @@ app.get("/api/nfe/conciliacoes-fornecedores", blockCliente, requirePermissao("nf
 app.get("/api/nfe/conciliacoes-fornecedores/:id", blockCliente, requirePermissao("nfe-busca", "visualizar"), (req, res) => {
   const l = concFornCarregar(req, true);
   if (!l) return res.status(404).json({ error: "Análise não encontrada." });
-  res.json({ ...JSON.parse(l.resultado), analise: concFornMeta(l, l.empresa_nome) });
+  res.json({ ...balanceteComparativo.reanalisarFornecedores(JSON.parse(l.resultado)), analise: concFornMeta(l, l.empresa_nome) });
 });
 app.get("/api/nfe/conciliacoes-fornecedores/:id/relatorio", blockCliente, requirePermissao("nfe-busca", "visualizar"), async (req, res) => {
   const l = concFornCarregar(req, true);
   if (!l) return res.status(404).json({ error: "Análise não encontrada." });
-  const resultado = JSON.parse(l.resultado) as balanceteComparativo.ResultadoFornecedores;
+  const resultado = balanceteComparativo.reanalisarFornecedores(JSON.parse(l.resultado) as balanceteComparativo.ResultadoFornecedores);
   const escopo: balanceteComparativo.EscopoRelatorio = req.query.escopo === "completo" ? "completo" : "pendencias";
   const cnpj = fmtCnpjRelatorio(l.empresa_cnpj);
   const mes = `${l.data_corte.slice(5, 7)}-${l.data_corte.slice(0, 4)}`;
