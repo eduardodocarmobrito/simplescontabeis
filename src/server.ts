@@ -15607,8 +15607,8 @@ app.get("/api/nfe/conciliacoes-fornecedores/:id/relatorio", blockCliente, requir
       return res.send(balanceteComparativo.relatorioFornecedoresXlsx(resultado, escopo, cnpj));
     }
     const dataHora = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
-    const html = balanceteComparativo.relatorioFornecedoresHtml(resultado, escopo, cnpj, `${balanceteComparativo.rotuloAnalise(l.data_corte)} — arquivos conferidos em ${dataHora(l.atualizado_em)}${l.atualizado_por ? " por " + l.atualizado_por : ""}.`);
-    const pdf = await contratos.gerarPdfDeHtml(html, `Conciliação de Fornecedores - ${l.empresa_nome}`, { landscape: true });
+    const html = balanceteComparativo.relatorioFornecedoresHtml(resultado, escopo, cnpj, `Conferência realizada em ${dataHora(l.atualizado_em)}${l.atualizado_por ? " por " + l.atualizado_por : ""}.`, contratos.timbradoDataUri(timbradoParaEscritorio((req as any).user.escritorioId)));
+    const pdf = await balanceteComparativo.gerarPdfFornecedores(html);
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `inline; filename="${nome}.pdf"`);
     res.send(pdf);

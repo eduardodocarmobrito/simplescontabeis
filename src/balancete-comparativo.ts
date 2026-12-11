@@ -510,71 +510,111 @@ function ocorrenciasDe(i: ItemFornecedor): { tipo: string; ref: string; data: st
   return [{ tipo, ref: i.conta ? "Conta " + i.conta.codigo : "—", data: null, valor: i.diferenca, texto: i.motivo }];
 }
 
-export function relatorioFornecedoresHtml(r: ResultadoFornecedores, escopo: EscopoRelatorio, cnpjFmt: string, rodape: string): string {
+// Texto de constatação gravado na análise, no tom de documento do escritório (sem travessão no meio da frase).
+const txtDoc = (s: any) => escH(String(s ?? "").replace(/\s+—\s+/g, ": "));
+const SITUACAO_DOC: Record<SituacaoFornecedor, string> = { ok: "Confere", divergente: "Saldo divergente", so_balancete: "Somente no balancete", so_planilha: "Somente no financeiro" };
+
+// Relatório em A4 retrato no papel timbrado do escritório (mesmo padrão dos demais relatórios: imagem de fundo
+// + tabela com cabeçalho/rodapé vazios reservando o espaço do timbrado em toda página).
+export function relatorioFornecedoresHtml(r: ResultadoFornecedores, escopo: EscopoRelatorio, cnpjFmt: string, rodape: string, timbrado: string | null = null): string {
   const pend = r.itens.filter((i) => i.situacao !== "ok"), oks = r.itens.filter((i) => i.situacao === "ok");
   const t = r.totais;
-  const tag = (s: SituacaoFornecedor) => `<span class="tag t-${s === "ok" ? "ok" : s === "divergente" ? "err" : "warn"}">${escH(ROTULO_SITUACAO_FORN[s])}</span>`;
-  const linhaResumo = (i: ItemFornecedor) => `<tr><td>${tag(i.situacao)}</td><td><b>${escH(i.nome)}</b>${i.nomeAproximado && i.planilha ? `<div class="det">Na planilha: ${escH(i.planilha.nomes.join(" · "))}</div>` : ""}</td><td>${escH(i.conta ? i.conta.codigo : "—")}</td>
-    <td class="n">${i.conta ? saldoTxt(i.saldoBalancete) : "—"}</td><td class="n">${i.planilha ? fmt(i.abertoPlanilha) : "—"}</td><td class="n ${i.situacao !== "ok" ? "neg" : ""}">${fmt(i.diferenca)}</td></tr>`;
-  const tabelaResumo = (lista: ItemFornecedor[]) => `<table class="rep"><colgroup><col style="width:13%"><col style="width:45%"><col style="width:8%"><col style="width:11.5%"><col style="width:11.5%"><col style="width:11%"></colgroup>
-    <thead><tr><th>Situação</th><th>Fornecedor</th><th>Conta</th><th class="n">Saldo no balancete</th><th class="n">Em aberto na planilha</th><th class="n">Diferença</th></tr></thead><tbody>${lista.map(linhaResumo).join("")}</tbody></table>`;
-  const bloco = (i: ItemFornecedor) => {
+  const linhaResumo = (i: ItemFornecedor) => `<tr><td>${escH(i.conta ? i.conta.codigo : "")}</td><td>${escH(i.nome)}${i.nomeAproximado && i.planilha ? `<div class="obs">No financeiro: ${escH(i.planilha.nomes.join("; "))}</div>` : ""}</td><td>${SITUACAO_DOC[i.situacao]}</td>
+    <td class="n">${i.conta ? saldoTxt(i.saldoBalancete) : ""}</td><td class="n">${i.planilha ? fmt(i.abertoPlanilha) : ""}</td><td class="n"><b>${fmt(i.diferenca)}</b></td></tr>`;
+  const tabelaResumo = (lista: ItemFornecedor[]) => {
+    const sb = r2(lista.reduce((a, i) => a + (i.conta ? i.saldoBalancete : 0), 0)), sp = r2(lista.reduce((a, i) => a + (i.planilha ? i.abertoPlanilha : 0), 0));
+    return `<table class="rep"><colgroup><col style="width:8%"><col style="width:36%"><col style="width:17%"><col style="width:13%"><col style="width:13%"><col style="width:13%"></colgroup>
+    <thead><tr><th>Conta</th><th>Fornecedor</th><th>Situação</th><th class="n">Balancete</th><th class="n">Financeiro</th><th class="n">Diferença</th></tr></thead><tbody>${lista.map(linhaResumo).join("")}
+    <tr class="tot"><td colspan="3">Total (${lista.length})</td><td class="n">${saldoTxt(sb)}</td><td class="n">${fmt(sp)}</td><td class="n">${fmt(r2(sb - sp))}</td></tr></tbody></table>`;
+  };
+  const bloco = (i: ItemFornecedor, idx: number) => {
     const oc = ocorrenciasDe(i);
     const abertos = i.planilha ? i.planilha.titulos.filter((x) => x.aberto) : [];
-    return `<div class="forn"><div class="forn-head"><span><b>${escH(i.nome)}</b>${i.conta ? ` &nbsp;·&nbsp; conta ${escH(i.conta.codigo)} (${escH(i.conta.classificacao)})` : ""}</span>${tag(i.situacao)}</div>
-      <div class="nums">Saldo no balancete: <b>${i.conta ? "R$ " + saldoTxt(i.saldoBalancete) : "—"}</b> &nbsp;·&nbsp; Em aberto na planilha: <b>${i.planilha ? "R$ " + fmt(i.abertoPlanilha) : "—"}</b> &nbsp;·&nbsp; Diferença: <b class="neg">R$ ${fmt(i.diferenca)}</b>${i.planilha && i.nomeAproximado ? ` &nbsp;·&nbsp; nome na planilha: ${escH(i.planilha.nomes.join(" · "))}` : ""}</div>
-      ${i.motivo ? `<div class="det">${escH(i.motivo)}</div>` : ""}
-      ${oc.length ? `<table class="rep"><colgroup><col style="width:25%"><col style="width:11%"><col style="width:8%"><col style="width:10%"><col style="width:46%"></colgroup><thead><tr><th>Ocorrência</th><th>Documento</th><th>Data</th><th class="n">Valor</th><th>Detalhe</th></tr></thead><tbody>
-        ${oc.map((o) => `<tr><td><b>${escH(o.tipo)}</b></td><td>${escH(o.ref)}</td><td style="white-space:nowrap;">${o.data ? fmtData(o.data) : "—"}</td><td class="n">${fmt(o.valor)}</td><td>${escH(o.texto)}</td></tr>`).join("")}</tbody></table>` : ""}
-      ${abertos.length ? `<div class="sub">Títulos em aberto na planilha do financeiro em ${fmtData(r.dataCorte)}</div><table class="rep"><colgroup><col style="width:13%"><col style="width:10%"><col style="width:10%"><col style="width:10%"><col style="width:45%"><col style="width:12%"></colgroup><thead><tr><th>Nº Doc</th><th>Faturamento</th><th>Vencimento</th><th>Baixa</th><th>Histórico</th><th class="n">Valor</th></tr></thead><tbody>
-        ${abertos.map((x) => `<tr><td>${escH(x.doc || "—")}${x.parcela ? ` (${escH(x.parcela)})` : ""}</td><td>${fmtData(x.faturamento)}</td><td>${fmtData(x.vencimento)}</td><td>${fmtData(x.baixa)}</td><td>${escH(x.historico || "—")}</td><td class="n">${fmt(x.valor)}</td></tr>`).join("")}
-        <tr><td colspan="5" class="n"><b>Total em aberto</b></td><td class="n"><b>${fmt(i.abertoPlanilha)}</b></td></tr></tbody></table>` : ""}</div>`;
+    return `<div class="forn"><div class="forn-head">${idx + 1}. ${escH(i.nome)}${i.conta ? ` <span class="ct">Conta ${escH(i.conta.codigo)} (${escH(i.conta.classificacao)})</span>` : ""}</div>
+      <table class="rep nums"><tr><td>Situação: <b>${SITUACAO_DOC[i.situacao]}</b></td><td>Saldo no balancete: <b>${i.conta ? saldoTxt(i.saldoBalancete) : "não consta"}</b></td><td>Em aberto no financeiro: <b>${i.planilha ? fmt(i.abertoPlanilha) : "não consta"}</b></td><td>Diferença: <b>${fmt(i.diferenca)}</b></td></tr></table>
+      ${i.planilha && i.nomeAproximado ? `<p class="obs">Nome no controle financeiro: ${escH(i.planilha.nomes.join("; "))}.</p>` : ""}
+      ${i.motivo ? `<p class="obs">${txtDoc(i.motivo)}</p>` : ""}
+      ${oc.length ? `<div class="sub">Lançamentos a verificar</div><table class="rep"><colgroup><col style="width:24%"><col style="width:12%"><col style="width:10%"><col style="width:12%"><col style="width:42%"></colgroup><thead><tr><th>Ocorrência</th><th>Documento</th><th>Data</th><th class="n">Valor</th><th>Observação</th></tr></thead><tbody>
+        ${oc.map((o) => `<tr><td>${txtDoc(o.tipo)}</td><td>${escH(o.ref === "—" ? "" : o.ref)}</td><td style="white-space:nowrap;">${o.data ? fmtData(o.data) : ""}</td><td class="n">${fmt(o.valor)}</td><td>${txtDoc(o.texto)}</td></tr>`).join("")}</tbody></table>` : ""}
+      ${abertos.length ? `<div class="sub">Títulos em aberto no controle financeiro em ${fmtData(r.dataCorte)}</div><table class="rep"><colgroup><col style="width:15%"><col style="width:12%"><col style="width:12%"><col style="width:47%"><col style="width:14%"></colgroup><thead><tr><th>Documento</th><th>Faturamento</th><th>Vencimento</th><th>Histórico</th><th class="n">Valor</th></tr></thead><tbody>
+        ${abertos.map((x) => `<tr><td>${escH(x.doc || "")}${x.parcela ? ` (${escH(x.parcela)})` : ""}</td><td>${x.faturamento ? fmtData(x.faturamento) : ""}</td><td>${x.vencimento ? fmtData(x.vencimento) : ""}</td><td>${escH(x.historico || "")}</td><td class="n">${fmt(x.valor)}</td></tr>`).join("")}
+        <tr class="tot"><td colspan="4">Total em aberto</td><td class="n">${fmt(i.abertoPlanilha)}</td></tr></tbody></table>` : ""}</div>`;
   };
-  const status = pend.length
-    ? `<div class="st bad">${pend.length} fornecedor(es) com pendência: ${t.divergentes} com saldo diferente, ${t.soBalancete} só no balancete e ${t.soPlanilha} só na planilha do financeiro. ${t.conferem} conferem.</div>`
-    : `<div class="st ok">O saldo de fornecedores do balancete confere com a planilha do financeiro. ${t.conferem} fornecedor(es) conferidos.</div>`;
-  return `<style>
-    body { font-family: 'Helvetica Neue', Arial, sans-serif !important; font-size: 9px; color:#2b2b2b; }
-    h1, h2, h3, table, td, th, div, span, p, b { font-family: 'Helvetica Neue', Arial, sans-serif !important; }
-    .cab { border-bottom: 2.5px solid #159873; padding-bottom: 7px; margin-bottom: 8px; }
-    h1 { font-size: 16px; margin: 0 0 3px; color:#0E6B52; }
-    h2 { font-size: 12px; color:#0E6B52; margin: 14px 0 5px; border-left:4px solid #159873; padding-left:7px; }
-    .cab p { margin: 1px 0; color:#555; font-size: 9.5px; } .cab p b { color:#222; }
-    .st { padding:9px 12px; border-radius:7px; font-weight:700; font-size:11px; margin:8px 0; }
-    .st.ok { background:#DFF7EC; color:#0E6B52; border:1px solid #9fe3c6; } .st.bad { background:#fdecec; color:#9b1c1c; border:1px solid #f3c0c0; }
-    .cards { display:flex; gap:8px; margin:6px 0 4px; } .card { flex:1; border:1px solid #cdeee1; background:#fbfffd; border-radius:7px; padding:6px 9px; }
-    .card .l { font-size:8px; color:#3b8268; text-transform:uppercase; letter-spacing:.3px; } .card .v { font-size:12.5px; font-weight:700; color:#0E6B52; white-space:nowrap; }
-    table.rep { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 3px 0 6px; }
-    table.rep th, table.rep td { border: 1px solid #cdeee1; padding: 3px 5px; vertical-align: top; overflow-wrap:break-word; font-size: 8.6px; }
-    table.rep th { background:#DFF7EC; color:#0E6B52; text-align:left; font-size: 7.6px; font-weight:700; text-transform:uppercase; }
-    table.rep tr { page-break-inside: avoid; } .n { text-align:right !important; white-space:nowrap; } .neg { color:#b91c1c; font-weight:700; }
-    .tag { display:inline-block; border-radius:9px; padding:1px 7px; font-size:7.8px; font-weight:700; white-space:nowrap; }
-    .t-err { background:#fdecec; color:#9b1c1c; } .t-ok { background:#DFF7EC; color:#0E6B52; } .t-warn { background:#fff3d6; color:#7a5a00; }
-    .det { color:#444; margin:3px 0; } .sub { font-weight:700; color:#0E6B52; margin-top:5px; font-size:8.5px; }
-    .forn { border:1px solid #cdeee1; border-radius:6px; padding:6px 8px; margin:0 0 8px; }
-    .forn-head { display:flex; justify-content:space-between; align-items:baseline; background:#DFF7EC; border-left:4px solid #159873; border-radius:3px; padding:4px 8px; font-size:10px; color:#0E6B52; page-break-after: avoid; }
-    .nums { margin:4px 0 2px; page-break-after: avoid; }
-    .avisos { background:#fff8e6; border:1px solid #f0d58a; border-radius:7px; padding:6px 10px; color:#7a5a00; margin:6px 0; }
-    .rod { margin-top:12px; color:#777; font-size:8px; }
-  </style>
-  <div class="cab">
-    <h1>${escH(r.empresaNome)} — Conciliação de Fornecedores: Balancete x Planilha do Financeiro</h1>
-    <p><b>CNPJ:</b> ${escH(cnpjFmt)} &nbsp;·&nbsp; <b>Balancete:</b> ${fmtData(r.periodo.de)} a ${fmtData(r.periodo.ate)} &nbsp;·&nbsp; <b>Posição em:</b> ${fmtData(r.dataCorte)} &nbsp;·&nbsp; <b>${escopo === "completo" ? "Relatório completo" : "Relatório de pendências"}</b></p>
-    <p><b>Planilha do financeiro:</b> ${escH(r.planilha.titulo)}${r.planilha.emissaoTexto ? " — " + escH(r.planilha.emissaoTexto) : ""}${r.planilha.periodoTexto ? " — " + escH(r.planilha.periodoTexto) : ""}, ${r.planilha.titulos} título(s) a pagar &nbsp;·&nbsp; <b>Razão:</b> ${r.temRazao && r.razaoPeriodo ? `${fmtData(r.razaoPeriodo.de)} a ${fmtData(r.razaoPeriodo.ate)}` : "não enviado"}</p>
-  </div>
-  ${status}
-  ${r.avisos.length ? `<div class="avisos"><b>Leitura dos arquivos:</b><br>${r.avisos.map(escH).join("<br>")}</div>` : ""}
-  <div class="cards">
-    <div class="card"><div class="l">Fornecedores no balancete</div><div class="v">R$ ${fmt(t.balancete)}</div></div>
-    <div class="card"><div class="l">Em aberto na planilha (na data)</div><div class="v">R$ ${fmt(t.planilhaAberto)}</div></div>
-    <div class="card"><div class="l">Diferença (balancete − planilha)</div><div class="v" style="color:${Math.abs(t.diferenca) > 0.009 ? "#b91c1c" : "#0E6B52"}">R$ ${fmt(t.diferenca)}</div></div>
-    <div class="card"><div class="l">Conferem</div><div class="v">${t.conferem}</div></div>
-    <div class="card"><div class="l">A conferir</div><div class="v" style="color:${pend.length ? "#b91c1c" : "#0E6B52"}">${pend.length}</div></div>
-  </div>
-  <div style="font-size:8.5px; color:#555;">Em aberto na data = título faturado até ${fmtData(r.dataCorte)} e sem baixa até esse dia. Saldo seguido de "D" = saldo devedor na contabilidade. Diferença = saldo no balancete − em aberto na planilha.</div>
-  ${pend.length ? `<h2>1. Fornecedores com pendência (${pend.length})</h2>${tabelaResumo(pend)}<h2>2. Detalhe das pendências por fornecedor</h2>${pend.map(bloco).join("")}` : ""}
-  ${escopo === "completo" ? `<h2>${pend.length ? "3. " : ""}Fornecedores que conferem (${oks.length})</h2>${oks.length ? tabelaResumo(oks) : '<div class="det">Nenhum fornecedor confere.</div>'}` : ""}
-  <div class="rod">${escH(rodape)}</div>`;
+  const conclusao = pend.length
+    ? `Dos ${r.itens.length} fornecedores analisados, ${t.conferem} apresentam saldo contábil igual ao valor em aberto no controle financeiro e ${pend.length} apresentam pendência: ${t.divergentes} com saldo divergente, ${t.soBalancete} com saldo somente no balancete e ${t.soPlanilha} com títulos em aberto somente no controle financeiro.`
+    : `O saldo de fornecedores do balancete confere com o controle financeiro nos ${t.conferem} fornecedores analisados.`;
+  let sec = 0;
+  const h2 = (txt: string) => `<h2>${++sec}. ${txt}</h2>`;
+  const corpo = `
+  <h1>Conciliação de Fornecedores</h1>
+  <p class="subt">Balancete contábil x controle financeiro de contas a pagar${escopo === "completo" ? "" : " (pendências)"}</p>
+  <table class="id">
+    <tr><td>Empresa</td><td><b>${escH(r.empresaNome)}</b></td><td>CNPJ</td><td>${escH(cnpjFmt)}</td></tr>
+    <tr><td>Balancete</td><td>${fmtData(r.periodo.de)} a ${fmtData(r.periodo.ate)}</td><td>Posição em</td><td><b>${fmtData(r.dataCorte)}</b></td></tr>
+    <tr><td>Controle financeiro</td><td>${[r.planilha.titulo, r.planilha.emissaoTexto, r.planilha.periodoTexto].filter(Boolean).map(escH).join(". ")}. ${r.planilha.titulos} títulos a pagar.</td><td>Razão</td><td>${r.temRazao && r.razaoPeriodo ? `${fmtData(r.razaoPeriodo.de)} a ${fmtData(r.razaoPeriodo.ate)}` : "Não apresentado"}</td></tr>
+  </table>
+  ${h2("Resumo")}
+  <table class="rep res">
+    <tr><td>Saldo da conta de fornecedores no balancete</td><td class="n">${fmt(t.balancete)}</td></tr>
+    <tr><td>Títulos em aberto no controle financeiro em ${fmtData(r.dataCorte)}</td><td class="n">${fmt(t.planilhaAberto)}</td></tr>
+    <tr class="tot"><td>Diferença (balancete menos financeiro)</td><td class="n">${fmt(t.diferenca)}</td></tr>
+  </table>
+  <p>${conclusao}</p>
+  ${r.avisos.length ? `<p class="obs"><b>Observações sobre os arquivos recebidos:</b> ${r.avisos.map(txtDoc).join(" ")}</p>` : ""}
+  <p class="obs">Critério: considera-se em aberto o título faturado até ${fmtData(r.dataCorte)} e não baixado até essa data. Saldo seguido de "D" indica saldo devedor na contabilidade. Valores em reais.</p>
+  ${pend.length ? `${h2("Fornecedores com pendência")}${tabelaResumo(pend)}${h2("Detalhamento por fornecedor")}${pend.map(bloco).join("")}` : ""}
+  ${escopo === "completo" ? `${h2("Fornecedores conferidos")}${oks.length ? tabelaResumo(oks) : "<p>Nenhum fornecedor com saldo conferido.</p>"}` : ""}
+  <p class="rod">${txtDoc(rodape)}</p>`;
+  const bg = timbrado ? `<img class="bg" src="${timbrado}">` : "";
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Conciliação de Fornecedores</title><style>
+  @page { size: A4; margin: ${timbrado ? "0" : "16mm 14mm"}; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #222; font-size: 9.5px; line-height: 1.4; }
+  .bg { position: fixed; top: 0; left: 0; width: 210mm; height: 297mm; z-index: -1; }
+  table.layout { width: ${timbrado ? "210mm" : "100%"}; border-collapse: collapse; }
+  table.layout > thead td, table.layout > tfoot td, table.layout > tbody > tr > td.corpo { border: none; padding: 0; }
+  .espaco-topo { height: ${timbrado ? "48mm" : "0"}; } .espaco-rodape { height: ${timbrado ? "38mm" : "0"}; }
+  td.corpo { padding: 0 ${timbrado ? "20mm" : "0"} !important; vertical-align: top; }
+  h1 { font-size: 14px; text-align: center; text-transform: uppercase; letter-spacing: .4px; margin: 0 0 2px; color: #222; }
+  .subt { text-align: center; margin: 0 0 10px; color: #444; font-size: 10px; }
+  h2 { font-size: 10.5px; text-transform: uppercase; margin: 14px 0 5px; padding-bottom: 2px; border-bottom: 1px solid #555; color: #222; break-after: avoid; }
+  p { margin: 4px 0; text-align: justify; }
+  table.id { width: 100%; border-collapse: collapse; margin: 0 0 4px; }
+  table.id td { border: 1px solid #9a9a9a; padding: 3px 6px; vertical-align: top; }
+  table.id td:nth-child(odd) { width: 15%; background: #f1f1f1; font-weight: bold; white-space: nowrap; } table.id td:nth-child(2) { width: 47%; }
+  table.rep { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 3px 0 6px; }
+  table.rep th, table.rep td { border: 1px solid #9a9a9a; padding: 2.5px 5px; vertical-align: top; overflow-wrap: break-word; font-size: 8.6px; }
+  table.rep th { background: #f1f1f1; text-align: left; font-weight: bold; }
+  table.rep tr { break-inside: avoid; } table.rep thead { display: table-header-group; }
+  table.rep tr.tot td { font-weight: bold; background: #f7f7f7; }
+  table.res { width: 70%; } table.res td { font-size: 9.5px; } table.res td.n { width: 28%; }
+  table.nums td { border: none; padding: 1px 8px 1px 0; font-size: 9px; }
+  .n { text-align: right !important; white-space: nowrap; }
+  .obs { color: #333; font-size: 8.8px; } td .obs { font-size: 8px; color: #444; }
+  .sub { font-weight: bold; margin-top: 5px; font-size: 8.8px; break-after: avoid; }
+  .forn { margin: 0 0 10px; }
+  .forn-head { font-weight: bold; font-size: 10px; border-bottom: 1px solid #9a9a9a; padding-bottom: 2px; margin-bottom: 3px; break-after: avoid; }
+  .forn-head .ct { font-weight: normal; font-size: 8.8px; color: #444; margin-left: 6px; }
+  .rod { margin-top: 14px; color: #555; font-size: 8px; text-align: left; }
+  </style></head><body>${bg}<table class="layout"><thead><tr><td class="espaco-topo"></td></tr></thead><tfoot><tr><td class="espaco-rodape"></td></tr></tfoot><tbody><tr><td class="corpo">${corpo}</td></tr></tbody></table></body></html>`;
+}
+
+export async function gerarPdfFornecedores(html: string): Promise<Buffer> {
+  const { chromium } = require("playwright");
+  const browser = await chromium.launch();
+  try {
+    // Mesma blindagem dos outros PDFs: JS desligado e rede bloqueada (só data:/about: passam).
+    const page = await browser.newPage({ javaScriptEnabled: false });
+    await page.route("**/*", (route: any) => {
+      const url = route.request().url();
+      if (url.startsWith("data:") || url === "about:blank") return route.continue();
+      return route.abort();
+    });
+    await page.setContent(html, { waitUntil: "networkidle" });
+    return (await page.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true })) as Buffer;
+  } finally {
+    await browser.close();
+  }
 }
 
 export function relatorioFornecedoresXlsx(r: ResultadoFornecedores, escopo: EscopoRelatorio, cnpjFmt: string): Buffer {
