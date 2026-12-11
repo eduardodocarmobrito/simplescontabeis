@@ -28132,6 +28132,36 @@ async function honAsaasClassificarMovimentos(escritorioId: number, empresaId: nu
   }
   return { tarifas, transferencias, pagamentos };
 }
+// Recebimento de boleto/Pix que o próprio site gerou (honorário mensal ou cobrança avulsa): o extrato do Asaas traz o
+// id da cobrança, então dá pra saber de quem é sem depender do texto. Baixa o título em aberto do cliente, se houver
+// um de mesmo valor; senão lança a receita já recebida na conta Asaas. Sem isso a entrada ficava "pendente" na
+// conciliação e o saldo da conta só mostrava as taxas.
+function honAsaasClassificarRecebimentos(empresaId: number, contaId: number, paymentIds: Map<string, string>): number {
+  let n = 0;
+  const pendentes = sqlite.prepare(`SELECT * FROM financeiro_ofx_transacoes WHERE conta_id = ? AND status = 'pendente' AND fitid LIKE 'asaas:%' AND valor > 0`).all(contaId) as any[];
+  for (const t of pendentes) {
+    const paymentId = paymentIds.get(t.fitid);
+    if (!paymentId) continue;
+    let origem: { cliente: string; descricao: string; vencimento: string; natureza: string } | null = null;
+    const av = sqlite.prepare(`SELECT a.descricao, a.vencimento, e.nome FROM honorarios_avulsas a JOIN empresas e ON e.id = a.empresa_id WHERE a.asaas_payment_id = ?`).get(paymentId) as any;
+    if (av) origem = { cliente: av.nome, descricao: av.descricao || "Cobrança avulsa de honorários", vencimento: av.vencimento, natureza: "Recebimento Honorários Avulsos" };
+    else {
+      const l = sqlite.prepare(`SELECT l.competencia, l.vencimento, e.nome FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id WHERE l.asaas_payment_id = ?`).get(paymentId) as any;
+      if (l) origem = { cliente: l.nome, descricao: `Honorários ${String(l.competencia || "").split("-").reverse().join("/")}`, vencimento: l.vencimento, natureza: "Honorários" };
+    }
+    if (!origem) continue; // cobrança criada direto no Asaas: fica pra conciliar na mão
+    const abertos = (sqlite.prepare(`SELECT * FROM financeiro_receber WHERE empresa_id = ? AND status IN ('pendente','atrasado') AND ABS(valor - ?) < 0.01 ORDER BY date(vencimento), id`).all(empresaId, t.valor) as any[])
+      .filter((r) => ofxNorm(r.cliente_nome || "") === ofxNorm(origem!.cliente));
+    if (abertos.length) { financeiroOfxConciliarTitulo(t, "financeiro_receber", abertos[0]); n++; continue; }
+    const naturezaId = naturezaCriar(empresaId, { nome: origem.natureza }).id || null;
+    const info = sqlite
+      .prepare(`INSERT INTO financeiro_receber (empresa_id, descricao, cliente_nome, valor, vencimento, status, data_recebimento, conta_id, origem, natureza_id) VALUES (?, ?, ?, ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+      .run(empresaId, origem.descricao, origem.cliente, t.valor, origem.vencimento || t.data, t.data, contaId, naturezaId);
+    sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = 'financeiro_receber', vinculo_id = ? WHERE id = ?`).run(Number(info.lastInsertRowid), t.id);
+    n++;
+  }
+  return n;
+}
 const honAsaasSincronizando = new Set<number>();
 async function honAsaasSincronizarExtrato(escritorioId: number): Promise<{ total: number; novas: number; conciliadasAuto: number; pendentes: number; saldoAsaas: number | null }> {
   const v = honAsaasContaVinculada(escritorioId);
@@ -28162,7 +28192,10 @@ async function honAsaasSincronizarExtrato(escritorioId: number): Promise<{ total
     const transferIds = new Map<string, string>();
     for (const m of movimentos) if (m.transferId) transferIds.set(`asaas:${m.id}`, m.transferId);
     const auto = await honAsaasClassificarMovimentos(escritorioId, v.conta.empresa_id, v.conta.id, transferIds);
-    const conciliadasAuto = auto.tarifas + auto.transferencias + auto.pagamentos + (novasIds.length ? financeiroOfxAutoConciliar(v.conta.empresa_id, novasIds) : 0);
+    const paymentIds = new Map<string, string>();
+    for (const m of movimentos) if (m.paymentId && m.valor > 0) paymentIds.set(`asaas:${m.id}`, m.paymentId);
+    const recebimentos = honAsaasClassificarRecebimentos(v.conta.empresa_id, v.conta.id, paymentIds);
+    const conciliadasAuto = auto.tarifas + auto.transferencias + auto.pagamentos + recebimentos + (novasIds.length ? financeiroOfxAutoConciliar(v.conta.empresa_id, novasIds) : 0);
     // Reaplica nos pendentes da empresa: a transferência recém-criada pode casar com uma entrada que já estava no extrato do banco.
     if (novasIds.length || auto.transferencias) financeiroOfxReaplicarAprendizado(v.conta.empresa_id);
     let saldoAsaas: number | null = null;
