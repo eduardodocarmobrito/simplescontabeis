@@ -19213,7 +19213,7 @@ function pgCodigoModal(aoSalvar){
   openModal(`
     <h3>Pagar por código</h3>
     <div class="field"><label>Código Pix copia e cola ou linha digitável do boleto</label><textarea id="pgcCodigo" rows="3" style="width:100%; font-family:var(--font-mono, monospace); font-size:12px;" placeholder="Cole aqui o código (Pix começa com 000201; boleto tem 47 ou 48 dígitos)" autocomplete="off"></textarea></div>
-    <div class="row" style="gap:8px; margin-bottom:10px;"><button class="btn" id="pgcLer">Ler código</button><button class="btn" id="pgcQrImg" title="Lê o QR Code Pix de um print ou foto da guia/boleto. Também dá para colar o print direto aqui com Cmd+V / Ctrl+V.">📷 Ler QR Code de imagem</button><input type="file" id="pgcQrArq" accept="image/*" style="display:none;"><span id="pgcMsg" style="font-size:12.5px; color:var(--ink-soft); align-self:center;"></span></div>
+    <div class="row" style="gap:8px; margin-bottom:10px;"><button class="btn" id="pgcLer">Ler código</button><button class="btn" id="pgcQrImg" title="Lê o QR Code Pix do PDF da guia/boleto, ou de um print ou foto. Também dá para colar o print direto aqui com Cmd+V / Ctrl+V.">📷 Ler QR Code do PDF ou imagem</button><input type="file" id="pgcQrArq" accept="application/pdf,.pdf,image/*" style="display:none;"><span id="pgcMsg" style="font-size:12.5px; color:var(--ink-soft); align-self:center;"></span></div>
     <div id="pgcDados" style="display:none;">
       <div class="card" id="pgcResumo" style="padding:10px 14px; margin:0 0 12px; font-size:13px;"></div>
       <div class="row" style="gap:12px;">
@@ -19262,24 +19262,43 @@ function pgCodigoModal(aoSalvar){
       elMsg.style.color = '#d64545'; elMsg.textContent = e.message;
       // Guia de arrecadação (linha começa com 8 — DAE, DARF, conta de consumo): o Asaas às vezes recusa pela linha
       // digitável mesmo dentro do prazo. Se a guia traz QR Code Pix, o caminho é pagar por ele.
-      if(/^8/.test(elCod.value.replace(/\D/g,'')) && !/^000201/.test(elCod.value.trim())) elMsg.textContent += ' — O Asaas recusou esta guia pela linha digitável. Se ela tiver QR Code Pix, tire um print do QR e cole aqui (Cmd+V), ou use "Ler QR Code de imagem".';
+      if(/^8/.test(elCod.value.replace(/\D/g,'')) && !/^000201/.test(elCod.value.trim())) elMsg.textContent += ' — O Asaas recusou esta guia pela linha digitável. Se ela tiver QR Code Pix, use "Ler QR Code do PDF ou imagem" e escolha o PDF da guia (ou cole um print do QR com Cmd+V).';
     }
     b.disabled = false;
   });
   // QR Code Pix a partir de imagem (print colado ou arquivo): lê no próprio navegador e preenche o copia e cola.
   const lerQrDeImagem = async (arquivo)=>{
-    elMsg.style.color = 'var(--ink-soft)'; elMsg.textContent = 'Lendo o QR Code da imagem…';
+    elMsg.style.color = 'var(--ink-soft)'; elMsg.textContent = 'Lendo o QR Code do arquivo…';
     try{
       if(!('BarcodeDetector' in window)) throw new Error('Este navegador não lê QR Code de imagem. Use o Chrome, ou cole o código Pix copia e cola.');
-      const img = await createImageBitmap(arquivo);
-      let achados = await new BarcodeDetector({ formats:['qr_code'] }).detect(img);
-      if(!achados.length){ // QR pequeno dentro de um print grande: tenta de novo ampliado
-        const c = document.createElement('canvas'); c.width = img.width*2; c.height = img.height*2;
-        const cx = c.getContext('2d'); cx.imageSmoothingEnabled = false; cx.drawImage(img, 0, 0, c.width, c.height);
-        achados = await new BarcodeDetector({ formats:['qr_code'] }).detect(c);
+      const det = new BarcodeDetector({ formats:['qr_code'] });
+      let achados = [];
+      if(arquivo.type==='application/pdf' || /\.pdf$/i.test(arquivo.name||'')){
+        // PDF: desenha cada página (até 5) em tamanho grande e procura o QR nela.
+        const pdfjs = await import('/vendor/pdfjs/pdf.min.mjs');
+        pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+        const doc = await pdfjs.getDocument({ data: new Uint8Array(await arquivo.arrayBuffer()) }).promise;
+        for(let n=1; n<=Math.min(doc.numPages,5) && !achados.some(a=>/^000201/.test(String(a.rawValue||'').trim())); n++){
+          const pg = await doc.getPage(n);
+          for(const escala of [3, 5]){
+            const vp = pg.getViewport({ scale: escala });
+            const c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+            await pg.render({ canvasContext: c.getContext('2d'), viewport: vp, canvas: c }).promise;
+            const a = await det.detect(c);
+            if(a.length){ achados = achados.concat(a); break; }
+          }
+        }
+      } else {
+        const img = await createImageBitmap(arquivo);
+        achados = await det.detect(img);
+        if(!achados.length){ // QR pequeno dentro de um print grande: tenta de novo ampliado
+          const c = document.createElement('canvas'); c.width = img.width*2; c.height = img.height*2;
+          const cx = c.getContext('2d'); cx.imageSmoothingEnabled = false; cx.drawImage(img, 0, 0, c.width, c.height);
+          achados = await det.detect(c);
+        }
       }
       const pix = achados.map(a=>String(a.rawValue||'').trim()).find(v=>/^000201/.test(v));
-      if(!pix) throw new Error(achados.length ? 'O QR Code da imagem não é um Pix.' : 'Não achei QR Code na imagem. Recorte o print mais perto do QR e tente de novo.');
+      if(!pix) throw new Error(achados.length ? 'O QR Code da imagem não é um Pix.' : 'Não achei QR Code no arquivo. Tire um print só do QR e cole aqui (Cmd+V).');
       elCod.value = pix; limpar(); elMsg.textContent = '';
       document.getElementById('pgcLer').click();
     }catch(e){ elMsg.style.color = '#d64545'; elMsg.textContent = e.message; }

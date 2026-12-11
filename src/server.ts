@@ -3971,6 +3971,8 @@ app.use(cookieParser());
 // cacheControl:false, que NÃO manda cabeçalho nenhum — e aí o navegador aplicava cache heurístico e
 // seguia mostrando o app.html antigo depois de um deploy (achado 2026-11-03: correção do tema escuro
 // publicada e o usuário ainda via a tela velha).
+// Leitor de PDF no navegador (pdfjs-dist): usado em "Pagar por código" pra achar o QR Code Pix dentro do PDF da guia.
+app.use("/vendor/pdfjs", express.static(path.join(path.dirname(require.resolve("pdfjs-dist/package.json")), "build"), { maxAge: "7d" }));
 app.use(express.static(path.join(__dirname, "..", "public"), {
   cacheControl: false,
   setHeaders: (res, arquivo) => { if (/\.html?$/i.test(arquivo)) res.setHeader("Cache-Control", "no-cache"); },
