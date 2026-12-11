@@ -16194,11 +16194,11 @@ async function finRenderContas(basePath, containerId, podeEditar){
               <td style="font-weight:600; ${c.saldoAtual<0?'color:var(--debit);':''}">${fmtMoney(c.saldoAtual||0)}${c.asaas?`<div class="finAsaasSaldo" data-id="${c.id}" data-calc="${c.saldoAtual||0}" style="font-weight:400; font-size:11.5px; color:var(--ink-soft); white-space:nowrap;">no Asaas: consultando…</div>`:''}</td>
               <td><span class="tag ${c.ativo?'ok':'muted'}">${c.ativo?'Ativa':'Inativa'}</span></td>
               <td style="text-align:right; white-space:nowrap;">
-                ${c.asaas?`<button class="btn small" data-id="${c.id}" data-act="asaas-sinc" title="Busca agora no Asaas as cobranças recebidas, taxas e transferências">🔄 Atualizar do Asaas</button>${podeEditar?` <button class="btn small" data-id="${c.id}" data-act="asaas-desvincular" title="Deixa de buscar o extrato do Asaas para esta conta (nada é apagado)">Desvincular</button>`:''}`:''}
+                ${c.asaas?`<button class="btn small" data-id="${c.id}" data-act="asaas-sinc" title="Busca agora no Asaas as cobranças recebidas, taxas e transferências">🔄 Atualizar do Asaas</button>${podeEditar&&!c.movimentada?` <button class="btn small" data-id="${c.id}" data-act="asaas-desvincular" title="Deixa de buscar o extrato do Asaas para esta conta (nada é apagado)">Desvincular</button>`:''}`:''}
                 ${!c.asaas&&c.asaasPodeVincular&&podeEditar&&c.ativo?`<button class="btn small" data-id="${c.id}" data-act="asaas-vincular" title="Esta conta passa a receber o extrato e mostrar o saldo da conta Asaas do escritório">🔗 Vincular ao Asaas</button>`:''}
                 ${ehCliente?`<button class="btn small" data-id="${c.id}" data-act="conciliar">📄 Conciliar extrato</button>`:''}
                 ${podeEditar?`<button class="btn small" data-id="${c.id}" data-act="editar">Editar</button>
-                <button class="btn small" data-id="${c.id}" data-act="excluir">Excluir</button>`:''}
+                ${c.movimentada?`<button class="btn small" data-id="${c.id}" data-act="inativar" data-ativo="${c.ativo?1:0}" title="${c.ativo?'Conta com movimentação não pode ser excluída. Inativar tira ela das listas de escolha; o histórico e o saldo continuam aqui.':'Volta a aparecer nas listas de escolha'}">${c.ativo?'Inativar':'Reativar'}</button>`:`<button class="btn small" data-id="${c.id}" data-act="excluir">Excluir</button>`}`:''}
               </td>
             </tr>
           `).join('') : `<tr><td colspan="7"><div class="empty-state">Nenhuma conta cadastrada — use pra indicar em qual banco/caixa cada título foi pago ou recebido.</div></td></tr>`}
@@ -16265,6 +16265,12 @@ async function finRenderContas(basePath, containerId, podeEditar){
   if(btnTransferir) btnTransferir.addEventListener('click', ()=>finTransferenciaModal(basePath, items, recarregar));
   box.querySelectorAll('[data-act="editar"]').forEach(b=>b.addEventListener('click', ()=>{
     finContaModal(basePath, items.find(c=>c.id===Number(b.dataset.id)), recarregar);
+  }));
+  box.querySelectorAll('[data-act="inativar"]').forEach(b=>b.addEventListener('click', async ()=>{
+    const inativar = b.dataset.ativo==='1';
+    if(inativar && !confirm('Inativar esta conta? Ela sai das listas de escolha, mas o histórico e o saldo continuam aqui. Dá para reativar depois.')) return;
+    try{ await api(basePath+'/contas/'+b.dataset.id, { method:'PUT', body:{ ativo: !inativar } }); toast(inativar?'Conta inativada.':'Conta reativada.','ok'); recarregar(); }
+    catch(e){ toast(e.message,'err'); }
   }));
   box.querySelectorAll('[data-act="excluir"]').forEach(b=>b.addEventListener('click', async ()=>{
     if(!confirm('Excluir esta conta?')) return;

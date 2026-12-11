@@ -24326,10 +24326,22 @@ app.get("/api/nfse/minha-empresa/cep/:cep", requireCliente, requireModuloAtivo('
 // recebido (financeiro_receber.status='pago' naquela conta) - pago (financeiro_pagar.status='pago'
 // naquela conta). Calculado sempre na hora, não guardado em coluna — reflete o estado real dos
 // títulos a qualquer momento, sem precisar manter saldo em cache sincronizado a cada mudança.
+// Conta "movimentada": já tem título, adiantamento, transferência ou linha de extrato. Daí em diante ela não pode
+// mais ser excluída nem desligada do Asaas (o histórico ficaria órfão) — só inativada.
+const FIN_CONTA_MOVIMENTADA_SQL = `(EXISTS(SELECT 1 FROM financeiro_receber WHERE conta_id = c.id)
+                OR EXISTS(SELECT 1 FROM financeiro_pagar WHERE conta_id = c.id)
+                OR EXISTS(SELECT 1 FROM financeiro_adiantamentos WHERE conta_id = c.id)
+                OR EXISTS(SELECT 1 FROM financeiro_transferencias WHERE conta_origem_id = c.id OR conta_destino_id = c.id)
+                OR EXISTS(SELECT 1 FROM financeiro_ofx_transacoes WHERE conta_id = c.id))`;
+function financeiroContaMovimentada(contaId: number): boolean {
+  const r = sqlite.prepare(`SELECT ${FIN_CONTA_MOVIMENTADA_SQL} as m FROM financeiro_contas c WHERE c.id = ?`).get(contaId) as any;
+  return !!r?.m;
+}
 function financeiroContasComSaldo(empresaId: number): any[] {
   return sqlite
     .prepare(
       `SELECT c.id, c.nome, c.tipo, c.ativo, c.saldo_inicial as saldoInicial, c.agencia, c.numero,
+              ${FIN_CONTA_MOVIMENTADA_SQL} as movimentada,
               c.saldo_inicial
                 + COALESCE((SELECT SUM(valor) FROM financeiro_receber WHERE conta_id = c.id AND status = 'pago'), 0)
                 - COALESCE((SELECT SUM(valor) FROM financeiro_pagar WHERE conta_id = c.id AND status = 'pago'), 0)
@@ -24945,7 +24957,7 @@ app.get("/api/financeiro/empresas/:empresaId/relatorios/adiantamentos", blockCli
 });
 app.get("/api/financeiro/minha-empresa/contas", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const items = financeiroContasComSaldo((req as any).user.empresaId);
-  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo })) });
+  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo, movimentada: !!r.movimentada })) });
 });
 app.get("/api/financeiro/minha-empresa/contas/:id/saldo-mensal", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const r = financeiroContaSaldoMensal((req as any).user.empresaId, Number(req.params.id));
@@ -24985,10 +24997,7 @@ app.delete("/api/financeiro/minha-empresa/contas/:id", requireCliente, requireMo
   const user = (req as any).user;
   const existente = sqlite.prepare(`SELECT id FROM financeiro_contas WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), user.empresaId);
   if (!existente) return res.status(404).json({ error: "Conta não encontrada." });
-  const emUso = sqlite
-    .prepare(`SELECT (SELECT COUNT(*) FROM financeiro_pagar WHERE conta_id = ?) + (SELECT COUNT(*) FROM financeiro_receber WHERE conta_id = ?) as c`)
-    .get(Number(req.params.id), Number(req.params.id)) as any;
-  if (emUso.c > 0) return res.status(409).json({ error: "Esta conta já está usada em algum título — desative em vez de excluir." });
+  if (financeiroContaMovimentada(Number(req.params.id))) return res.status(409).json({ error: "Esta conta já tem movimentação — não dá mais para excluir. Use Inativar se não for mais usar." });
   sqlite.prepare(`DELETE FROM financeiro_contas WHERE id = ?`).run(Number(req.params.id));
   res.json({ ok: true });
 });
@@ -26080,7 +26089,7 @@ app.get("/api/financeiro/empresas/:empresaId/contas", blockCliente, requirePermi
   const cfgAsaas = honAsaasCfg((req as any).user.escritorioId);
   const asaasConectada = !!cfgAsaas.api_key_cifrada;
   const contaAsaas = Number(cfgAsaas.conta_financeiro_id) || 0;
-  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo, asaas: asaasConectada && r.id === contaAsaas, asaasPodeVincular: asaasConectada && !contaAsaas })) });
+  res.json({ items: items.map((r) => ({ ...r, ativo: !!r.ativo, movimentada: !!r.movimentada, asaas: asaasConectada && r.id === contaAsaas, asaasPodeVincular: asaasConectada && !contaAsaas })) });
 });
 app.get("/api/financeiro/empresas/:empresaId/contas/:id/saldo-mensal", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);
@@ -26125,10 +26134,7 @@ app.delete("/api/financeiro/empresas/:empresaId/contas/:id", blockCliente, requi
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   const existente = sqlite.prepare(`SELECT id FROM financeiro_contas WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), empresaId);
   if (!existente) return res.status(404).json({ error: "Conta não encontrada." });
-  const emUso = sqlite
-    .prepare(`SELECT (SELECT COUNT(*) FROM financeiro_pagar WHERE conta_id = ?) + (SELECT COUNT(*) FROM financeiro_receber WHERE conta_id = ?) as c`)
-    .get(Number(req.params.id), Number(req.params.id)) as any;
-  if (emUso.c > 0) return res.status(409).json({ error: "Esta conta já está usada em algum título — desative em vez de excluir." });
+  if (financeiroContaMovimentada(Number(req.params.id))) return res.status(409).json({ error: "Esta conta já tem movimentação — não dá mais para excluir. Use Inativar se não for mais usar." });
   sqlite.prepare(`DELETE FROM financeiro_contas WHERE id = ?`).run(Number(req.params.id));
   res.json({ ok: true });
 });
@@ -28244,6 +28250,7 @@ app.put("/api/financeiro/empresas/:empresaId/contas/:id/asaas-vinculo", blockCli
     if (cfg.conta_financeiro_id && Number(cfg.conta_financeiro_id) !== r.contaId) return res.status(409).json({ error: "Já existe outra conta ligada ao Asaas. Desvincule aquela antes." });
     sqlite.prepare(`UPDATE honorarios_asaas_config SET conta_financeiro_id = ? WHERE escritorio_id = ?`).run(r.contaId, r.escritorioId);
   } else if (Number(cfg.conta_financeiro_id) === r.contaId) {
+    if (financeiroContaMovimentada(r.contaId)) return res.status(409).json({ error: "Esta conta já tem movimentação vinda do Asaas — não dá mais para desvincular. Use Inativar se não for mais usar." });
     sqlite.prepare(`UPDATE honorarios_asaas_config SET conta_financeiro_id = NULL WHERE escritorio_id = ?`).run(r.escritorioId);
   }
   res.json({ ok: true });
