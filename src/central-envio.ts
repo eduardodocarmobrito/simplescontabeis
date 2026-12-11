@@ -82,7 +82,7 @@ export async function driveBaixar(escId: number, cred: Cred, id: string): Promis
 
 // ---------------------------------------------------------------- leitura do PDF
 // Títulos e rótulos dos modelos (nunca são nome de pessoa): "PROVENTOS E DESCONTOS", "BASE PARA CÁLCULO", "RECIBO DE FÉRIAS"…
-const PALAVRAS_DE_TITULO = /PROVENTO|DESCONTO|\bBASE\b|CALCULO|\bTOTAL\b|LIQUIDO|PERIODO|NOTIFICACAO|FERIAS|RECIBO|AVISO|PREVIO|SALARIO|VENCIMENTO|REFERENCIA|DESCRICAO|CODIGO|FOLHA|MENSAL|TERMO|RESCISAO|CONTRATO|TRABALHO|EMPREGADOR|IDENTIFICACAO|DISCRIMINACAO|VERBAS|DEDUCOES|ADIANTAMENTO|HOLERITE|PAGAMENTO|ABONO|AQUISICAO|GOZO|CIENTE|\bDATA\b|VALOR|RUBRICA|CATEGORIA|TRABALHADOR|ASSINATURA|FUNCIONARIO|DEPARTAMENTO|ADMISSAO|CARGO|FILIAL|MATRICULA|DEPOSITO|SAQUE|BANCO/;
+const PALAVRAS_DE_TITULO = /PROVENTO|DESCONTO|\bBASE\b|CALCULO|\bTOTAL\b|LIQUIDO|PERIODO|NOTIFICACAO|FERIAS|RECIBO|AVISO|PREVIO|SALARIO|VENCIMENTO|REFERENCIA|DESCRICAO|CODIGO|FOLHA|MENSAL|TERMO|RESCISAO|CONTRATO|TRABALHO|EMPREGADOR|IDENTIFICACAO|DISCRIMINACAO|VERBAS|DEDUCOES|ADIANTAMENTO|HOLERITE|PAGAMENTO|ABONO|AQUISICAO|GOZO|CIENTE|\bDATA\b|VALOR|RUBRICA|CATEGORIA|TRABALHADOR|ASSINATURA|FUNCIONARIO|DEPARTAMENTO|ADMISSAO|CARGO|FILIAL|MATRICULA|DEPOSITO|SAQUE|BANCO|CONTRIBUICAO|SINDICAL|\bINSS\b|\bFGTS\b|\bIRRF\b|HORAS|\bMEDIA\b|\bDIAS\b|SERVICOS GERAIS|MENSALISTA|HORISTA|\bGERAL\b/;
 const NOME_VALOR = "([A-ZÀ-Ú][A-ZÀ-Ú'.]*(?:[ ]+[A-ZÀ-Ú'.]+){1,8})";
 export function extrairColaboradorECpf(texto: string, ehEmpresa: (nomeNormalizado: string) => boolean = () => false): { colaborador: string | null; cpf: string | null } {
   const cpfRot = /CPF[\s\S]{0,60}?(\d{3}\.\d{3}\.\d{3}-\d{2})/.exec(texto);
@@ -114,9 +114,16 @@ export function extrairColaboradorECpf(texto: string, ehEmpresa: (nomeNormalizad
   for (let i = 0; i < linhas.length; i++) {
     const m = rotulo.exec(linhas[i]);
     if (!m) continue;
+    let achou = false;
     for (const cand of [m[1], linhas[i + 1] || "", linhas[i + 2] || "", linhas[i + 3] || "", linhas[i + 4] || ""]) {
       const v = limpar(cand || "");
-      if (!ruim(v)) { guardar(v); break; }
+      if (!ruim(v)) { guardar(v); achou = true; break; }
+    }
+    // Recibo de pagamento do Domínio: o nome vem na linha ACIMA do rótulo ("FULANO DE TAL" / "Nome do FuncionárioCBO").
+    // Sem isso nenhum nome era achado e a etapa 3 devolvia a rubrica mais repetida ("CONTRIBUICAO SINDICAL", "HORAS EXTRAS").
+    if (!achou && /^NOME\s+D[OA]\s+(?:FUNCION|EMPREGAD|COLABORADOR|TRABALHADOR)/i.test(linhas[i]) && i > 0) {
+      const v = limpar(linhas[i - 1]);
+      if (!ruim(v)) guardar(v);
     }
   }
   // 3) Sem rótulo reconhecível: o nome do trabalhador costuma se repetir (campo do nome, "CIENTE", assinatura). Vale a linha em
@@ -431,7 +438,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     try { texto = (await d.pdfParse(buf)).text || ""; } catch { /* PDF de imagem/protegido: cai em "sem tipo" */ }
     const tipos = db.prepare(`SELECT * FROM central_envio_tipos WHERE escritorio_id = ? AND ativo = 1 AND (setor = ? OR setor = 'crm') ORDER BY (setor = ?) DESC, ordem, id`).all(escId, setor, setor) as any[];
     const tn = norm(texto);
-    const tnCompacto = compacto(texto);
+    // Linha a linha: juntando o texto inteiro, o fim de uma linha colava no começo da outra e criava palavra que
+    // não existe no documento ("MEDIA HORAS 13o" + "ADIANTAMENTO 13 SALARIO" virava "13o. Adiantamento").
+    const tnCompacto = texto.split(/\r?\n/).map(compacto).join("\n");
     // Entre os tipos que batem, vence o mais ESPECÍFICO (maior soma do tamanho das palavras-chave
     // que realmente aparecem no texto), não o primeiro cadastrado — senão um tipo genérico (ex.:
     // "Adiantamento de Salário"/"ADIANTAMENTO") sempre vencia um tipo mais específico criado depois
@@ -446,7 +455,8 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
       const casadas = ps.filter((p) => tn.includes(p) || (compacto(p).length >= 8 && tnCompacto.includes(compacto(p))));
       const bateu = t.exige_todas ? casadas.length === ps.length : casadas.length > 0;
       if (!bateu) continue;
-      const score = casadas.reduce((s, p) => s + p.length, 0);
+      // Palavra-chave que aparece escrita igual no texto vale mais do que a achada só na comparação sem espaços.
+      const score = casadas.reduce((s, p) => s + p.length * (tn.includes(p) ? 1000 : 1), 0);
       if (score > melhorScore) { tipo = t; melhorScore = score; }
     }
     let { empresa, cnpjDetectado } = d.identificarEmpresa(d.mapaDocumentos(escId), texto, nomeArquivo);
