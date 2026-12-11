@@ -18973,7 +18973,8 @@ async function renderHonorariosAvulsas(){
 }
 // ---- Financeiro › Pagamentos (Asaas): salários, fornecedores e retiradas de sócio por Pix ----
 const PG_TIPOS = { funcionario:'Funcionário', fornecedor:'Fornecedor', socio:'Sócio' };
-const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória' };
+const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória', CONTA:'Conta bancária', QR:'Pix copia e cola', BOLETO:'Boleto' };
+const PG_FAV_FORMAS = ['CPF','CNPJ','EMAIL','PHONE','EVP','CONTA']; // o que um favorecido pode ter; QR e boleto são sempre avulsos
 const PG_STATUS = { rascunho:['A enviar','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
 let PG_FILTRO = 'todos';
 async function renderAsaasPagamentos(){
@@ -18995,14 +18996,14 @@ async function renderAsaasPagamentos(){
       <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">Saldo no Asaas</div><div style="font-size:19px; font-weight:700;">${d.saldo==null?'—':fmtMoney(d.saldo)}</div></div>
       <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">A enviar (${rascunhos.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(rascunhos.reduce((s,p)=>s+p.valor,0))}</div></div>
       <div style="flex:1;"></div>
-      ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
+      ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn" id="pgCodigo" title="Pix copia e cola (código do QR Code) ou linha digitável de boleto">Pagar por código</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
     </div>
     ${d.podeEnviar?`<div class="card" style="padding:10px 14px; margin:0 0 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
       <div style="flex:1; min-width:260px; font-size:12.5px;"><b>Proteção de saque</b> — o Asaas pergunta ao site antes de soltar cada transferência pedida pela API; o site só aprova o que foi confirmado aqui.
         <div style="color:var(--ink-soft); margin-top:2px;">${d.protecao&&d.protecao.ultima?`Última consulta do Asaas: ${dataBr(d.protecao.ultima.em)} — ${d.protecao.ultima.decisao}${d.protecao.ultima.valor?' ('+fmtMoney(d.protecao.ultima.valor)+')':''}${d.protecao.ultima.decisao==='recusado'&&d.protecao.ultima.motivo?': '+esc(d.protecao.ultima.motivo):''}`:'O Asaas ainda não consultou o site. Habilite em Asaas › Integrações › Segurança › Validação de saque via Webhook.'}</div></div>
       <button class="btn small" id="pgProtecao">Endereço e token para o Asaas</button>
     </div>`:''}
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem por Pix da conta Asaas do escritório. Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o Pix sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem da conta Asaas do escritório de quatro formas: Pix por chave, transferência para agência e conta (cadastradas no favorecido), Pix copia e cola e boleto (botão "Pagar por código"). Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o pagamento sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
     <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
       <h3 style="margin:0;">Pagamentos</h3>
       <div class="field" style="margin:0; min-width:170px;"><label>Situação</label><select id="pgFiltro">
@@ -19013,7 +19014,7 @@ async function renderAsaasPagamentos(){
     </div>
     <div class="card" style="padding:0; overflow-x:auto; margin-bottom:22px;">
       <table class="data-table" id="pgTabela">
-        <thead><tr><th style="width:28px;">${d.podeEnviar?'<input type="checkbox" id="pgTodos" title="Marcar todos os que estão a enviar">':''}</th><th>Favorecido</th><th>Descrição</th><th>Chave Pix</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
+        <thead><tr><th style="width:28px;">${d.podeEnviar?'<input type="checkbox" id="pgTodos" title="Marcar todos os que estão a enviar">':''}</th><th>Favorecido</th><th>Descrição</th><th>Forma / chave</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
         <tbody id="pgBody"></tbody>
       </table>
     </div>
@@ -19025,7 +19026,7 @@ async function renderAsaasPagamentos(){
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
-        <thead><tr><th>Nome</th><th>Tipo</th><th>Chave Pix</th><th>Valor padrão</th><th>Descrição padrão</th><th></th></tr></thead>
+        <thead><tr><th>Nome</th><th>Tipo</th><th>Chave Pix / conta</th><th>Valor padrão</th><th>Descrição padrão</th><th></th></tr></thead>
         <tbody id="pgFavBody">${favs.length?favs.map(f=>`
           <tr data-fav="${f.id}" data-busca="${esc(normalizaTxt(f.nome+' '+PG_TIPOS[f.tipo]+' '+f.pix_chave))}">
             <td>${esc(f.nome)}</td><td><span class="tag muted">${PG_TIPOS[f.tipo]||esc(f.tipo)}</span>${f.recorrente?` <span class="tag ok" title="Sobe sozinho para pagamento todo mês">Todo mês · dia ${f.dia_pagamento}</span>`:''}</td><td>${chaveFmt(f)}</td>
@@ -19081,6 +19082,7 @@ async function renderAsaasPagamentos(){
     document.getElementById('pgFavNovo').addEventListener('click', ()=>pgFavorecidoModal(null, recarregar));
     document.getElementById('pgNovo').addEventListener('click', ()=>{ if(!favs.length) return toast('Cadastre primeiro um favorecido.','err'); pgPagamentoModal(favs, null, recarregar); });
     document.getElementById('pgFolha').addEventListener('click', ()=>pgFolhaModal(mesAtual, recarregar));
+    document.getElementById('pgCodigo').addEventListener('click', ()=>{ if(!d.conectada) return toast('Conecte primeiro a conta Asaas do escritório.','err'); pgCodigoModal(recarregar); });
     document.querySelectorAll('[data-fav-act]').forEach(b=>b.addEventListener('click', async ()=>{
       const f = favs.find(x=>x.id===Number(b.closest('tr').dataset.fav)); if(!f) return;
       if(b.dataset.favAct==='edit') return pgFavorecidoModal(f, recarregar);
@@ -19107,14 +19109,14 @@ async function renderAsaasPagamentos(){
     const falta = d.saldo!=null && d.saldo < total;
     openModal(`
       <h3>Confirmar pagamentos pelo Asaas</h3>
-      <p style="font-size:13px; margin:0 0 10px;">Confira nome, chave Pix e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>Pix não tem como desfazer</b>.</p>
+      <p style="font-size:13px; margin:0 0 10px;">Confira nome, forma e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>não tem como desfazer</b>.</p>
       <div style="max-height:320px; overflow:auto; border:1px solid var(--line,#e3e6ea); border-radius:8px;">
-        <table class="data-table"><thead><tr><th>Favorecido</th><th>Chave Pix</th><th style="text-align:right;">Valor</th></tr></thead>
+        <table class="data-table"><thead><tr><th>Favorecido</th><th>Forma / chave</th><th style="text-align:right;">Valor</th></tr></thead>
         <tbody>${m.map(p=>`<tr><td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${esc(p.descricao||'')}</div></td><td style="font-size:12px;">${chaveFmt(p)}</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(p.valor)}</td></tr>`).join('')}</tbody></table>
       </div>
       <div style="display:flex; justify-content:space-between; margin:12px 0 4px; font-size:15px;"><span>${m.length} pagamento(s)</span><b>Total: ${fmtMoney(total)}</b></div>
       <div style="font-size:12.5px; color:${falta?'#d64545':'var(--ink-soft)'};">Saldo no Asaas: ${d.saldo==null?'não consegui consultar':fmtMoney(d.saldo)}${falta?' — não cobre o total.':''}</div>
-      <label class="checkbox-row" style="margin-top:12px;"><input type="checkbox" id="pgConfChk"> Conferi os favorecidos, as chaves e os valores.</label>
+      <label class="checkbox-row" style="margin-top:12px;"><input type="checkbox" id="pgConfChk"> Conferi os favorecidos, as formas de pagamento e os valores.</label>
       <div class="modal-actions">
         <button class="btn" onclick="closeModal()">Cancelar</button>
         <button class="btn primary" id="pgConfOk" disabled>Pagar ${fmtMoney(total)}</button>
@@ -19134,6 +19136,7 @@ async function renderAsaasPagamentos(){
   });
 }
 function pgFavorecidoModal(f, aoSalvar){
+  let cta = {}; try{ cta = f && f.conta_json ? JSON.parse(f.conta_json) : {}; }catch(_){ cta = {}; }
   openModal(`
     <h3>${f?'Editar favorecido':'Novo favorecido'}</h3>
     <div class="row" style="gap:12px;">
@@ -19141,8 +19144,22 @@ function pgFavorecidoModal(f, aoSalvar){
       <div class="field" style="flex:1;"><label>Tipo</label><select id="pgfTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${f&&f.tipo===k?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
     </div>
     <div class="row" style="gap:12px;">
-      <div class="field" style="flex:1;"><label>Tipo da chave Pix</label><select id="pgfPixTipo">${Object.keys(PG_PIX).map(k=>`<option value="${k}" ${f&&f.pix_tipo===k?'selected':''}>${PG_PIX[k]}</option>`).join('')}</select></div>
-      <div class="field" style="flex:2;"><label>Chave Pix</label><input id="pgfPixChave" maxlength="120" autocomplete="off" value="${f?esc(f.pix_chave):''}"></div>
+      <div class="field" style="flex:1;"><label>Tipo da chave Pix</label><select id="pgfPixTipo">${PG_FAV_FORMAS.map(k=>`<option value="${k}" ${f&&f.pix_tipo===k?'selected':''}>${k==='CONTA'?'Agência e conta (sem chave Pix)':PG_PIX[k]}</option>`).join('')}</select></div>
+      <div class="field" style="flex:2;" id="pgfChaveBox"><label>Chave Pix</label><input id="pgfPixChave" maxlength="120" autocomplete="off" value="${f&&f.pix_tipo!=='CONTA'?esc(f.pix_chave):''}"></div>
+    </div>
+    <div id="pgfContaBox" style="display:none;">
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:1;"><label>Banco (código)</label><input id="pgfBanco" inputmode="numeric" maxlength="3" placeholder="Ex.: 237" value="${esc(cta.banco||'')}"></div>
+        <div class="field" style="flex:1;"><label>Agência (sem dígito)</label><input id="pgfAgencia" inputmode="numeric" maxlength="6" value="${esc(cta.agencia||'')}"></div>
+        <div class="field" style="flex:1.4;"><label>Conta</label><input id="pgfConta" inputmode="numeric" maxlength="14" value="${esc(cta.conta||'')}"></div>
+        <div class="field" style="flex:0.7;"><label>Dígito</label><input id="pgfDigito" maxlength="2" value="${esc(cta.digito||'')}"></div>
+      </div>
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:1;"><label>Tipo de conta</label><select id="pgfTipoConta"><option value="CONTA_CORRENTE">Corrente</option><option value="CONTA_POUPANCA" ${cta.tipoConta==='CONTA_POUPANCA'?'selected':''}>Poupança</option></select></div>
+        <div class="field" style="flex:2;"><label>Titular da conta</label><input id="pgfTitular" maxlength="120" placeholder="Em branco = o nome acima" value="${esc(cta.titular||'')}"></div>
+        <div class="field" style="flex:1.2;"><label>CPF/CNPJ do titular</label><input id="pgfDocTitular" inputmode="numeric" maxlength="18" value="${esc(cta.cpfCnpj||'')}"></div>
+      </div>
+      <div style="font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;">O Asaas envia por Pix quando o banco de destino participa do Pix e por TED quando não participa (TED pode ter tarifa e só cai em dia útil).</div>
     </div>
     <div class="row" style="gap:12px;">
       <div class="field" style="flex:1;"><label>Valor padrão (R$) — opcional</label><input id="pgfValor" inputmode="decimal" value="${f&&f.valor_padrao>0?fmtMoedaCampo(f.valor_padrao):''}"></div>
@@ -19158,11 +19175,77 @@ function pgFavorecidoModal(f, aoSalvar){
       <button class="btn primary" id="pgfSalvar">Salvar</button>
     </div>`);
   ligarMascaraMoeda(document.getElementById('pgfValor'), 'R$ ');
+  const pgfAlternar = ()=>{ const conta = document.getElementById('pgfPixTipo').value==='CONTA'; document.getElementById('pgfContaBox').style.display = conta?'':'none'; document.getElementById('pgfChaveBox').style.display = conta?'none':''; };
+  document.getElementById('pgfPixTipo').addEventListener('change', pgfAlternar); pgfAlternar();
   document.getElementById('pgfSalvar').addEventListener('click', async ev=>{
-    const body = { nome:document.getElementById('pgfNome').value.trim(), tipo:document.getElementById('pgfTipo').value, pixTipo:document.getElementById('pgfPixTipo').value, pixChave:document.getElementById('pgfPixChave').value.trim(), valorPadrao:moedaInputParaNumero(document.getElementById('pgfValor'))||0, descricaoPadrao:document.getElementById('pgfDesc').value.trim(), recorrente:document.getElementById('pgfRec').checked, diaPagamento:Number(document.getElementById('pgfDia').value)||5 };
+    const gv = id=>document.getElementById(id).value.trim();
+    const body = { conta:{ banco:gv('pgfBanco'), agencia:gv('pgfAgencia'), conta:gv('pgfConta'), digito:gv('pgfDigito'), tipoConta:gv('pgfTipoConta'), titular:gv('pgfTitular'), cpfCnpj:gv('pgfDocTitular') }, nome:document.getElementById('pgfNome').value.trim(), tipo:document.getElementById('pgfTipo').value, pixTipo:document.getElementById('pgfPixTipo').value, pixChave:document.getElementById('pgfPixChave').value.trim(), valorPadrao:moedaInputParaNumero(document.getElementById('pgfValor'))||0, descricaoPadrao:document.getElementById('pgfDesc').value.trim(), recorrente:document.getElementById('pgfRec').checked, diaPagamento:Number(document.getElementById('pgfDia').value)||5 };
     const btn = ev.currentTarget; btn.disabled = true;
     try{ const r = await api('/financeiro/asaas-favorecidos'+(f?'/'+f.id:''), { method:f?'PUT':'POST', body }); closeModal(); toast(r.gerados?'Favorecido salvo e pagamento deste mês preparado.':'Favorecido salvo.','ok'); aoSalvar(); }
     catch(e){ toast(e.message,'err'); btn.disabled = false; }
+  });
+}
+// Pagar por código: Pix copia e cola (código do QR Code) ou linha digitável de boleto. Primeiro o Asaas lê o código
+// e diz quem recebe e quanto; só então o pagamento é preparado como "A enviar" — sai junto com os outros, na confirmação.
+function pgCodigoModal(aoSalvar){
+  openModal(`
+    <h3>Pagar por código</h3>
+    <div class="field"><label>Código Pix copia e cola ou linha digitável do boleto</label><textarea id="pgcCodigo" rows="3" style="width:100%; font-family:var(--font-mono, monospace); font-size:12px;" placeholder="Cole aqui o código (Pix começa com 000201; boleto tem 47 ou 48 dígitos)" autocomplete="off"></textarea></div>
+    <div class="row" style="gap:8px; margin-bottom:10px;"><button class="btn" id="pgcLer">Ler código</button><span id="pgcMsg" style="font-size:12.5px; color:var(--ink-soft); align-self:center;"></span></div>
+    <div id="pgcDados" style="display:none;">
+      <div class="card" id="pgcResumo" style="padding:10px 14px; margin:0 0 12px; font-size:13px;"></div>
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:2;"><label>Favorecido (como vai aparecer em A Pagar)</label><input id="pgcNome" maxlength="120"></div>
+        <div class="field" style="flex:1;"><label>Tipo</label><select id="pgcTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${k==='fornecedor'?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
+      </div>
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="pgcValor" inputmode="decimal"></div>
+        <div class="field" style="flex:2;"><label>Descrição</label><input id="pgcDesc" maxlength="120" placeholder="Ex.: Mensalidade do sistema"></div>
+      </div>
+      <div class="field" style="max-width:220px;"><label>Vencimento</label>${dateInputHtml('pgcVenc', new Date(Date.now()-3*3600000).toISOString().slice(0,10))}</div>
+      <div style="font-size:12px; color:var(--ink-soft);">Fica como "A enviar" e já entra em A Pagar. O dinheiro só sai quando o Administrador marcar, conferir e confirmar em "Pagar selecionados".</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="pgcSalvar" disabled>Preparar pagamento</button>
+    </div>`, 640);
+  const elCod = document.getElementById('pgcCodigo'), elMsg = document.getElementById('pgcMsg'), elSalvar = document.getElementById('pgcSalvar'), elValor = document.getElementById('pgcValor');
+  ligarMascaraMoeda(elValor, 'R$ ');
+  setupDatePicker('pgcVenc','pgcVenc_text');
+  let lido = null;
+  const limpar = ()=>{ lido = null; elSalvar.disabled = true; document.getElementById('pgcDados').style.display = 'none'; };
+  elCod.addEventListener('input', limpar);
+  document.getElementById('pgcLer').addEventListener('click', async ev=>{
+    const b = ev.currentTarget; limpar();
+    if(!elCod.value.trim()){ elMsg.textContent = 'Cole o código primeiro.'; return; }
+    b.disabled = true; elMsg.style.color = 'var(--ink-soft)'; elMsg.textContent = 'Consultando o Asaas…';
+    try{
+      const r = await api('/financeiro/asaas-pagamentos/ler-codigo', { method:'POST', body:{ codigo:elCod.value } });
+      lido = r; elMsg.textContent = '';
+      const linha = (rot, v)=>v?`<div><span style="color:var(--ink-soft);">${rot}:</span> <b>${esc(v)}</b></div>`:'';
+      document.getElementById('pgcResumo').innerHTML = `
+        <div style="margin-bottom:4px;"><span class="tag ${r.podePagar?'ok':'bad'}">${r.forma==='pix_qr'?'Pix copia e cola':'Boleto'}</span></div>
+        ${linha('Quem recebe', r.nome||'não informado no código')}${linha('CPF/CNPJ', r.cpfCnpj)}${linha('Banco', r.banco)}
+        ${linha('Valor', r.valor>0?fmtMoney(r.valor):'não vem no código — informe abaixo')}${linha('Vencimento', r.vencimento?r.vencimento.split('-').reverse().join('/'):'')}
+        ${r.taxa>0?linha('Tarifa do Asaas', fmtMoney(r.taxa)):''}${r.descricao?linha('Mensagem', r.descricao):''}
+        ${r.motivo?`<div style="color:${r.podePagar?'#b7791f':'#d64545'}; margin-top:4px;">${esc(r.motivo)}</div>`:''}
+        ${r.podePagar?'':'<div style="color:#d64545; margin-top:4px;">Este código não pode ser pago.</div>'}`;
+      document.getElementById('pgcDados').style.display = '';
+      document.getElementById('pgcNome').value = r.nome||'';
+      elValor.value = r.valor>0?fmtMoedaCampo(r.valor):''; elValor.dispatchEvent(new Event('input'));
+      elValor.disabled = !r.podeAlterarValor;
+      if(r.descricao && !document.getElementById('pgcDesc').value) document.getElementById('pgcDesc').value = r.descricao.slice(0,120);
+      elSalvar.disabled = !r.podePagar;
+    }catch(e){ elMsg.style.color = '#d64545'; elMsg.textContent = e.message; }
+    b.disabled = false;
+  });
+  elSalvar.addEventListener('click', async ()=>{
+    if(!lido) return;
+    elSalvar.disabled = true;
+    try{
+      await api('/financeiro/asaas-pagamentos/por-codigo', { method:'POST', body:{ codigo:elCod.value, tipo:document.getElementById('pgcTipo').value, nome:document.getElementById('pgcNome').value.trim(), valor:moedaInputParaNumero(elValor)||0, descricao:document.getElementById('pgcDesc').value.trim(), vencimento:document.getElementById('pgcVenc').value } });
+      closeModal(); toast('Pagamento preparado. Marque e confirme em "Pagar selecionados".','ok'); aoSalvar();
+    }catch(e){ toast(e.message,'err'); elSalvar.disabled = false; }
   });
 }
 function pgPagamentoModal(favs, p, aoSalvar, favInicial){

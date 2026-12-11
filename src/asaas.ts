@@ -108,7 +108,7 @@ export async function consultarSaldo(cred?: CredAsaas): Promise<number> {
 }
 // Extrato da conta Asaas (GET /financialTransactions): cada linha é uma entrada ou saída de saldo — cobrança
 // recebida, taxa, transferência pro banco, estorno. O valor já vem com sinal (taxa e saída negativas).
-export interface MovimentoAsaas { id: string; data: string; valor: number; saldo: number | null; tipo: string; descricao: string; paymentId: string | null; transferId: string | null }
+export interface MovimentoAsaas { id: string; data: string; valor: number; saldo: number | null; tipo: string; descricao: string; paymentId: string | null; transferId: string | null; billId: string | null }
 export async function listarExtrato(desde: string, ate: string, cred: CredAsaas): Promise<MovimentoAsaas[]> {
   const itens: MovimentoAsaas[] = [];
   for (let offset = 0; offset < 10000; offset += 100) {
@@ -117,7 +117,7 @@ export async function listarExtrato(desde: string, ate: string, cred: CredAsaas)
     for (const t of r.corpo.data) {
       const valor = Number(t.value), data = String(t.date || "").slice(0, 10);
       if (!t.id || !Number.isFinite(valor) || !/^\d{4}-\d{2}-\d{2}$/.test(data)) continue;
-      itens.push({ id: String(t.id), data, valor, saldo: typeof t.balance === "number" ? t.balance : null, tipo: String(t.type || ""), descricao: String(t.description || "").trim(), paymentId: t.paymentId ? String(t.paymentId) : null, transferId: t.transferId ? String(t.transferId) : null });
+      itens.push({ id: String(t.id), data, valor, saldo: typeof t.balance === "number" ? t.balance : null, tipo: String(t.type || ""), descricao: String(t.description || "").trim(), paymentId: t.paymentId ? String(t.paymentId) : null, transferId: t.transferId ? String(t.transferId) : null, billId: t.billId ? String(t.billId) : null });
     }
     if (!r.corpo.hasMore) break;
   }
@@ -135,6 +135,71 @@ export async function criarTransferenciaPix(params: { valor: number; chave: stri
   const r = await chamarAsaas("POST", "/transfers", { value: params.valor, operationType: "PIX", pixAddressKey: params.chave, pixAddressKeyType: params.tipoChave, description: params.descricao.slice(0, 140), externalReference: params.referencia }, cred);
   if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
   return { ok: true, transferencia: lerTransferencia(r.corpo) };
+}
+// TRANSFERÊNCIA para agência e conta (POST /transfers com bankAccount). Sem operationType, o Asaas manda por Pix
+// quando o banco de destino participa do Pix e por TED quando não participa.
+export interface ContaBancariaAsaas { banco: string; agencia: string; conta: string; digito: string; tipoConta: "CONTA_CORRENTE" | "CONTA_POUPANCA"; titular: string; cpfCnpj: string }
+export async function criarTransferenciaConta(params: { valor: number; conta: ContaBancariaAsaas; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const c = params.conta;
+  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, bankAccount: { bank: { code: c.banco }, ownerName: c.titular, cpfCnpj: c.cpfCnpj, agency: c.agencia, account: c.conta, accountDigit: c.digito, bankAccountType: c.tipoConta }, description: params.descricao.slice(0, 140), externalReference: params.referencia }, cred);
+  if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
+  return { ok: true, transferencia: lerTransferencia(r.corpo) };
+}
+// ---- Pix COPIA E COLA (QR Code) ----
+// Lê o código antes de pagar (POST /pix/qrCodes/decode): quem recebe, valor, vencimento e se pode ser pago.
+export interface LeituraQrPix { valor: number; podeAlterarValor: boolean; podePagar: boolean; motivo: string | null; recebedor: string; cpfCnpj: string | null; banco: string | null; vencimento: string | null; expiracao: string | null; descricao: string | null }
+export async function decodificarQrPix(payload: string, cred: CredAsaas): Promise<LeituraQrPix> {
+  const r = await chamarAsaas("POST", "/pix/qrCodes/decode", { payload }, cred);
+  if (!r.ok || !r.corpo || typeof r.corpo !== "object") throw new Error(mensagemErroAsaas(r));
+  const c = r.corpo, rc = c.receiver || {};
+  return { valor: Math.round((Number(c.totalValue ?? c.value) || 0) * 100) / 100, podeAlterarValor: c.canBePaidWithDifferentValue === true, podePagar: c.canBePaid !== false, motivo: c.cannotBePaidReason ? String(c.cannotBePaidReason) : null,
+    recebedor: String(rc.name || rc.tradingName || "").trim(), cpfCnpj: rc.cpfCnpj ? String(rc.cpfCnpj) : null, banco: rc.ispbName ? String(rc.ispbName) : null,
+    vencimento: c.dueDate ? String(c.dueDate).slice(0, 10) : null, expiracao: c.expirationDate ? String(c.expirationDate).slice(0, 10) : null, descricao: c.description ? String(c.description) : null };
+}
+// Situações do Pix e do pagamento de conta traduzidas para as mesmas da transferência (DONE, FAILED, CANCELLED,
+// BANK_PROCESSING, PENDING), para o resto do sistema tratar as formas de pagamento do mesmo jeito.
+function lerPixTransacao(c: any): TransferenciaAsaas {
+  const st = String(c.status || "");
+  const status = st === "DONE" ? "DONE" : st === "REFUSED" ? "FAILED" : st === "CANCELLED" ? "CANCELLED" : st === "REQUESTED" ? "BANK_PROCESSING" : "PENDING";
+  return { id: String(c.id), status, autorizada: !/AUTHORIZATION/.test(st), valor: Number(c.value) || 0, taxa: Number(c.chargedFeeValue) || 0, efetivadaEm: status === "DONE" && c.effectiveDate ? String(c.effectiveDate).slice(0, 10) : null,
+    motivoFalha: c.refusalReason ? String(c.refusalReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.externalAccount?.cpfCnpj ? String(c.externalAccount.cpfCnpj).replace(/\D/g, "") : null };
+}
+// Paga o código (POST /pix/qrCodes/pay). ref2 = id da transferência que o Asaas liga a este Pix (é o que aparece no extrato).
+export async function pagarQrPix(params: { payload: string; valor: number; descricao: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas; ref2: string | null } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/pix/qrCodes/pay", { qrCode: { payload: params.payload }, value: params.valor, description: params.descricao.slice(0, 140) }, cred);
+  if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
+  return { ok: true, transferencia: lerPixTransacao(r.corpo), ref2: r.corpo.transferId ? String(r.corpo.transferId) : null };
+}
+export async function consultarPixTransacao(id: string, cred: CredAsaas): Promise<TransferenciaAsaas> {
+  const r = await chamarAsaas("GET", `/pix/transactions/${encodeURIComponent(id)}`, undefined, cred);
+  if (!r.ok || !r.corpo?.id) throw new Error(mensagemErroAsaas(r));
+  return lerPixTransacao(r.corpo);
+}
+// ---- BOLETO / conta de consumo pela linha digitável ----
+export interface LeituraBoleto { valor: number; taxa: number; vencimento: string | null; beneficiario: string; cpfCnpj: string | null; banco: string | null; podeAlterarValor: boolean; vencido: boolean; dataMinima: string | null }
+export async function simularBoleto(linha: string, cred: CredAsaas): Promise<LeituraBoleto> {
+  const r = await chamarAsaas("POST", "/bill/simulate", { identificationField: linha }, cred);
+  if (!r.ok || !r.corpo || typeof r.corpo !== "object") throw new Error(mensagemErroAsaas(r));
+  const b = r.corpo.bankSlipInfo || {};
+  return { valor: Math.round((Number(b.totalPaidValue ?? b.value) || 0) * 100) / 100, taxa: Number(r.corpo.fee) || 0, vencimento: b.dueDate ? String(b.dueDate).slice(0, 10) : null, beneficiario: String(b.beneficiaryName || b.companyName || "").trim(),
+    cpfCnpj: b.beneficiaryCpfCnpj ? String(b.beneficiaryCpfCnpj) : null, banco: b.bank ? String(b.bank) : null, podeAlterarValor: b.allowChangeValue === true, vencido: b.isOverdue === true, dataMinima: r.corpo.minimumScheduleDate ? String(r.corpo.minimumScheduleDate).slice(0, 10) : null };
+}
+function lerBoletoPago(c: any): TransferenciaAsaas {
+  const st = String(c.status || "");
+  const status = st === "PAID" ? "DONE" : st === "FAILED" ? "FAILED" : st === "CANCELLED" || st === "REFUNDED" ? "CANCELLED" : st === "BANK_PROCESSING" ? "BANK_PROCESSING" : "PENDING";
+  return { id: String(c.id), status, autorizada: c.awaitingCriticalActionAuthorization !== true, valor: Number(c.value) || 0, taxa: Number(c.fee) || 0, efetivadaEm: status === "DONE" && c.paymentDate ? String(c.paymentDate).slice(0, 10) : null,
+    motivoFalha: Array.isArray(c.failReasons) && c.failReasons.length ? c.failReasons.map(String).join(" | ") : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: null };
+}
+// valor só vai quando o boleto aceita valor diferente (conta sem valor fixo); nos demais o Asaas usa o do próprio boleto.
+export async function pagarBoleto(params: { linha: string; valor?: number; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/bill", { identificationField: params.linha, description: params.descricao.slice(0, 140), externalReference: params.referencia, ...(params.valor ? { value: params.valor } : {}) }, cred);
+  if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
+  return { ok: true, transferencia: lerBoletoPago(r.corpo) };
+}
+export async function consultarBoleto(id: string, cred: CredAsaas): Promise<TransferenciaAsaas> {
+  const r = await chamarAsaas("GET", `/bill/${encodeURIComponent(id)}`, undefined, cred);
+  if (!r.ok || !r.corpo?.id) throw new Error(mensagemErroAsaas(r));
+  return lerBoletoPago(r.corpo);
 }
 export async function consultarTransferencia(id: string, cred: CredAsaas): Promise<TransferenciaAsaas> {
   const r = await chamarAsaas("GET", `/transfers/${encodeURIComponent(id)}`, undefined, cred);
