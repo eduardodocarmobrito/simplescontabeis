@@ -15570,7 +15570,7 @@ app.post("/api/nfe/conciliar-fornecedores", blockCliente, requirePermissao("nfe-
     const bal = await balanceteComparativo.lerBalancete(fBal.buffer);
     const plan = balanceteComparativo.lerPlanilhaFinanceiro(fPlan.buffer);
     const razao = fRaz?.buffer?.length ? await balanceteComparativo.lerRazao(fRaz.buffer) : null;
-    const resultado = balanceteComparativo.conciliarFornecedores(bal, plan, razao);
+    const resultado = balanceteComparativo.reanalisarFornecedores(balanceteComparativo.conciliarFornecedores(bal, plan, razao));
     // Grava a análise do período (uma por empresa + data final do balancete): enviar os arquivos de novo
     // depois das correções ATUALIZA a mesma análise. A empresa vem do CNPJ impresso no balancete.
     const user = (req as any).user;

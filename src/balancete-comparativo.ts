@@ -613,8 +613,66 @@ export function conciliarFornecedores(bal: Balancete, plan: PlanilhaFinanceiro, 
 
 // Refaz a análise do razão de uma análise já gravada (os lançamentos ficam guardados no resultado), para que
 // correções na regra de casamento valham também para as análises antigas, sem reenviar os arquivos.
+// Título lançado no financeiro em nome de outro credor (ex.: "ADIANTAMENTO CERCAS - NF 72926 AGROMINA", no nome do
+// empreiteiro) que cita no histórico o número de uma nota de fornecedor: passa a contar no fornecedor dono da nota.
+// Só quando o dono é inequívoco: um único fornecedor tem essa nota no razão; havendo mais de um, o que tiver o nome
+// citado no histórico; senão, o que tiver a nota na mesma data (± 3 dias). Sem isso, o título fica onde está.
+const NF_NO_HISTORICO = /\bNFS?-?E?[\s.\-:ºº°]*(?:N[º°o.]*\s*)?0*(\d{2,9})\b/i;
+function correlacionarTitulosPorNota(r: ResultadoFornecedores): void {
+  const donos = new Map<string, { item: ItemFornecedor; data: string; total: number }[]>();
+  for (const i of r.itens) {
+    if (!i.conta || !i.razao || !Array.isArray(i.razao.lancamentos)) continue;
+    const porNota = new Map<string, { data: string; total: number }>();
+    for (const l of i.razao.lancamentos) if (l.credito > 0 && l.nota) { const e = porNota.get(l.nota) || { data: l.data, total: 0 }; e.total = r2(e.total + l.credito); porNota.set(l.nota, e); }
+    for (const [nota, e] of porNota) donos.set(nota, [...(donos.get(nota) || []), { item: i, ...e }]);
+  }
+  const diasEntre = (a: string, b: string | null) => (b ? Math.abs(Date.parse(a) - Date.parse(b)) / 86400000 : 9999);
+  const tokens = (s: string) => semAcento(s.toUpperCase()).replace(/[^A-Z0-9 ]/g, " ").split(/\s+/).filter((t) => t.length >= 4 && !STOP_NOME.has(t) && !/^\d+$/.test(t));
+  const mexidos = new Map<ItemFornecedor, Set<string>>();
+  const origens = new Set<ItemFornecedor>();
+  for (const x of [...r.itens]) {
+    if (!x.planilha) continue;
+    for (const t of [...x.planilha.titulos]) {
+      if (!t.aberto) continue;
+      const m = NF_NO_HISTORICO.exec(t.historico || "");
+      if (!m) continue;
+      let cands = (donos.get(m[1]) || []).filter((c) => c.total >= t.valor - 0.011);
+      if (cands.some((c) => c.item === x)) continue; // a nota é do próprio credor do título
+      if (cands.length > 1) { const resto = tokens((t.historico || "").slice(m.index + m[0].length)); const porNome = cands.filter((c) => tokens(c.item.nome).some((k) => resto.includes(k))); if (porNome.length) cands = porNome; }
+      if (cands.length > 1) cands = cands.filter((c) => diasEntre(c.data, t.faturamento) <= 3);
+      if (cands.length !== 1) continue;
+      const y = cands[0].item;
+      x.planilha.titulos.splice(x.planilha.titulos.indexOf(t), 1);
+      const credor = x.planilha.nomes[0] || x.nome;
+      if (!y.planilha) y.planilha = { nomes: [], aberto: 0, faturadoDepois: 0, titulos: [] };
+      y.planilha.titulos.push({ ...t, historico: `${t.historico} (no financeiro em nome de ${credor})` });
+      mexidos.set(y, (mexidos.get(y) || new Set()).add(credor)); origens.add(x);
+    }
+  }
+  if (!mexidos.size) return;
+  const soma = (ts: TituloItem[]) => r2(ts.filter((t) => t.aberto).reduce((a, t) => a + t.valor, 0));
+  const refaz = (i: ItemFornecedor, credores: Set<string> | null) => {
+    const aberto = i.planilha ? soma(i.planilha.titulos) : 0;
+    if (i.planilha) i.planilha.aberto = aberto;
+    i.abertoPlanilha = aberto; i.diferenca = r2(i.saldoBalancete - aberto);
+    if (!i.conta) { i.motivo = i.motivo; return; }
+    i.situacao = perto(i.diferenca, 0) ? "ok" : i.planilha && i.planilha.titulos.length ? "divergente" : "so_balancete";
+    let motivo = i.situacao === "ok" ? "" : i.situacao === "so_balancete" ? i.motivo : i.diferenca > 0 ? `A contabilidade tem R$ ${fmt(i.diferenca)} a mais em aberto do que a planilha.` : `A planilha tem R$ ${fmt(-i.diferenca)} a mais em aberto do que a contabilidade.`;
+    if (credores) motivo += `${motivo ? " " : ""}Considerados os títulos lançados no financeiro em nome de ${[...credores].join(", ")}, identificados pelo número da nota no histórico.`;
+    i.motivo = motivo;
+  };
+  for (const [y, credores] of mexidos) refaz(y, credores);
+  for (const x of origens) if (!mexidos.has(x)) refaz(x, null);
+  r.itens = r.itens.filter((i) => i.conta || i.abertoPlanilha > 0.009); // credor só do financeiro que ficou sem título em aberto
+  const ordem: Record<SituacaoFornecedor, number> = { divergente: 0, so_balancete: 1, so_planilha: 2, ok: 3 };
+  r.itens.sort((a, b) => ordem[a.situacao] - ordem[b.situacao] || Math.abs(b.diferenca) - Math.abs(a.diferenca) || a.nome.localeCompare(b.nome));
+  const n = (s: SituacaoFornecedor) => r.itens.filter((i) => i.situacao === s).length;
+  r.totais = { ...r.totais, conferem: n("ok"), divergentes: n("divergente"), soBalancete: n("so_balancete"), soPlanilha: n("so_planilha") };
+}
+
 export function reanalisarFornecedores(r: ResultadoFornecedores): ResultadoFornecedores {
   const inicio = r.razaoPeriodo?.de || r.periodo.de || r.dataCorte.slice(0, 8) + "01";
+  try { correlacionarTitulosPorNota(r); } catch { /* mantém como gravado */ }
   for (const i of r.itens) {
     if (!i.razao || !i.conta || !Array.isArray(i.razao.lancamentos)) continue;
     try {
