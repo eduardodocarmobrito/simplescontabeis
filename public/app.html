@@ -18529,13 +18529,16 @@ async function renderHonorarios(){
       </table>
     </div>
   `;
-  const linhas = [...items.map(h=>({...h, nome:h.empresaNome})), ...semHonorario.map(e=>({empresa_id:e.id, nome:e.nome, valor:0, dia_vencimento:10, ativo:0, observacao:''}))];
+  // Empresa INATIVA não aparece aqui (nem entra no somatório), mesmo que tenha honorário configurado.
+  const empPorId = new Map(empresas.map(e=>[e.id, e]));
+  const linhas = [...items.filter(h=>empPorId.has(h.empresa_id)).map(h=>({...h, nome:h.empresaNome})), ...semHonorario.map(e=>({empresa_id:e.id, nome:e.nome, valor:0, dia_vencimento:10, ativo:0, observacao:''}))];
+  const cnpjDe = h => (empPorId.get(h.empresa_id)||{}).cnpj || '';
   // Texto pesquisável de cada linha: nome, valor (com e sem formatação), dia e situação — sem diferenciar
   // maiúsculas, minúsculas e acentos.
-  const chaveBusca = h => buscaPadraoIndice(h.nome, Number(h.valor||0), `dia ${h.dia_vencimento}`, h.ativo?'ativo':'sem cobrança', h.vinculoNfse?'nfs-e automática':'', h.inadimplente?'inadimplente':'');
+  const chaveBusca = h => buscaPadraoIndice(h.nome, matrizFilialTexto(cnpjDe(h))||'', fmtCnpjCpf(cnpjDe(h)), String(cnpjDe(h)).replace(/\D/g,''), Number(h.valor||0), `dia ${h.dia_vencimento}`, h.ativo?'ativo':'sem cobrança', h.vinculoNfse?'nfs-e automática':'', h.inadimplente?'inadimplente':'');
   document.getElementById('honBody').innerHTML = linhas.length? linhas.map(h=>`
     <tr data-empresa="${h.empresa_id}" data-busca="${esc(chaveBusca(h))}">
-      <td>${esc(h.nome)}${h.vinculoNfse?' <span class="tag muted" style="font-size:10px;" title="Mesmo valor do serviço de honorários contábeis da emissão automática da NFS-e — mudou aqui, muda lá (e vice-versa)">🔗 NFS-e automática</span>':''}</td>
+      <td>${esc(h.nome)}${empresaMatrizFilialHtml(cnpjDe(h))}${h.vinculoNfse?' <span class="tag muted" style="font-size:10px;" title="Mesmo valor do serviço de honorários contábeis da emissão automática da NFS-e — mudou aqui, muda lá (e vice-versa)">🔗 NFS-e automática</span>':''}</td>
       <td>${fmtMoney(h.valor)}</td>
       <td>Dia ${h.dia_vencimento}</td>
       <td><span class="tag ${h.ativo?'ok':'muted'}">${h.ativo?'Ativo':'Sem cobrança'}</span></td>
