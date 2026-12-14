@@ -90,7 +90,7 @@ export function premissasPadrao(d: DadosEmpresa): Premissas {
     presuncaoIrpjMerc: 8, presuncaoCsllMerc: 12, presuncaoIrpjServ: 32, presuncaoCsllServ: 32,
     acrescimoLc224: true,
     icmsLiquidoPct: 3, issPct: 5,
-    cbsReferencia: 11.3, ibsReferencia2033: 17.7,
+    cbsReferencia: 10.5, ibsReferencia2033: 17.7, // CBS: Resolução do Senado nº 61/2026 (2027); antes, estimativa do TCU de 11,3%
     pctComprasComCredito: 90, creditoMedioComprasSimples: 1.5,
     encargosFolhaPct: 27.8,
   };

@@ -23,7 +23,7 @@ export const FUNDAMENTACAO_DIAGNOSTICO = [
   "Lei nº 14.973/2024 — reoneração gradual da folha (2025–2028).",
 ];
 export const RESSALVAS_DIAGNOSTICO = [
-  "A alíquota de referência da CBS de 2027 ainda depende de resolução do Senado (prazo 15/12/2026); as alíquotas de IBS de 2029–2033 são estimativas. Os valores devem ser revistos quando forem publicadas.",
+  "A alíquota de referência da CBS de 2027 é de 10,5% (Resolução do Senado Federal nº 61/2026), cobrada a 10,4% em 2027; as referências da CBS de 2028 em diante ainda serão fixadas a cada ano e as alíquotas de IBS de 2029–2033 são estimativas. Os valores devem ser revistos quando forem publicadas.",
   "As tabelas de partilha do Simples Nacional de 2027 a 2033 seguem os anexos da LC nº 214/2025 (com a LC nº 227/2026) e podem ser alteradas.",
   "ICMS e ISS foram estimados por premissa (carga líquida e alíquota informadas); benefícios fiscais estaduais, substituição tributária e regimes especiais não foram modelados.",
   "Folha de pagamento, pró-labore e margem de lucro são premissas — o resultado é sensível a elas.",

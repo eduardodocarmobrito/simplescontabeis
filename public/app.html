@@ -10552,7 +10552,7 @@ async function reformaDiagMontar(painel, urlApi, urlPdf, urlPremissas){
       ${sel('acrescimoLc224','Acréscimo LC 224/2025 (> R$ 5 mi)', p.acrescimoLc224?'1':'0', [['1','Aplicar'],['0','Não aplicar (liminar)']])}
       ${campo('icmsLiquidoPct','ICMS líquido sobre mercadorias (%)', p.icmsLiquidoPct, 'fora do Simples')}
       ${campo('issPct','ISS sobre serviços (%)', p.issPct)}
-      ${campo('cbsReferencia','CBS de referência (%)', p.cbsReferencia, 'estimativa TCU 11,3% — Senado até 15/12/2026')}
+      ${campo('cbsReferencia','CBS de referência (%)', p.cbsReferencia, '2027: 10,5% — Resolução do Senado nº 61/2026')}
       ${campo('ibsReferencia2033','IBS de referência em 2033 (%)', p.ibsReferencia2033)}
       ${campo('pctComprasComCredito','% das compras que gera crédito', p.pctComprasComCredito, 'exclui uso e consumo pessoal')}
       ${campo('creditoMedioComprasSimples','Crédito médio em compras do Simples (%)', p.creditoMedioComprasSimples)}
@@ -12057,7 +12057,7 @@ function radPerspectivaHtml(d){
   const atencao = forn.filter(f=>f.risco>0 || f.status!=='conforme').length;
   const totCredito = forn.reduce((s,f)=>s+cbsDe(f),0);
   const totRisco = forn.reduce((s,f)=>s+(f.cbsRisco != null ? f.cbsRisco : (f.risco||0)),0);
-  const cbs2027 = (d.fontes && d.fontes.cbs2027Estimada) || 11.2;
+  const cbs2027 = (d.fontes && d.fontes.cbs2027Estimada) || 10.4;
   const cbs2027Txt = String(cbs2027).replace('.',',') + '%' + ((d.fontes && d.fontes.cbs2027Oficial) ? ' (oficial)' : ' (estimada)');
   const tot2027 = forn.reduce((s,f)=>s+c27De(f),0);
   const linhas = forn.map(f=>`<tr>
@@ -12074,7 +12074,7 @@ function radPerspectivaHtml(d){
   return `<div class="card" style="overflow-x:auto;">
     <h3 style="margin:0 0 4px;">📋 Perspectiva: suas compras e a CBS (como o RAD vai funcionar)</h3>
     <p class="subtitle" style="margin:0 0 10px;">Demonstração com as <b>suas notas de compra reais</b> (extraídas dos XMLs). Mostra, por fornecedor, a CBS destacada no crédito e o que o Recolhimento pelo Adquirente (RAD) faz. <b>Valores estimados · simulação, não é emissão.</b></p>
-    <div class="rt-mut" style="font-size:11.5px; margin:-4px 0 10px; color:#d08a1b;">⚠️ A CBS destacada hoje está na <b>alíquota de transição de 2026 (0,9%)</b> — por isso o valor parece pequeno. A partir de <b>2027</b> ela vai à alíquota cheia (estimada ~8,8%–11%) e o crédito fica cerca de <b>10× maior</b> (ver o KPI "Crédito 2027 em jogo").</div>
+    <div class="rt-mut" style="font-size:11.5px; margin:-4px 0 10px; color:#d08a1b;">⚠️ A CBS destacada hoje está na <b>alíquota de transição de 2026 (0,9%)</b> — por isso o valor parece pequeno. A partir de <b>2027</b> ela vai à alíquota cheia (10,4% — referência de 10,5% fixada pelo Senado, menos 0,1 p.p.) e o crédito fica mais de <b>10× maior</b> (ver o KPI "Crédito 2027 em jogo").</div>
     <table class="data-table">
       <thead><tr><th>Fornecedor</th><th style="text-align:right;">Notas</th><th style="text-align:right;">Compras</th><th style="text-align:right;">CBS no crédito<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">hoje · 2026 · 0,9%</div></th><th style="text-align:right; cursor:help;" title="Crédito de IBS + CBS que estas mesmas compras dariam com as alíquotas de 2027, calculado item a item (com a redução de cada produto) — é o mesmo número usado no Crédito em jogo da aba Auditoria.">Crédito em 2027<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">mesmas compras · CBS ${cbs2027Txt} + IBS 0,1%</div></th><th style="text-align:right; cursor:help;" title="Crédito que NÃO seria tomado nestas compras em 2027, pelo regime do fornecedor (Simples com imposto no DAS, MEI) ou por nota sem o imposto destacado. A soma é o card Crédito em jogo.">Crédito em jogo<div style="font-weight:400; font-size:10px; color:var(--ink-soft);">não toma em 2027</div></th><th>Situação / o que o RAD faz</th></tr></thead>
       <tbody>${linhas}</tbody>
@@ -12254,7 +12254,7 @@ function rtCruzamentoHtml(d){
   const ruins = (c.itens||[]).filter(i=>!i.ok);
   const pct = v => v==null ? '—' : String(v).replace('.',',')+'%';
   const anos = Object.keys(al).sort();
-  const aliqTxt = anos.map(a=>`<b>${a}</b>: CBS ${pct(al[a].pCBS==null && a==='2027' ? fo.cbs2027Estimada : al[a].pCBS)} · IBS ${pct((al[a].pIBSUF||0)+(al[a].pIBSMun||0))} ${al[a].oficial?'<span style="color:#0ca30c;">(oficial)</span>':'<span style="color:#d08a1b;">(estimada — a Receita ainda não publicou)</span>'}`).join(' &nbsp;·&nbsp; ');
+  const aliqTxt = anos.map(a=>`<b>${a}</b>: CBS ${pct(al[a].pCBS==null && a==='2027' ? fo.cbs2027Estimada : al[a].pCBS)} · IBS ${pct((al[a].pIBSUF||0)+(al[a].pIBSMun||0))} ${al[a].oficial?`<span style="color:#0ca30c;">(oficial${a==='2027'&&fo.cbs2027Fonte?' — '+esc(fo.cbs2027Fonte):''})</span>`:'<span style="color:#d08a1b;">(estimada — a Receita ainda não publicou)</span>'}`).join(' &nbsp;·&nbsp; ');
   const linhas = (c.itens||[]).map(i=>`<tr${i.ok?'':' style="background:rgba(214,69,69,.10);"'}><td style="white-space:normal;">${esc(i.nome)}</td><td style="text-align:right; white-space:nowrap;">${rtBRL(i.a)}<div class="rt-mut" style="font-size:10.5px;">${esc(i.rotuloA)}</div></td><td style="text-align:right; white-space:nowrap;">${rtBRL(i.b)}<div class="rt-mut" style="font-size:10.5px;">${esc(i.rotuloB)}</div></td><td style="white-space:nowrap;">${i.ok?'<span style="color:#0ca30c;">✔ bate</span>':`<span style="color:#d03b3b;">✖ diferença de ${rtBRL(i.a-i.b)}</span>`}</td></tr>`).join('');
   let calc = '';
   if(co && co.classificacoes){
@@ -12838,7 +12838,7 @@ function rtPainelHtml(d, urlPdf){
       <li><b>NCM vigentes:</b> ${esc(d.fontes.versaoNcm)}.</li>
       <li><b>Validação oficial:</b> ${esc(d.fontes.api)}.</li>
       <li><b>Atualização:</b> ${esc(d.fontes.atualizacao)}${d.fontes.atualizadoEm?` Última: ${fmtDateIso(d.fontes.atualizadoEm)}.`:''}${d.fontes.ultimasMudancas&&d.fontes.ultimasMudancas.length?` Mudanças: ${esc(d.fontes.ultimasMudancas.join('; '))}.`:''}</li>
-      <li><b>Alíquotas:</b> 2026 — CBS 0,9%, IBS UF 0,1%, IBS Mun 0% (LC 214, arts. 343 e 346; ano-teste, compensável com PIS/COFINS). 2027/2028 — IBS 0,05% + 0,05% (art. 344); CBS de 2027 ainda pendente de resolução do Senado — usada a estimativa de ${String(d.fontes.cbs2027Estimada).replace('.',',')}% (referência TCU 11,3% − 0,1 p.p., art. 347).</li>
+      <li><b>Alíquotas:</b> 2026 — CBS 0,9%, IBS UF 0,1%, IBS Mun 0% (LC 214, arts. 343 e 346; ano-teste, compensável com PIS/COFINS). 2027/2028 — IBS 0,05% + 0,05% (art. 344); CBS de 2027 — ${String(d.fontes.cbs2027Estimada).replace('.',',')}% (referência de 10,5% fixada pela Resolução do Senado nº 61/2026, menos 0,1 p.p. em 2027 e 2028, art. 347).</li>
       <li><b>Crédito em jogo:</b> diferença entre o crédito que o cliente tomaria se o fornecedor emitisse no regime regular e o crédito efetivo (Simples por dentro: valor do gTribSN; MEI: zero), com as alíquotas de 2027, sobre o valor real das notas do período — sem projeção anual. Premissa: preço mantido — compare sempre o custo líquido (preço − crédito).</li>
       <li><b>Simples Nacional:</b> crédito do adquirente limitado ao valor pago no regime único, salvo opção pelo regime regular de IBS/CBS (LC 214, art. 47 §9º; LC 123, art. 23). Opção semestral: setembro (1º semestre do ano seguinte) e março (2º semestre).</li>
       <li><b>Base de cálculo:</b> fórmula oficial UB16-10 (vProd + vFrete + vSeg + vOutro + vII − vDesc − PIS − COFINS − ICMS − ICMS UF Dest − FCP − ICMS mono − ISSQN + IS), tolerância de R$ 0,02 por item.</li>

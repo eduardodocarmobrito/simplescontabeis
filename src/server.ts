@@ -13659,11 +13659,21 @@ setInterval(() => void reformaAtualizarTabelasOficiais(), 6 * 3_600_000);
 //  1) lê a VERSÃO da base de regras da Calculadora oficial — mudou, baixa as tabelas na hora (sem esperar os
 //     15 dias) e refaz a conferência do cálculo;
 //  2) lê as ALÍQUOTAS oficiais (CBS, IBS estadual e municipal) do ano corrente e de 2027 — quando a CBS de
-//     2027 for publicada, a estimativa de 11,2% é trocada pela oficial sozinha;
+//     2027 for publicada lá, é conferida com a que o módulo já usa (10,4%, pela resolução do Senado);
 //  3) confere o NOSSO cálculo contra o cálculo da Calculadora para cada classificação (cClassTrib) vista nas
 //     notas — divergência de redução é ajustada para a oficial e fica registrada.
 sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_regras_versao (versao_db TEXT PRIMARY KEY, data_versao TEXT, descricao TEXT, visto_em TEXT DEFAULT (datetime('now')))`);
 sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_aliquotas (ano INTEGER PRIMARY KEY, p_cbs REAL, p_ibs_uf REAL, p_ibs_mun REAL, consultado_em TEXT)`);
+// Premissas de diagnóstico salvas com a CBS de referência ANTIGA (estimativa do TCU, 11,3%, que era o padrão da
+// tela) passam para os 10,5% fixados pelo Senado para 2027. Quem digitou outro valor de propósito fica como está.
+try {
+  let n = 0;
+  for (const r of sqlite.prepare(`SELECT empresa_id, premissas_json FROM reforma_diagnostico_premissas`).all() as any[]) {
+    let p: any; try { p = JSON.parse(r.premissas_json); } catch { continue; }
+    if (p && p.cbsReferencia === 11.3) { p.cbsReferencia = 10.5; sqlite.prepare(`UPDATE reforma_diagnostico_premissas SET premissas_json = ? WHERE empresa_id = ?`).run(JSON.stringify(p), r.empresa_id); n++; }
+  }
+  if (n) console.log(`[reforma] CBS de referência 11,3% → 10,5% em ${n} premissa(s) de diagnóstico salva(s)`);
+} catch { /* tabela ainda não existe na primeira subida */ }
 sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_regras_log (id INTEGER PRIMARY KEY AUTOINCREMENT, quando TEXT DEFAULT (datetime('now')), texto TEXT NOT NULL)`);
 sqlite.exec(`CREATE TABLE IF NOT EXISTS reforma_calc_conferencia (
   ano INTEGER NOT NULL, cclasstrib TEXT NOT NULL, cst TEXT, ncm TEXT, situacao TEXT NOT NULL, -- ok | ajustada | divergente | nao_conferivel
@@ -14222,7 +14232,7 @@ function reformaCalcularAuditoria(escritorioId: number, empresaId: number, de: s
       atualizacao: "A cada 6 horas o robô confere a versão da base de regras e as alíquotas na Calculadora de Tributos (RFB/CGIBS); quando a Receita publica versão nova, as tabelas (NCM vigentes, cClassTrib e CST) são baixadas na hora — no mínimo a cada 15 dias. O cálculo de cada classificação usada nas notas é conferido com o cálculo da própria Calculadora.",
       notasTecnicas: "NT 2025.002-RTC v1.53 (IBS/CBS/IS na NF-e) · NT 2026.005 v1.00 (Simples Nacional)",
       api: "Calculadora de Tributos RFB/CGIBS — consumo.tributos.gov.br (NCM × cClassTrib e vigência do NCM)",
-      cbs2027Estimada: reformaAuditoria.CBS_2027_ESTIMADA, cbs2027Oficial: reformaAuditoria.CBS_2027_OFICIAL,
+      cbs2027Estimada: reformaAuditoria.CBS_2027_ESTIMADA, cbs2027Oficial: reformaAuditoria.CBS_2027_OFICIAL, cbs2027Fonte: reformaAuditoria.CBS_2027_FONTE,
       // Robô de regras: versão da base da Receita, alíquotas oficiais por ano e o que mudou.
       regras: { ...reformaRegras }, aliquotas: reformaAuditoria.ALIQUOTAS_FONTE,
       regrasLog: (sqlite.prepare(`SELECT quando, texto FROM reforma_regras_log ORDER BY id DESC LIMIT 12`).all() as any[]),

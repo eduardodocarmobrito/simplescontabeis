@@ -84,21 +84,28 @@ export function aplicarTabelasOficiais(d: { data: string; classes?: any[]; situa
   return mudancas;
 }
 
-// Alíquotas nominais oficiais por ano (LC 214/2025). CBS de 2027/2028 = referência − 0,1 p.p. (art. 347),
-// ainda dependente de resolução do Senado → não validada; só usada como ESTIMATIVA na projeção.
-// "let": o robô de regras troca pela alíquota OFICIAL assim que a Calculadora da Receita passar a informar a
-// CBS de 2027 (hoje responde "não encontrada" — depende da resolução do Senado). Enquanto isso, estimativa.
-export let CBS_2027_ESTIMADA = 11.2; // TCU: referência 11,3% (estimativa) − 0,1 p.p.
-export let CBS_2027_OFICIAL = false;
+// Alíquotas nominais oficiais por ano (LC 214/2025). CBS de 2027/2028 = referência − 0,1 p.p. (art. 347).
+// CBS de 2027: o Senado fixou a alíquota de REFERÊNCIA em 10,5% (PRS 76/2026, aprovado em 09/12/2026 — Resolução
+// nº 61, de 10/12/2026, DOU de 11/12/2026); a alíquota cobrada em 2027 é 10,4% (referência − 0,1 p.p.). Antes
+// disso o módulo usava a estimativa do TCU (11,3% − 0,1 = 11,2%). A Calculadora da Receita ainda respondia "não
+// encontrada" para 2027 em 14/12/2026; quando ela publicar, o robô de regras confere (e avisa se vier diferente).
+// O nome "ESTIMADA" ficou por compatibilidade: hoje o valor é o oficial. 2028 ainda não tem referência fixada —
+// as projeções continuam usando a de 2027.
+export const CBS_2027_REFERENCIA = 10.5;
+export const CBS_2027_FONTE = "Resolução do Senado Federal nº 61/2026 (referência de 10,5% − 0,1 p.p., LC 214/2025, art. 347)";
+export let CBS_2027_ESTIMADA = 10.4;
+export let CBS_2027_OFICIAL = true;
 type AliquotasAno = { pCBS: number | null; pIBSUF: number; pIBSMun: number };
 function aliquotasPadrao(ano: number): AliquotasAno | null {
   if (ano === 2026) return { pCBS: 0.9, pIBSUF: 0.1, pIBSMun: 0 };
-  if (ano === 2027 || ano === 2028) return { pCBS: null, pIBSUF: 0.05, pIBSMun: 0.05 };
+  if (ano === 2027) return { pCBS: Math.round((CBS_2027_REFERENCIA - 0.1) * 100) / 100, pIBSUF: 0.05, pIBSMun: 0.05 };
+  if (ano === 2028) return { pCBS: null, pIBSUF: 0.05, pIBSMun: 0.05 };
   return null;
 }
 // Alíquotas confirmadas na API oficial (dados-abertos/aliquota-uniao|uf|municipio), por ano. O que a API não
 // informar fica no padrão da LC 214 acima.
 const ALIQ_OFICIAIS = new Map<number, AliquotasAno>();
+let avisouReferencia2027 = false;
 export const ALIQUOTAS_FONTE: Record<number, { pCBS: number | null; pIBSUF: number; pIBSMun: number; oficial: boolean; conferidoEm: string | null }> = {};
 function aliquotasAno(ano: number): AliquotasAno | null {
   return ALIQ_OFICIAIS.get(ano) || aliquotasPadrao(ano);
@@ -107,17 +114,26 @@ function aliquotasAno(ano: number): AliquotasAno | null {
 export function definirAliquotasOficiais(lista: { ano: number; pCBS: number | null; pIBSUF: number | null; pIBSMun: number | null; conferidoEm?: string }[]): string[] {
   const mudancas: string[] = [];
   const pct = (v: number | null) => (v == null ? "—" : String(v).replace(".", ",") + "%");
-  for (const a of lista) {
+  for (const bruto of lista) {
+    // A Calculadora chama o campo de "alíquota de referência". Se para 2027 ela devolver a referência do Senado
+    // (10,5%), a alíquota do documento continua sendo 10,4% (− 0,1 p.p. em 2027 e 2028). Interpretação nossa,
+    // registrada no histórico do robô quando acontecer.
+    const a = { ...bruto };
+    if (a.ano === 2027 && a.pCBS === CBS_2027_REFERENCIA) {
+      a.pCBS = Math.round((CBS_2027_REFERENCIA - 0.1) * 100) / 100;
+      if (!avisouReferencia2027) { avisouReferencia2027 = true; mudancas.push(`Calculadora oficial publicou a CBS de 2027 como referência de ${pct(CBS_2027_REFERENCIA)}; o módulo aplica ${pct(a.pCBS)} (referência − 0,1 p.p., LC 214, art. 347)`); }
+    }
     const padrao = aliquotasPadrao(a.ano) || { pCBS: null, pIBSUF: 0, pIBSMun: 0 };
     const atual = aliquotasAno(a.ano) || padrao;
     const nova: AliquotasAno = { pCBS: a.pCBS != null ? a.pCBS : padrao.pCBS, pIBSUF: a.pIBSUF != null ? a.pIBSUF : padrao.pIBSUF, pIBSMun: a.pIBSMun != null ? a.pIBSMun : padrao.pIBSMun };
-    const oficial = a.pCBS != null || a.pIBSUF != null;
-    if (oficial && (nova.pCBS !== atual.pCBS || nova.pIBSUF !== atual.pIBSUF || nova.pIBSMun !== atual.pIBSMun))
+    const naApi = a.pCBS != null || a.pIBSUF != null;
+    const oficial = naApi || a.ano === 2027; // 2027: CBS fixada por resolução do Senado, IBS pelo art. 344 da LC 214
+    if (naApi && (nova.pCBS !== atual.pCBS || nova.pIBSUF !== atual.pIBSUF || nova.pIBSMun !== atual.pIBSMun))
       mudancas.push(`Alíquotas de ${a.ano}: CBS ${pct(atual.pCBS)} → ${pct(nova.pCBS)}, IBS estadual ${pct(atual.pIBSUF)} → ${pct(nova.pIBSUF)}, IBS municipal ${pct(atual.pIBSMun)} → ${pct(nova.pIBSMun)}`);
-    if (oficial) ALIQ_OFICIAIS.set(a.ano, nova);
+    if (naApi) ALIQ_OFICIAIS.set(a.ano, nova);
     ALIQUOTAS_FONTE[a.ano] = { ...nova, oficial, conferidoEm: a.conferidoEm || null };
     if (a.ano === 2027 && a.pCBS != null) {
-      if (!CBS_2027_OFICIAL || CBS_2027_ESTIMADA !== a.pCBS) mudancas.push(`CBS de 2027 publicada na Calculadora oficial: ${pct(a.pCBS)} (antes: estimativa de ${pct(CBS_2027_ESTIMADA)})`);
+      if (CBS_2027_ESTIMADA !== a.pCBS) mudancas.push(`CBS de 2027 na Calculadora oficial: ${pct(a.pCBS)} — diferente do que o módulo usava (${pct(CBS_2027_ESTIMADA)}, pela resolução do Senado); passou a valer a da Calculadora`);
       CBS_2027_ESTIMADA = a.pCBS; CBS_2027_OFICIAL = true;
     }
   }
