@@ -12961,21 +12961,30 @@ function nfeListarDocumentosQuery(
     condicoes.push(`${competenciaSql("d")} <= ?`);
     params.push(dataAte);
   }
-  if (busca) {
-    const digits = busca.replace(/\D/g, "");
-    const valorNorm = busca.replace(",", ".");
-    const likeTexto = `%${normTxtBusca(busca)}%`;
+  // PADRÃO DE BUSCA DO SISTEMA (2026-12-14): cada PALAVRA digitada precisa casar com algum campo (nome sem
+  // acento/caixa, CNPJ, número da nota, chave, VALOR em qualquer forma digitada ou DATA dd/mm/aaaa) — em qualquer
+  // ordem. Antes a frase inteira era comparada de uma vez ("posto 4231" não achava nada) e o valor era comparado
+  // com o texto cru do banco ("4231,00" não achava R$ 4.231,00, guardado como 4231.0).
+  for (const termo of (busca || "").split(/\s+/).filter((t) => t && !/^r\$$/i.test(t))) {
+    const digits = termo.replace(/\D/g, "");
+    const likeTexto = `%${normTxtBusca(termo)}%`;
     // Monta a busca como OR de vários critérios, escolhendo quais entram conforme o termo digitado.
     const subs: string[] = [`norm_txt(d.emitente_nome) LIKE ?`, `norm_txt(d.destinatario_nome) LIKE ?`];
     const p: any[] = [likeTexto, likeTexto];
-    if (digits) {
+    const data = /^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/.exec(termo);
+    if (data) {
+      // DATA de emissão: dd/mm/aaaa (dia exato) ou dd/mm (qualquer ano).
+      const dd = data[1].padStart(2, "0"), mm = data[2].padStart(2, "0");
+      subs.push(`substr(d.data_emissao,1,10) LIKE ?`);
+      p.push(data[3] ? `${data[3]}-${mm}-${dd}` : `%-${mm}-${dd}`);
+    }
+    if (digits && !data) {
       // CNPJ (por dígitos).
       subs.push(`d.emitente_cnpj LIKE ?`, `d.destinatario_cnpj LIKE ?`);
       p.push(`%${digits}%`, `%${digits}%`);
       // NÚMERO da nota: NFS-e pelo <nNFSe> (dentro do XML); os demais (NF-e, NFC-e, CT-e, NF3-e...) pela
-      // posição 26–34 da chave de 44 dígitos — o leiaute é o mesmo. Antes só valia pra NF-e/NFC-e, e
-      // digitar o número de um CT-e não achava nada.
-      // Casamento EXATO — digitar "40" acha o número 40, não pedaços de chave.
+      // posição 26–34 da chave de 44 dígitos — o leiaute é o mesmo. Casamento EXATO — digitar "40" acha o
+      // número 40, não pedaços de chave.
       subs.push(
         `(d.tipo = 'nfse' AND instr(d.xml,'<nNFSe>') > 0 AND instr(d.xml,'</nNFSe>') > instr(d.xml,'<nNFSe>') AND substr(d.xml, instr(d.xml,'<nNFSe>')+7, instr(d.xml,'</nNFSe>')-instr(d.xml,'<nNFSe>')-7) = ?)`
       );
@@ -12985,9 +12994,13 @@ function nfeListarDocumentosQuery(
       // CHAVE de acesso: só quando o termo é um pedaço de chave de verdade (≥10 dígitos) — senão um
       // número curto ("40") casaria pedaços de várias chaves e "filtraria" tudo.
       if (digits.length >= 10) { subs.push(`d.chave_acesso LIKE ?`); p.push(`%${digits}%`); }
+      // VALOR: 4231 · 4231,00 · 4.231,00 · 4231.00 — compara com o valor em duas casas (4231.00).
+      if (/^[\d.,]+$/.test(termo)) {
+        const valorNorm = /,\d{1,2}$/.test(termo) ? termo.replace(/\./g, "").replace(",", ".") : /^\d{1,3}(\.\d{3})+$/.test(termo) ? termo.replace(/\./g, "") : termo.replace(",", ".");
+        subs.push(`printf('%.2f', COALESCE(d.valor_total,0)) LIKE ?`);
+        p.push(`%${valorNorm}%`);
+      }
     }
-    subs.push(`CAST(d.valor_total AS TEXT) LIKE ?`);
-    p.push(`%${valorNorm}%`);
     condicoes.push(`(${subs.join(" OR ")})`);
     params.push(...p);
   }

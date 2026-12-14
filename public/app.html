@@ -2058,6 +2058,9 @@ function buscaPadraoCasa(indice, consulta){
     return dig.length>=8 && /^[\d.\/-]+$/.test(t) && idx.includes(dig);
   });
 }
+// Atalho do padrão pra filtros em memória: buscaTxt(consulta, campo1, campo2, valorNumero, dataIso…) — todas as
+// palavras da consulta precisam aparecer em algum dos campos (sem diferenciar maiúscula/minúscula nem acento).
+function buscaTxt(consulta, ...campos){ return buscaPadraoCasa(buscaPadraoIndice(...campos), consulta); }
 function buscaPadraoCampoHtml(id, placeholder, valor, estilo){
   return `<div class="field" style="${estilo||'max-width:360px; margin-bottom:10px;'}"><label>Buscar</label><input type="search" id="${id}" placeholder="${esc(placeholder||'Nome, descrição, valor ou data…')}" autocomplete="off" value="${esc(valor||'')}"></div>`;
 }
@@ -3092,11 +3095,11 @@ function renderChatConvLista(){
   if(termo){
     const empresaInfo = new Map(CHAT.conversas.map(c=>[c.empresaId, c]));
     const dmInfo = new Map(CHAT.dms.map(d=>[d.userId, d]));
-    empresas = (CHAT.dirEmpresas||[]).filter(e=>e.nome.toLowerCase().includes(termo)).map(e=>{
+    empresas = (CHAT.dirEmpresas||[]).filter(e=>buscaTxt(termo, e.nome)).map(e=>{
       const info = empresaInfo.get(e.id);
       return { tipo:'empresa', id:e.id, nome:e.nome, naoLidas:info?info.naoLidas:0, ultimaMensagem:info?info.ultimaMensagem:null, ultimaMensagemEm:info?info.ultimaMensagemEm:null, online:info?info.online:false };
     });
-    colegas = (CHAT.dirColegas||[]).filter(c=>c.nome.toLowerCase().includes(termo)).map(c=>{
+    colegas = (CHAT.dirColegas||[]).filter(c=>buscaTxt(termo, c.nome)).map(c=>{
       const info = dmInfo.get(c.id);
       return { tipo:'dm', id:c.id, nome:c.nome, naoLidas:info?info.naoLidas:0, ultimaMensagem:info?info.ultimaMensagem:null, ultimaMensagemEm:info?info.ultimaMensagemEm:null, online:c.online };
     });
@@ -4505,7 +4508,7 @@ function cardDetalheModal(c){
     }catch(e){ if(!importavel && !consultaSefa) filtroEl.remove(); box.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
     function desenhar(tipo, filtro){
       const termo = normalizaTxt(filtro).trim();
-      const items = termo ? todos.filter(i=>normalizaTxt(i.empresaNome).includes(termo)) : todos;
+      const items = termo ? todos.filter(i=>buscaTxt(termo, i.empresaNome)) : todos;
       if(!items.length){ box.innerHTML = '<div class="empty-state">Nenhum resultado com esse filtro.</div>'; return; }
       if(tipo==='certificados_vencer'){
         const hoje = new Date().toISOString();
@@ -5195,7 +5198,7 @@ async function renderEmpresasTab(){
   const tbody = document.getElementById('empresasBody');
   function desenhaLinhas(filtro){
     const termo = normalizaTxt(filtro).trim();
-    const visiveis = termo ? items.filter(e=> normalizaTxt(e.nome).includes(termo) || normalizaTxt(e.codigoDominio).includes(termo) || normalizaTxt(e.cnpj).includes(termo) || (!!termo.replace(/[^0-9]/g,'') && String(e.cnpj||'').replace(/[^0-9]/g,'').includes(termo.replace(/[^0-9]/g,'')))) : items;
+    const visiveis = termo ? items.filter(e=> buscaTxt(termo, e.nome, e.codigoDominio, e.cnpj, String(e.cnpj||'').replace(/[^0-9]/g,''))) : items;
     tbody.innerHTML = visiveis.length ? visiveis.map(e=>`
       <tr data-id="${e.id}" class="${podeEditar?'linha-clicavel':''}" style="${podeEditar?'cursor:pointer;':''}">
         <td>${e.codigoDominio?`<span style="color:var(--ink-soft); font-weight:600; margin-right:8px;">${esc(e.codigoDominio)}</span>`:''}<b>${esc(e.nome)}</b>${empresaMatrizFilialHtml(e.cnpj)}</td>
@@ -5498,7 +5501,7 @@ async function renderEmpresasChecklist(){
     const termo = normalizaTxt(EMP_CHECK_BUSCA).trim();
     const termoNum = termo.replace(/[^0-9]/g,'');
     let lista = itens;
-    if(termo) lista = lista.filter(e=> normalizaTxt(e.nome).includes(termo) || (!!termoNum && String(e.cnpj||'').replace(/[^0-9]/g,'').includes(termoNum)));
+    if(termo) lista = lista.filter(e=> buscaTxt(termo, e.nome, e.cnpj, String(e.cnpj||'').replace(/[^0-9]/g,'')));
     if(EMP_CHECK_FLAG!=='todos'){
       const grupo = EMP_CHECK_GRUPO;
       lista = lista.filter(e=>{ const vals = valoresBoolDoGrupo(e, grupo); if(!vals.length) return true; return EMP_CHECK_FLAG==='nao' ? vals.some(v=>!v) : vals.every(v=>v); });
@@ -5777,7 +5780,7 @@ async function renderEmpresasPendencias(){
     const itens = d.items.filter(i=>{
       const pc = semCert(i), pl = semLic(i).length>0;
       if(f==='cert' ? !pc : f==='lic' ? !pl : !(pc||pl)) return false;
-      return !termo || normalizaTxt(i.nome).includes(termo) || normalizaTxt(i.cnpj||'').includes(termo);
+      return !termo || buscaTxt(termo, i.nome, i.cnpj||'', String(i.cnpj||'').replace(/[^0-9]/g,''));
     });
     document.getElementById('pendBody').innerHTML = itens.length ? itens.map(i=>`
       <tr data-id="${i.id}"><td><b>${esc(i.nome)}</b></td><td>${esc(fmtCnpjCpf(i.cnpj)||'—')}</td>
@@ -6866,7 +6869,7 @@ async function renderModelos(){
     const termo = normalizaTxt(SOLIC_MODELOS_BUSCA).trim();
     const visiveis = !termo ? items : items.filter(t=>{
       const alvo = [t.nome, t.descricao, setorLabel(t), PER[t.periodicidade]||t.periodicidade, ...(t.itens||[]).map(i=>i.label)].join(' ');
-      return normalizaTxt(alvo).includes(termo);
+      return buscaTxt(termo, alvo);
     });
     tbody.innerHTML = visiveis.length? visiveis.map(t=>`
       <tr data-id="${t.id}">
@@ -7005,7 +7008,7 @@ async function renderAtribuicoes(){
     const termo = normalizaTxt(SOLIC_ATRIB_FILTRO.busca).trim();
     const templateId = SOLIC_ATRIB_FILTRO.templateId;
     const visiveis = atribs.filter(a=>
-      (!termo || normalizaTxt(a.empresaNome).includes(termo)) &&
+      (!termo || buscaTxt(termo, a.empresaNome)) &&
       (!templateId || String(a.template_id)===String(templateId))
     );
     atribBody.innerHTML = visiveis.length? visiveis.map(a=>`
@@ -7743,7 +7746,7 @@ async function renderEnvioSolicitacoes(){
   const tbody = document.getElementById('envioSolicBody');
   function desenha(filtro){
     const termo = normalizaTxt(filtro).trim();
-    const visiveis = termo ? items.filter(i=>normalizaTxt(i.empresaNome).includes(termo)) : items;
+    const visiveis = termo ? items.filter(i=>buscaTxt(termo, i.empresaNome)) : items;
     tbody.innerHTML = visiveis.length ? visiveis.map(i=>`
       <tr>
         <td><b>${esc(i.empresaNome)}</b></td>
@@ -7869,7 +7872,7 @@ async function renderEnvioModelos(){
   `;
   const desenhaModelosEnvio = (filtro)=>{
     const termo = normalizaTxt(filtro).trim();
-    let lista = termo ? items.filter(t=>normalizaTxt(t.nome).includes(termo) || normalizaTxt((SETORES_EMPRESA_UI.find(x=>x.chave===t.setor)||{}).label||'').includes(termo)) : items;
+    let lista = termo ? items.filter(t=>buscaTxt(termo, t.nome, (SETORES_EMPRESA_UI.find(x=>x.chave===t.setor)||{}).label||'')) : items;
     lista = [...lista].sort((a,b)=>(b.pendenteRevisao?1:0)-(a.pendenteRevisao?1:0));
     document.getElementById('envioModelosBody').innerHTML = lista.length ? lista.map(t=>`
     <tr data-id="${t.id}">
@@ -8017,7 +8020,7 @@ async function renderEnvioAtribuicoes(){
     modeloIds = modeloIds || [];
     const termo = normalizaTxt(filtro).trim();
     const visiveis = atribs.filter(a=>
-      (!termo || normalizaTxt(a.empresaNome).includes(termo)) &&
+      (!termo || buscaTxt(termo, a.empresaNome)) &&
       (!modeloIds.length || modeloIds.includes(String(a.template_id)))
     );
     envioAtribBody.innerHTML = visiveis.length? visiveis.map(a=>`
@@ -8080,7 +8083,7 @@ async function renderEnvioAtribuicoes(){
   mBtn.addEventListener('click', ()=>{ const abrir = mPanel.style.display==='none'; mPanel.style.display = abrir?'block':'none'; if(abrir){ document.addEventListener('click', onDocClickModelo, true); setTimeout(()=>document.getElementById('envioModeloBusca').focus(),0); } });
   const aplicarModelos = ()=>{ ENVIO_ATRIB_FILTRO.modeloIds = [...document.querySelectorAll('.envioModeloChk:checked')].map(c=>c.value); mRotulo.textContent = rotuloModelos(); atualizaFiltroEnvio(); };
   document.querySelectorAll('.envioModeloChk').forEach(c=>c.addEventListener('change', aplicarModelos));
-  document.getElementById('envioModeloBusca').addEventListener('input', (ev)=>{ const t=normalizaTxt(ev.target.value).trim(); document.querySelectorAll('.envioModeloLinha').forEach(l=>{ l.style.display = (!t || l.dataset.nome.includes(t))?'':'none'; }); });
+  document.getElementById('envioModeloBusca').addEventListener('input', (ev)=>{ const t=normalizaTxt(ev.target.value).trim(); document.querySelectorAll('.envioModeloLinha').forEach(l=>{ l.style.display = buscaPadraoCasa(l.dataset.nome, t)?'':'none'; }); });
   document.getElementById('envioModeloLimpar').addEventListener('click', ()=>{ document.querySelectorAll('.envioModeloChk:checked').forEach(c=>c.checked=false); aplicarModelos(); });
   document.getElementById('envioModeloFechar').addEventListener('click', fecharModeloPanel);
   if(podePostar) document.getElementById('btnNovaEnvioAtrib').addEventListener('click', ()=>novaEnvioAtribModal(empresas, templates));
@@ -8561,7 +8564,7 @@ function periodoEnvioDaVez(ano, mes, grade){
 // por padrão) sem precisar buscar de novo no servidor a cada letra digitada.
 let DR_GRADES = {};
 function drDocumentoBate(termo, d, p, periodicidade){
-  return normalizaTxt(d.fileName).includes(termo) || normalizaTxt(rotuloPeriodoEnvio(p, periodicidade)).includes(termo);
+  return buscaTxt(termo, d.fileName, rotuloPeriodoEnvio(p, periodicidade));
 }
 function drFiltrar(items){
   const termo = normalizaTxt(document.getElementById('drBusca')?.value.trim() || '');
@@ -8572,7 +8575,7 @@ function drFiltrar(items){
     const hint = row.querySelector('.doc-inline-busca-hint');
     if(hint) hint.remove();
     if(!termo){ row.classList.remove('hidden'); return; }
-    const bateNome = normalizaTxt(a.templateNome).includes(termo);
+    const bateNome = buscaTxt(termo, a.templateNome);
     const grade = DR_GRADES[id] || [];
     let achadoFora = null;
     for(const p of grade){
@@ -9129,7 +9132,7 @@ async function renderNfseEmpresas(){
   const tbody = document.getElementById('nfseEmpBody');
   function desenha(filtro){
     const termo = normalizaTxt(filtro).trim();
-    const visiveis = termo? items.filter(e=>normalizaTxt(e.nome).includes(termo)) : items;
+    const visiveis = termo? items.filter(e=>buscaTxt(termo, e.nome)) : items;
     tbody.innerHTML = visiveis.length? visiveis.map(e=>`
       <tr data-id="${e.id}">
         <td><b>${esc(e.nome)}</b></td>
@@ -9548,7 +9551,7 @@ async function renderNfseModelos(){
   if(podePostar) document.getElementById('btnNovoNfseModelo').addEventListener('click', ()=>nfseModeloModal());
   document.getElementById('nfseModelosBusca').addEventListener('input', e=>{
     const q = e.target.value.trim().toLowerCase();
-    desenhar(!q ? items : items.filter(m=>m.nome.toLowerCase().includes(q) || String(m.codigoTributacaoNacional||'').toLowerCase().includes(q)));
+    desenhar(!q ? items : items.filter(m=>buscaTxt(q, m.nome, String(m.codigoTributacaoNacional||''))));
   });
 }
 async function nfseModeloModal(m, opts){
@@ -9843,7 +9846,7 @@ async function renderNfseNotasLista(){
   const tbody = document.getElementById('nfseNotasEmpBody');
   function desenha(filtro){
     const termo = normalizaTxt(filtro).trim();
-    const visiveis = termo? linhas.filter(l=>normalizaTxt(l.nome).includes(termo)) : linhas;
+    const visiveis = termo? linhas.filter(l=>buscaTxt(termo, l.nome)) : linhas;
     tbody.innerHTML = visiveis.length? visiveis.map(l=>`
       <tr class="nfseEmpresaRow" data-id="${l.id}" style="cursor:pointer;">
         <td><b>${esc(l.nome)}</b></td>
@@ -9912,7 +9915,7 @@ async function renderNfseNotasDetalhe(empresaId){
   function itensFiltrados(){
     const termo = normalizaTxt(NFSE_NOTAS_FILTRO.busca||'');
     if(!termo) return items;
-    return items.filter(n=>normalizaTxt([n.numeroNfse,n.tomadorNome,n.modeloNome,n.descricaoServico].filter(Boolean).join(' ')).includes(termo));
+    return items.filter(n=>buscaTxt(termo, n.numeroNfse, n.tomadorNome, n.modeloNome, n.descricaoServico, n.valorServico!=null ? Number(n.valorServico) : null, n.status, n.criadoEm ? String(n.criadoEm).slice(0,10) : ''));
   }
   function tabelaHtml(lista){
     return `
@@ -11441,7 +11444,7 @@ async function pageOpenFinance(){
     const podeEd = STATE.user.perfil==='Administrador' || can('open_finance','editar');
     const render = (filtro)=>{
       const f = (filtro||'').toLowerCase();
-      const lista = OF_PLANO.filter(c=> !f || (c.codigo+' '+(c.descricao||'')).toLowerCase().includes(f));
+      const lista = OF_PLANO.filter(c=> !f || buscaTxt(f, (c.codigo+' '+(c.descricao||''))));
       return `<div style="overflow:auto; max-height:440px;"><table class="data-table"><thead><tr><th>Código</th><th>Descrição</th></tr></thead><tbody>
         ${lista.length? lista.map(c=>`<tr><td style="white-space:nowrap; font-variant-numeric:tabular-nums;">${esc(c.codigo)}</td><td>${esc(c.descricao||'')}</td></tr>`).join('') : `<tr><td colspan="2"><div class="empty-state">${OF_PLANO.length?'Nada encontrado.':'Nenhuma conta importada ainda.'}</div></td></tr>`}
       </tbody></table></div>`;
@@ -11934,7 +11937,7 @@ function radNotasModal(titulo, explicacao, notas, colunas){
   let busca = '';
   const linhas = ()=>{
     const t = normalizaTxt(busca);
-    const vis = lista.filter(n=>!t || normalizaTxt(`${n.nome} ${n.cnpj} ${n.numero}`).includes(t));
+    const vis = lista.filter(n=>!t || buscaTxt(t, `${n.nome} ${n.cnpj} ${n.numero}`));
     return vis.length ? vis.map(n=>`<tr>
       <td style="white-space:nowrap;"><b>${esc(n.numero)}</b>${n.serie?'/'+esc(n.serie):''}${!cliente && n.docId?` <a href="/api/nfe/documentos/${n.docId}/pdf" target="_blank" rel="noopener noreferrer" title="Abrir a nota (PDF)">📄</a>`:''}<div class="rt-mut" style="font-size:11px;">${fmtDateIso(String(n.dhEmi).slice(0,10))}</div></td>
       <td>${esc(n.nome||'')}<div class="rt-mut" style="font-size:11px;">${esc(fmtCnpjCpf(n.cnpj||''))}${n.regimeLabel?' · '+esc(n.regimeLabel):''}</div>${(n.achados||[]).length?`<div style="font-size:11px; color:#a5730a;">⚠ ${n.achados.map(esc).join(' · ')}</div>`:''}</td>
@@ -12541,7 +12544,7 @@ async function balFinAbrir(){
 function balFinSalvasLista(busca){
   const box = document.getElementById('bfSalvasLista'); if(!box) return;
   const q = normalizaTxt(busca||'');
-  const lista = BAL_FIN_SALVAS.filter(a=>!q || normalizaTxt(a.empresaNome+' '+a.rotulo).includes(q));
+  const lista = BAL_FIN_SALVAS.filter(a=>!q || buscaTxt(q, a.empresaNome+' '+a.rotulo));
   box.innerHTML = lista.length ? `<table class="data-table" style="font-size:12.5px; margin:0;"><thead><tr><th>Análise</th><th>Empresa</th><th>Situação</th><th>Atualizada em</th><th></th></tr></thead><tbody>
     ${lista.map(a=>`<tr style="cursor:pointer;" onclick="balFinAbrirSalva(${a.id})">
       <td class="cd-nw"><b>${esc(a.rotulo)}</b>${a.temRazao?'':' <span class="tag muted" style="font-size:10px;">sem razão</span>'}</td>
@@ -12627,7 +12630,7 @@ function balFinAlternar(k){ if(!BAL_FIN) return; BAL_FIN.abertos.has(k) ? BAL_FI
 function balFinItens(){
   const r = BAL_FIN.r, f = BAL_FIN.filtro, q = normalizaTxt(BAL_FIN.busca||'');
   return r.itens.map((i,k)=>({i,k})).filter(({i})=>(f==='todos' || (f==='conferir' ? i.situacao!=='ok' : i.situacao===f))
-    && (!q || normalizaTxt([i.nome, i.conta?i.conta.codigo:'', ...(i.planilha?i.planilha.nomes:[])].join(' ')).includes(q)));
+    && (!q || buscaTxt(q, [i.nome, i.conta?i.conta.codigo:'', ...(i.planilha?i.planilha.nomes:[])].join(' '))));
 }
 function balFinDetalhe(i){
   const p = i.planilha, z = i.razao;
@@ -12985,7 +12988,7 @@ function rtNcmHtml(ncms){
 function rtAchadosFiltrados(d){
   const t = normalizaTxt(RT_BUSCA_ACH);
   return d.achados.filter(a=>(!RT_FILTRO_SEV || a.severidade===RT_FILTRO_SEV) && (!RT_FILTRO_REGRA || a.regra===RT_FILTRO_REGRA)
-    && (!t || normalizaTxt(`${a.fornecedor} ${a.cnpj} ${a.numero} ${a.detalhe} ${a.evidencia}`).includes(t)));
+    && (!t || buscaTxt(t, `${a.fornecedor} ${a.cnpj} ${a.numero} ${a.detalhe} ${a.evidencia}`)));
 }
 function rtAchadoHtml(a, comFornecedor){
   const s = RT_SEV[a.severidade];
@@ -13036,7 +13039,7 @@ function rtEmailsFornecedoresModal(d, abaInicial){
     const todos = rtFornecedoresNotificaveis(d);
     const sem = ordenar(todos.filter(f=>!(f.emailsNotificacao||[]).length)), com = ordenar(todos.filter(f=>(f.emailsNotificacao||[]).length));
     const termo = normalizaTxt(busca);
-    const lista = (aba==='sem'?sem:com).filter(f=>!termo || normalizaTxt(f.nome+' '+f.cnpj).includes(termo));
+    const lista = (aba==='sem'?sem:com).filter(f=>!termo || buscaTxt(termo, f.nome+' '+f.cnpj));
     openModal(`
       <h3>E-mails dos fornecedores para a notificação</h3>
       <p style="font-size:12.5px; color:var(--ink-soft); margin:-4px 0 10px; text-align:justify;">O e-mail fica amarrado ao CNPJ do fornecedor. Com o envio automático ligado, cada NF-e nova dele com inconsistência é enviada para estes endereços (até 5, separados por vírgula). Fornecedores do período ${esc(fmtDateIso(d.periodo.de))} a ${esc(fmtDateIso(d.periodo.ate))}.</p>
@@ -13152,7 +13155,7 @@ function rtLigarPainel(painel, d, urlPdf){
     rtBaixar(urlPdf.replace('/auditoria/pdf','/auditoria/fornecedores-pdf')+'&cnpjs='+encodeURIComponent(cnpjs.join(',')), nome, btnRelForn, 'Gerando relatório…').then(atualizarBtnRel);
   });
   // ---- Mapa de NCM: filtro por situação + busca; as exportações respeitam o filtro ----
-  const ncmFiltrados = ()=>{ const t = normalizaTxt(RT_NCM_BUSCA); return d.ncms.filter(n=>(!RT_NCM_ST.size || RT_NCM_ST.has(n.status)) && (!t || normalizaTxt(`${n.ncm} ${n.descricao} ${n.descricaoOficial||''} ${n.cClassTribs.join(' ')}`).includes(t))); };
+  const ncmFiltrados = ()=>{ const t = normalizaTxt(RT_NCM_BUSCA); return d.ncms.filter(n=>(!RT_NCM_ST.size || RT_NCM_ST.has(n.status)) && (!t || buscaTxt(t, `${n.ncm} ${n.descricao} ${n.descricaoOficial||''} ${n.cClassTribs.join(' ')}`))); };
   const renderNcm = ()=>{
     const cont = {}; d.ncms.forEach(n=>{ cont[n.status] = (cont[n.status]||0)+1; });
     document.getElementById('rtNcmChips').innerHTML = `<button class="rt-fchip ${RT_NCM_ST.size?'':'on'}" data-st="">Todas <b>${d.ncms.length}</b></button>` +
@@ -14905,7 +14908,7 @@ async function pageIntegraContador(deepLinkEmpresaId){
       // Busca por TIPO (texto) ou por COMPETÊNCIA/NÚMERO (dígitos). A competência casa tanto "07/2026"
       // quanto "072026", "202607", só "07" ou só "2026" (compara nas duas formas AAAAMM e MMAAAA).
       function casaDoc(d){
-        if(normalizaTxt(IC_TIPO_LABEL[d.tipo]||d.tipo).includes(termo)) return true;
+        if(buscaTxt(termo, IC_TIPO_LABEL[d.tipo]||d.tipo)) return true;
         if(termoDig){
           const perRaw = String(d.periodoApuracao||''); const perDig = perRaw.replace(/\D/g,'');
           const perMMAAAA = /^\d{6}$/.test(perRaw) ? perRaw.slice(4,6)+perRaw.slice(0,4) : perDig;
@@ -16640,7 +16643,7 @@ async function finRenderConciliacao(basePath, containerId){
     // Filtro por período (DE/ATÉ) na data da transação do extrato — pra ver só um mês específico.
     const noPeriodo = t=>{ const d=(t.data||'').slice(0,10); if(FIN_CONCIL_DE && d<FIN_CONCIL_DE) return false; if(FIN_CONCIL_ATE && d>FIN_CONCIL_ATE) return false; return true; };
     let visiveis = itemsCarregados.filter(noPeriodo);
-    if(bq) visiveis = visiveis.filter(t=>[t.descricao, fmtDateIso(t.data), t.data, fmtMoney(t.valor), String(t.valor)].filter(Boolean).some(v=>String(v).toLowerCase().includes(bq)));
+    if(bq) visiveis = visiveis.filter(t=>buscaTxt(bq, t.descricao, t.data ? String(t.data).slice(0,10) : '', t.valor!=null ? Number(t.valor) : null));
     const temFiltro = bq || FIN_CONCIL_DE || FIN_CONCIL_ATE;
     if(!visiveis.length){ body.innerHTML = `<div class="empty-state">${temFiltro?'Nenhum resultado pra esse filtro.':'Nada por aqui.'}</div>`; return; }
     body.innerHTML = visiveis.map(finOfxCartaoHtml).join('');
@@ -17162,15 +17165,9 @@ async function finMarcarRecebidoModal(basePath, item, recarregar){
 function finFiltrarBusca(items, busca){
   const bq = (busca||'').trim().toLowerCase();
   if(!bq) return items;
-  // também casa por VALOR (ex.: "30" acha R$ 30,00) — compara com o valor cru e com a versão em
-  // vírgula (padrão BR), assim tanto "30" quanto "30,00"/"1530" funcionam.
-  const bqNum = bq.replace(',', '.');
-  return items.filter(i=>{
-    const textos = [i.clienteNome, i.fornecedor, i.descricao, finNumeroNf(i), i.tipoDocumentoNome, i.naturezaNome].filter(Boolean);
-    if(textos.some(v=>String(v).toLowerCase().includes(bq))) return true;
-    const vals = [i.valor, i.valorPago, i.saldo].filter(v=>v!=null);
-    return vals.some(v=>{ const s=String(v); return s.includes(bqNum) || s.replace('.',',').includes(bq); });
-  });
+  // Padrão de busca do sistema: nome, descrição, nº da nota, natureza, VALOR (30 · 30,00 · 1.530,00) e DATA.
+  return items.filter(i=>buscaTxt(bq, i.clienteNome, i.fornecedor, i.descricao, finNumeroNf(i), i.tipoDocumentoNome, i.naturezaNome, i.status,
+    i.vencimento ? String(i.vencimento).slice(0,10) : '', ...[i.valor, i.valorPago, i.saldo].filter(v=>v!=null).map(Number)));
 }
 async function finRenderReceber(basePath, containerId, filtro, podePostar, podeEditar){
   const { dataDe, dataAte } = filtro;
@@ -17930,9 +17927,7 @@ async function finRenderCadastros(basePath, containerId, podeEditar){
     const lista = todos.filter(c=>{
       if(FIN_CAD_FILTRO.tipo && !(c.tipo||'').split(',').includes(FIN_CAD_FILTRO.tipo)) return false;
       if(!bq) return true;
-      const nomeOk = (c.nome||'').toLowerCase().includes(bq);
-      const docOk = bqDigitos && (c.documento||'').includes(bqDigitos);
-      return nomeOk || docOk;
+      return buscaTxt(bq, c.nome, c.documento, fmtCnpjCpf(c.documento||''));
     });
     tbody.innerHTML = lista.length? lista.map(c=>`
       <tr>
@@ -17983,7 +17978,7 @@ async function finRenderNaturezas(basePath, containerId, podeEditar){
   function pintar(){
     const cont = document.getElementById('naturezaChips');
     const termo = normalizaTxt((document.getElementById('naturezaBusca')||{}).value||'').trim();
-    const visiveis = termo ? naturezas.filter(n=>normalizaTxt(n.nome).includes(termo)) : naturezas;
+    const visiveis = termo ? naturezas.filter(n=>buscaTxt(termo, n.nome)) : naturezas;
     cont.innerHTML = naturezas.length && !visiveis.length ? `<span style="font-size:12px; color:var(--ink-soft);">Nenhuma natureza com esse nome.</span>` : naturezas.length? visiveis.map(n=>`
       <span class="tag muted" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:4px 8px;">${podeEditar?`<span data-natureza-editar="${n.id}" title="Editar o nome" style="cursor:pointer;">${esc(n.nome)} ✎</span>`:esc(n.nome)}${podeEditar?`<button type="button" data-natureza="${n.id}" title="Remover" style="border:0; background:none; cursor:pointer; color:var(--ink-soft); font-size:14px; line-height:1; padding:0;">×</button>`:''}</span>
     `).join('') : `<span style="font-size:12px; color:var(--ink-soft);">Nenhuma natureza cadastrada.</span>`;
@@ -18528,7 +18523,7 @@ async function renderHonorarios(){
   const linhas = [...items.map(h=>({...h, nome:h.empresaNome})), ...semHonorario.map(e=>({empresa_id:e.id, nome:e.nome, valor:0, dia_vencimento:10, ativo:0, observacao:''}))];
   // Texto pesquisável de cada linha: nome, valor (com e sem formatação), dia e situação — sem diferenciar
   // maiúsculas, minúsculas e acentos.
-  const chaveBusca = h => normalizaTxt(`${h.nome} ${fmtMoney(h.valor)} ${Number(h.valor||0).toFixed(2).replace('.',',')} dia ${h.dia_vencimento} ${h.ativo?'ativo':'sem cobranca'}${h.vinculoNfse?' nfs-e automatica':''}${h.inadimplente?' inadimplente':''}`);
+  const chaveBusca = h => buscaPadraoIndice(h.nome, Number(h.valor||0), `dia ${h.dia_vencimento}`, h.ativo?'ativo':'sem cobrança', h.vinculoNfse?'nfs-e automática':'', h.inadimplente?'inadimplente':'');
   document.getElementById('honBody').innerHTML = linhas.length? linhas.map(h=>`
     <tr data-empresa="${h.empresa_id}" data-busca="${esc(chaveBusca(h))}">
       <td>${esc(h.nome)}${h.vinculoNfse?' <span class="tag muted" style="font-size:10px;" title="Mesmo valor do serviço de honorários contábeis da emissão automática da NFS-e — mudou aqui, muda lá (e vice-versa)">🔗 NFS-e automática</span>':''}</td>
@@ -18545,7 +18540,7 @@ async function renderHonorarios(){
     let visiveis = 0;
     document.querySelectorAll('#honBody tr[data-empresa]').forEach(tr=>{
       const h = linhas.find(x=>x.empresa_id===Number(tr.dataset.empresa));
-      const ok = termos.every(t=>tr.dataset.busca.includes(t)) && (!inad || (inad==='sim') === !!(h && h.inadimplente));
+      const ok = buscaPadraoCasa(tr.dataset.busca, document.getElementById('honBusca').value) && (!inad || (inad==='sim') === !!(h && h.inadimplente));
       tr.style.display = ok ? '' : 'none'; if(ok) visiveis++;
     });
     document.getElementById('honContagem').textContent = linhas.length ? (termos.length || inad ? `${visiveis} de ${linhas.length} empresa(s)` : `${linhas.length} empresa(s)`) : '';
@@ -19199,7 +19194,7 @@ async function renderAsaasPagamentos(){
   filtroSel.addEventListener('change', ()=>{ PG_FILTRO = filtroSel.value; desenhar(); });
   const todos = document.getElementById('pgTodos');
   if(todos) todos.addEventListener('change', ()=>{ document.querySelectorAll('.pgChk').forEach(c=>{ c.checked = todos.checked; }); atualizarBotao(); });
-  document.getElementById('pgFavBusca').addEventListener('input', ev=>{ const q = normalizaTxt(ev.target.value); document.querySelectorAll('#pgFavBody tr[data-busca]').forEach(tr=>{ tr.style.display = !q || tr.dataset.busca.includes(q) ? '' : 'none'; }); });
+  document.getElementById('pgFavBusca').addEventListener('input', ev=>{ const q = normalizaTxt(ev.target.value); document.querySelectorAll('#pgFavBody tr[data-busca]').forEach(tr=>{ tr.style.display = buscaPadraoCasa(tr.dataset.busca, q) ? '' : 'none'; }); });
   document.getElementById('pgAtualizar').addEventListener('click', async ev=>{ const b = ev.currentTarget; b.disabled = true; try{ await api('/financeiro/asaas-pagamentos/atualizar', { method:'POST' }); recarregar(); }catch(e){ toast(e.message,'err'); b.disabled = false; } });
   if(podeEditar){
     document.getElementById('pgFavNovo').addEventListener('click', ()=>pgFavorecidoModal(null, recarregar));
@@ -20949,7 +20944,7 @@ function setupMultiSelectServicos(wrap, catalogo, hidden){
   }
   function renderOpts(){
     const f = (busca.value||'').toLowerCase();
-    const lista = catalogo.filter(sv=>!f || sv.nome.toLowerCase().includes(f));
+    const lista = catalogo.filter(sv=>!f || buscaTxt(f, sv.nome));
     optsEl.innerHTML = lista.length ? lista.map(sv=>`<label class="msel-opt"><input type="checkbox" class="msel-chk" value="${esc(sv.nome)}" ${sel.has(sv.nome)?'checked':''}> <span>${esc(sv.nome)}</span></label>`).join('') : '<div class="combo-empty">Nada encontrado.</div>';
     optsEl.querySelectorAll('.msel-chk').forEach(chk=>chk.addEventListener('change', ()=>{
       if(chk.checked){ if(!sel.has(chk.value)) sel.set(chk.value, ''); }
@@ -21793,7 +21788,7 @@ async function renderContratosModelos(){
     const termo = normalizaTxt(e.target.value).trim();
     let visiveis = 0;
     box.querySelectorAll('.ctmLinha').forEach(tr=>{
-      const ok = !termo || normalizaTxt(tr.dataset.busca||'').includes(termo);
+      const ok = buscaPadraoCasa(normalizaTxt(tr.dataset.busca||''), termo);
       tr.style.display = ok ? '' : 'none';
       if(ok) visiveis++;
     });
@@ -22191,7 +22186,7 @@ function renderRelRetencoes(box, empresas){
           <thead><tr><th>Data Emissão</th><th>Número</th><th>Emitente</th><th>CNPJ</th><th>Valor Bruto</th><th>INSS</th><th>IRRF</th><th>PIS</th><th>COFINS</th><th>CSLL</th><th>ISS</th><th></th></tr></thead>
           <tbody>
             ${itens.map(it=>{
-              const chave = `${(it.emitenteNome||'').toLowerCase()} ${String(it.emitenteCnpj||'').replace(/\D/g,'')} ${[it.valorServico,it.inss,it.irrf,it.pis,it.cofins,it.csll,it.iss].map(v=>fmtMoney(v)).join(' ').toLowerCase()}`;
+              const chave = buscaPadraoIndice(it.emitenteNome, fmtCnpjCpf(it.emitenteCnpj||''), String(it.emitenteCnpj||'').replace(/\D/g,''), ...[it.valorServico,it.inss,it.irrf,it.pis,it.cofins,it.csll,it.iss].map(v=>Number(v)||0));
               return `<tr class="relRetDetRow" data-busca="${esc(chave)}" data-v="${it.valorServico||0}" data-inss="${it.inss||0}" data-irrf="${it.irrf||0}" data-pis="${it.pis||0}" data-cofins="${it.cofins||0}" data-csll="${it.csll||0}" data-iss="${it.iss||0}"><td>${fmtDate(it.dataEmissao)}</td><td>${esc(it.numeroNfse||'-')}</td><td>${esc(it.emitenteNome||'-')}</td><td>${esc(it.emitenteCnpj||'-')}</td><td>${fmtMoney(it.valorServico)}</td><td>${fmtMoney(it.inss)}</td><td>${fmtMoney(it.irrf)}</td><td>${fmtMoney(it.pis)}</td><td>${fmtMoney(it.cofins)}</td><td>${fmtMoney(it.csll)}</td><td>${fmtMoney(it.iss)}</td><td><a class="btn small" href="/api/nfe/documentos/${it.docId}/pdf" target="_blank" rel="noopener">Ver PDF</a></td></tr>`;
             }).join('')}
             <tr id="relRetTotalRow" style="font-weight:700; background:var(--paper);"><td colspan="4">TOTAL</td><td id="relRetTotV">${fmtMoney(somas.valorServico)}</td><td id="relRetTotInss">${fmtMoney(somas.inss)}</td><td id="relRetTotIrrf">${fmtMoney(somas.irrf)}</td><td id="relRetTotPis">${fmtMoney(somas.pis)}</td><td id="relRetTotCofins">${fmtMoney(somas.cofins)}</td><td id="relRetTotCsll">${fmtMoney(somas.csll)}</td><td id="relRetTotIss">${fmtMoney(somas.iss)}</td><td></td></tr>
@@ -22210,7 +22205,7 @@ function renderRelRetencoes(box, empresas){
         let n=0; const s={v:0,inss:0,irrf:0,pis:0,cofins:0,csll:0,iss:0};
         rowsDet.forEach(tr=>{
           const txt = tr.dataset.busca||'';
-          const vis = !q || txt.includes(q) || (qDig.length>=2 && txt.includes(qDig));
+          const vis = buscaPadraoCasa(txt, q) || (qDig.length>=2 && /^[\d.,\/-]+$/.test(q) && txt.includes(qDig));
           tr.style.display = vis?'':'none';
           if(vis){ n++; s.v+=+tr.dataset.v; s.inss+=+tr.dataset.inss; s.irrf+=+tr.dataset.irrf; s.pis+=+tr.dataset.pis; s.cofins+=+tr.dataset.cofins; s.csll+=+tr.dataset.csll; s.iss+=+tr.dataset.iss; }
         });
@@ -22258,7 +22253,7 @@ function renderRelRetencoes(box, empresas){
             ${items.map(it=>{
               const emp = empresas.find(e=>e.id===it.empresaId);
               const cnpjDig = String(emp&&emp.cnpj||'').replace(/\D/g,'');
-              const chave = `${(it.empresaNome||'').toLowerCase()} ${cnpjDig} ${[it.somas.valorServico,it.somas.inss,it.somas.irrf,it.somas.pis,it.somas.cofins,it.somas.csll,it.somas.iss,it.somas.totalGeral].map(v=>fmtMoney(v)).join(' ').toLowerCase()}`;
+              const chave = buscaPadraoIndice(it.empresaNome, cnpjDig, fmtCnpjCpf(cnpjDig), ...[it.somas.valorServico,it.somas.inss,it.somas.irrf,it.somas.pis,it.somas.cofins,it.somas.csll,it.somas.iss,it.somas.totalGeral].map(v=>Number(v)||0));
               return `<tr class="nfeEmpresaRow relRetGradeRow" data-id="${it.empresaId}" data-busca="${esc(chave)}" style="cursor:pointer;">
               <td>${esc(it.empresaNome)}</td>
               <td>${cnpjDig?esc(fmtCnpjCpf(cnpjDig)):'—'}</td>
@@ -22287,7 +22282,7 @@ function renderRelRetencoes(box, empresas){
         let n=0;
         rowsGrade.forEach(tr=>{
           const txt = tr.dataset.busca||'';
-          const vis = !q || txt.includes(q) || (qDig.length>=2 && txt.includes(qDig));
+          const vis = buscaPadraoCasa(txt, q) || (qDig.length>=2 && /^[\d.,\/-]+$/.test(q) && txt.includes(qDig));
           tr.style.display = vis?'':'none';
           if(vis) n++;
         });
@@ -22918,7 +22913,7 @@ async function crmCarregarLista(){
   if(CRM.departamentoAtivo!=='todas') qs += `&departamentoId=${CRM.departamentoAtivo}`;
   let items;
   try{ ({ items } = await api('/crm/conversas'+qs)); }catch(e){ return; }
-  if(busca) items = items.filter(c=>normalizaTxt(c.contatoNome||'').includes(busca) || normalizaTxt(c.empresaNome||'').includes(busca) || c.telefone.includes(busca));
+  if(busca) items = items.filter(c=>buscaTxt(busca, c.contatoNome||'', c.empresaNome||'', c.telefone||''));
   box.innerHTML = items.length ? items.map(c=>`
     <div class="crm-conv-row" data-id="${c.id}" style="padding:10px; border-bottom:1px solid var(--rule); cursor:pointer; ${CRM.conversaAtiva===c.id?'background:var(--paper);':''} ${c.naoLida?'font-weight:600;':''}">
       <div class="row" style="justify-content:space-between; align-items:center; gap:6px;">
@@ -23903,7 +23898,7 @@ async function atdRapidasModal(S){
   let filtro = '';
   const render = ()=>{
     const f = filtro.toLowerCase();
-    const vis = lista.filter(r=>!f || (r.title+' '+r.body+' '+(r.shortcut||'')).toLowerCase().includes(f));
+    const vis = lista.filter(r=>!f || buscaTxt(f, (r.title+' '+r.body+' '+(r.shortcut||''))));
     document.getElementById('atdRapLista').innerHTML = vis.length ? vis.map(r=>`
       <div class="dprh-conv" data-id="${esc(r.id)}" style="align-items:flex-start;">
         <div style="flex:1; min-width:0;">
@@ -25513,7 +25508,7 @@ async function entradasSaidasMontar(box){
   function desenhaLista(){
     if(!listaEl) return;
     const termo = normalizaTxt(ES_BUSCA).trim();
-    const vis = empresas.filter(e=>!termo || normalizaTxt(e.nome).includes(termo));
+    const vis = empresas.filter(e=>!termo || buscaTxt(termo, e.nome));
     listaEl.innerHTML = vis.length? vis.map(e=>`<tr class="linha-clicavel" data-emp="${e.empresaId}" style="cursor:pointer; ${String(e.empresaId)===String(ES_SEL)?'background:var(--accent-pale);':''}"><td style="font-size:12px;">${esc(e.nome)}</td><td style="text-align:right;">${e.meses.length}</td></tr>`).join('') : `<tr><td colspan="2" style="color:var(--ink-soft); padding:12px; font-size:12px;">Nenhuma empresa.</td></tr>`;
     listaEl.querySelectorAll('[data-emp]').forEach(tr=>tr.addEventListener('click', ()=>{ ES_SEL=tr.dataset.emp; desenhaLista(); desenhaDetalhe(); }));
   }
@@ -25709,7 +25704,7 @@ async function pageUsuarios(){
   const usersBody = document.getElementById('usersBody');
   function desenhaUsuarios(filtro){
     const termo = normalizaTxt(filtro).trim();
-    const visiveis = termo ? items.filter(u=> normalizaTxt(u.nome).includes(termo) || normalizaTxt(u.email).includes(termo) || normalizaTxt(u.empresaNome||'').includes(termo)) : items;
+    const visiveis = termo ? items.filter(u=> buscaTxt(termo, u.nome, u.email, u.empresaNome||'')) : items;
     usersBody.innerHTML = visiveis.length ? visiveis.map(u=>`
       <tr data-id="${u.id}" style="cursor:pointer;" title="Clique pra editar">
         <td><span class="chat-conv-dot ${u.online?'online':''}" title="${u.online?'Logado agora':'Offline'}" style="display:inline-block; margin-right:6px;"></span>${esc(u.nome)}</td>
@@ -26598,7 +26593,7 @@ function renderContratosModulos(){
     if(MCT.modulo && (mctTipoBase(i)+':'+i.moduloChave)!==MCT.modulo) return false;
     if(MCT.situacao==='pagantes'){ if(i.situacao!=='ativo') return false; }
     else if(MCT.situacao && i.situacao!==MCT.situacao) return false;
-    if(termo && !normalizaTxt(i.clienteNome+' '+i.escritorioNome).includes(termo)) return false;
+    if(termo && !buscaTxt(termo, i.clienteNome+' '+i.escritorioNome)) return false;
     return true;
   });
   // Indicadores sempre sobre o conjunto filtrado — assim dá pra ver a receita de um módulo/escritório específico.
@@ -27140,7 +27135,7 @@ async function renderCfgEnvioDocs(box){
   const filtroTipos = document.getElementById('cenvTipoFiltro');
   if(filtroTipos) filtroTipos.addEventListener('input', ()=>{
     const termo = normalizaTxt(filtroTipos.value);
-    document.querySelectorAll('#cenvTiposBody tr[data-tid]').forEach(tr=>{ tr.style.display = (!termo || (tr.dataset.busca||'').includes(termo)) ? '' : 'none'; });
+    document.querySelectorAll('#cenvTiposBody tr[data-tid]').forEach(tr=>{ tr.style.display = buscaPadraoCasa(tr.dataset.busca||'', termo) ? '' : 'none'; });
   });
   const tc = document.getElementById('cenvTrocarChave'); if(tc) tc.addEventListener('click', ()=>document.getElementById('cenvChaveBox').classList.remove('hidden'));
   const rc = document.getElementById('cenvRemoverChave'); if(rc) rc.addEventListener('click', async ()=>{ if(!confirmar('Desconectar do Google Drive? O site para de ler as pastas (o que já foi lido continua guardado).')) return; await api('/central-envio/config',{method:'DELETE'}); recarregar(); });
@@ -27546,7 +27541,7 @@ async function renderCfgSenhas(box){
   const busca = document.getElementById('cofreBusca');
   busca.addEventListener('input', ()=>{
     const termo = normalizaTxt(busca.value);
-    box.querySelectorAll('#cofreBody tr[data-cid]').forEach(tr=>{ tr.style.display = (!termo || (tr.dataset.busca||'').includes(termo)) ? '' : 'none'; });
+    box.querySelectorAll('#cofreBody tr[data-cid]').forEach(tr=>{ tr.style.display = buscaPadraoCasa(tr.dataset.busca||'', termo) ? '' : 'none'; });
   });
   const pegarSenha = async id => (await api('/cofre-senhas/'+id+'/senha')).senha;
   box.querySelectorAll('[data-copiar]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -28919,7 +28914,7 @@ async function renderCfgFgtsDigital(box){
       const q = (FGTS_BUSCA||'').trim().toLowerCase();
       const trs = box.querySelectorAll('#fgtsTabela tbody tr');
       let vis = 0;
-      trs.forEach(tr=>{ const ok = !q || (tr.cells[0]?.textContent||'').toLowerCase().includes(q); tr.style.display = ok?'':'none'; if(ok) vis++; });
+      trs.forEach(tr=>{ const ok = buscaTxt(q, tr.cells[0]?.textContent||''); tr.style.display = ok?'':'none'; if(ok) vis++; });
       const vazio = document.getElementById('fgtsVazioBusca');
       if(vazio) vazio.style.display = (trs.length && !vis) ? '' : 'none';
     };
@@ -30397,7 +30392,7 @@ async function centralEnvioTodosMontar(box){
   // Filtro de busca
   document.getElementById('cetodosBusca').addEventListener('input', e=>{
     const q = e.target.value.trim().toUpperCase();
-    document.querySelectorAll('#cetodosEmpLista tr').forEach(tr=>{ tr.style.display = !q || tr.dataset.nome.includes(q) ? '' : 'none'; });
+    document.querySelectorAll('#cetodosEmpLista tr').forEach(tr=>{ tr.style.display = buscaPadraoCasa(tr.dataset.nome, q) ? '' : 'none'; });
   });
 
   // Selecionar todos
