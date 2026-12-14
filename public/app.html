@@ -2020,6 +2020,63 @@ function dateInputHtml(hiddenId, value, hiddenClass){
 }
 function normalizaTxt(s){ return String(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
 
+// ===== PADRÃO DE BUSCA DO SISTEMA (usar em TODO campo "Buscar" novo — pedido do usuário 2026-12-14) =====
+// Regra: acha por NOME/TEXTO, por VALOR e por DATA, sem diferenciar maiúscula/minúscula nem acento; cada palavra
+// digitada precisa aparecer (em qualquer ordem). Como usar numa lista:
+//   1) HTML do campo: buscaPadraoCampoHtml('xBusca', 'Cliente, descrição, valor, data…', X_BUSCA)  (padrão .field,
+//      à esquerda, em linha própria; X_BUSCA é um `let` do módulo, pra a busca sobreviver ao redesenho);
+//   2) em cada linha: data-busca="${esc(buscaPadraoIndice(texto1, texto2, valorNumero, dataIso, ...))}";
+//   3) depois de desenhar: buscaPadraoLigar('xBusca', container, 'tr[data-busca]', v=>{ X_BUSCA = v; }, (visiveis, total)=>{...}).
+// buscaPadraoIndice: NÚMERO entra como valor em todas as formas que a pessoa digita (4.231,00 · 4231,00 · 4231.00 ·
+// 4231 · R$ 4.231,00); data AAAA-MM-DD entra também como DD/MM/AAAA; CPF/CNPJ entra também só com os dígitos.
+function buscaPadraoIndice(...campos){
+  const partes = [];
+  for(const c of campos){
+    if(c==null || c==='') continue;
+    if(typeof c==='number'){
+      if(!isFinite(c)) continue;
+      const fixo = Math.abs(c).toFixed(2);
+      partes.push(fmtMoney(c), fixo, fixo.replace('.',','), fixo.replace(/\.00$/,''), Math.abs(c).toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2}));
+      continue;
+    }
+    const t = String(c);
+    partes.push(t);
+    const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(t);
+    if(d) partes.push(`${d[3]}/${d[2]}/${d[1]}`);
+    const dig = t.replace(/\D/g,'');
+    if(dig.length>=11 && dig.length<=14 && /[.\/-]/.test(t)) partes.push(dig);
+  }
+  return normalizaTxt(partes.join(' | ')).replace(/\u00a0/g,' ');
+}
+function buscaPadraoCasa(indice, consulta){
+  const termos = normalizaTxt(consulta).replace(/\u00a0/g,' ').split(/\s+/).filter(Boolean);
+  if(!termos.length) return true;
+  const idx = String(indice||'');
+  return termos.every(t=>{
+    if(idx.includes(t)) return true;
+    const dig = t.replace(/\D/g,''); // CPF/CNPJ digitado com ou sem pontuação
+    return dig.length>=8 && /^[\d.\/-]+$/.test(t) && idx.includes(dig);
+  });
+}
+function buscaPadraoCampoHtml(id, placeholder, valor, estilo){
+  return `<div class="field" style="${estilo||'max-width:360px; margin-bottom:10px;'}"><label>Buscar</label><input type="search" id="${id}" placeholder="${esc(placeholder||'Nome, descrição, valor ou data…')}" autocomplete="off" value="${esc(valor||'')}"></div>`;
+}
+// Liga o campo às linhas (qualquer elemento com data-busca dentro de `container`). aoMudar(valor) guarda a busca no
+// `let` do módulo; aoFiltrar(elementosVisiveis, total) atualiza contagem/totais. Devolve a função que refaz o filtro.
+function buscaPadraoLigar(idCampo, container, seletorLinhas, aoMudar, aoFiltrar){
+  const campo = document.getElementById(idCampo);
+  if(!campo || !container) return ()=>{};
+  const filtrar = ()=>{
+    const linhas = [...container.querySelectorAll(seletorLinhas)];
+    const vis = [];
+    linhas.forEach(el=>{ const ok = buscaPadraoCasa(el.dataset.busca, campo.value); el.style.display = ok ? '' : 'none'; if(ok) vis.push(el); });
+    if(aoFiltrar) aoFiltrar(vis, linhas.length);
+  };
+  campo.addEventListener('input', ()=>{ if(aoMudar) aoMudar(campo.value); filtrar(); });
+  filtrar();
+  return filtrar;
+}
+
 // Combobox com busca: renderiza <div class="combo"><input class="combo-input"><input type="hidden">
 // <div class="combo-list"></div></div> — usar em qualquer lugar que hoje seja um <select> grande
 // (ex.: escolher um cliente numa lista longa) e o usuário precise digitar pra filtrar.
@@ -16502,6 +16559,7 @@ function finOfxWireAcoes(scope, recarregar, basePath){
 let FIN_CONCIL_CONTA = null;
 let FIN_CONCIL_STATUS = 'pendente';
 let FIN_CONCIL_BUSCA = '';
+let FIN_NAT_BUSCA = '', FIN_NAT_BUSCA_CHAVE = ''; // busca do drill-down "Por Natureza" (por natureza aberta)
 let FIN_CONCIL_DE = '';
 let FIN_CONCIL_ATE = '';
 async function finRenderConciliacao(basePath, containerId){
@@ -17704,6 +17762,10 @@ async function finRenderRelatorios(basePath, containerId){
   async function abrirLancamentosNatureza(tipo, natId, natNome){
     const body = document.getElementById('finRelNaturezaBody');
     if(!body) return;
+    // Busca guardada enquanto a pessoa fica na MESMA natureza (sobrevive ao recarregar depois de editar um lançamento).
+    const chaveBusca = tipo+'|'+natId;
+    const mesmaLista = FIN_NAT_BUSCA_CHAVE === chaveBusca;
+    if(!mesmaLista){ FIN_NAT_BUSCA = ''; FIN_NAT_BUSCA_CHAVE = chaveBusca; }
     const dataDe = document.getElementById('relNatDe').value;
     const dataAte = document.getElementById('relNatAte').value;
     body.innerHTML = `<div class="empty-state">Carregando…</div>`;
@@ -17718,12 +17780,13 @@ async function finRenderRelatorios(basePath, containerId){
       <div class="row" style="align-items:center; gap:10px; margin-bottom:8px;">
         <button class="btn" id="finNatVoltar">← Voltar</button>
         <div style="font-weight:600;">${tipo==='receber'?'A Receber':'A Pagar'} · ${esc(natNome)}</div>
-        <div style="margin-left:auto; font-size:12px; color:var(--ink-soft);">${items.length} lançamento(s) · Total ${fmtMoney(total)} · Baixado ${fmtMoney(baixado)}</div>
+        <div id="finNatResumo" style="margin-left:auto; font-size:12px; color:var(--ink-soft);">${items.length} lançamento(s) · Total ${fmtMoney(total)} · Baixado ${fmtMoney(baixado)}</div>
       </div>
-      ${items.length? `<div style="overflow-x:auto;"><table class="data-table" style="white-space:nowrap;">
+      ${items.length? buscaPadraoCampoHtml('finNatBusca', `${quem}, descrição, valor, data, status…`, FIN_NAT_BUSCA) : ''}
+      ${items.length? `<div id="finNatVazio" class="empty-state" style="display:none;">Nenhum lançamento encontrado para essa busca.</div><div id="finNatGrade" style="overflow-x:auto;"><table class="data-table" style="white-space:nowrap;">
         <thead><tr><th>Vencimento</th><th>${quem}</th><th>Tipo Doc.</th><th>Valor</th><th>Baixado</th><th>Saldo</th><th>Status</th><th>Descrição</th><th>Histórico do banco</th></tr></thead>
         <tbody>${items.map(i=>{ const bx = i.status==='pago'?(i.valor||0):(i.valorPago||0); const saldo=(i.valor||0)-bx; const st={pendente:['Pendente','warn'],pago:['Baixado','ok'],atrasado:['Atrasado','bad'],cancelado:['Cancelado','muted']}[i.status]||[i.status,'muted'];
-          return `<tr class="linha-clicavel" data-fin-lanc="${i.id}" style="cursor:pointer;" title="Clique para ver e editar este lançamento (inclusive a natureza)">
+          return `<tr class="linha-clicavel" data-fin-lanc="${i.id}" data-busca="${esc(buscaPadraoIndice(i.vencimento?String(i.vencimento).slice(0,10):'', tipo==='receber'?i.clienteNome:i.fornecedor, i.tipoDocumentoNome, Number(i.valor)||0, bx, saldo, st[0], i.descricao, i.historicoBanco, i.numeroNf))}" style="cursor:pointer;" title="Clique para ver e editar este lançamento (inclusive a natureza)">
             <td>${i.vencimento?fmtDateIso(String(i.vencimento).slice(0,10)):'—'}</td>
             <td>${esc((tipo==='receber'?i.clienteNome:i.fornecedor)||'—')}</td>
             <td>${esc(i.tipoDocumentoNome||'—')}</td>
@@ -17736,6 +17799,18 @@ async function finRenderRelatorios(basePath, containerId){
           </tr>`; }).join('')}</tbody>
       </table></div>` : `<div class="empty-state">Nenhum lançamento desta natureza no período.</div>`}`;
     document.getElementById('finNatVoltar').addEventListener('click', carregarRelatorioNatureza);
+    // Busca no padrão do sistema: nome, descrição, valor, data — sem diferenciar maiúscula/minúscula nem acento.
+    buscaPadraoLigar('finNatBusca', body, 'tr[data-busca]', v=>{ FIN_NAT_BUSCA = v; }, (vis, tot)=>{
+      const ids = new Set(vis.map(tr=>tr.dataset.finLanc));
+      const sel = items.filter(i=>ids.has(String(i.id)));
+      const t = sel.reduce((a,i)=>a+(i.valor||0),0), b = sel.reduce((a,i)=>a+(i.status==='pago'?(i.valor||0):(i.valorPago||0)),0);
+      const r = document.getElementById('finNatResumo');
+      if(r) r.textContent = `${vis.length===tot ? tot : vis.length+' de '+tot} lançamento(s) · Total ${fmtMoney(t)} · Baixado ${fmtMoney(b)}`;
+      const vazio = document.getElementById('finNatVazio'), grade = document.getElementById('finNatGrade');
+      if(vazio && grade){ vazio.style.display = vis.length ? 'none' : ''; grade.style.display = vis.length ? '' : 'none'; }
+    });
+    const campoBusca = document.getElementById('finNatBusca');
+    if(campoBusca && mesmaLista && FIN_NAT_BUSCA){ campoBusca.focus(); try{ campoBusca.setSelectionRange(FIN_NAT_BUSCA.length, FIN_NAT_BUSCA.length); }catch(e){} }
     // Clicar na linha abre o formulário do lançamento (ver/editar, inclusive a natureza). Ao salvar, a grade
     // recarrega na mesma natureza — se a natureza mudou, o lançamento sai desta lista e vai pra nova.
     body.querySelectorAll('tr[data-fin-lanc]').forEach(tr=>tr.addEventListener('click', ()=>{
