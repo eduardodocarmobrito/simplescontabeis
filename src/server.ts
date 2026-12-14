@@ -5013,6 +5013,7 @@ function clienteDiretoCriar(opts: {
   const escritorioId = escritorioClienteDiretoId();
   if (!escritorioId) throw new Error("O escritório de clientes diretos ainda não foi configurado — fale com o suporte.");
   const emailNorm = opts.email.trim().toLowerCase();
+  if (empresaJaCadastrada(escritorioId, opts.cnpj)) throw new Error("Já existe um cadastro com esse CNPJ/CPF. Faça login na conta existente ou fale com o suporte.");
   const empresaInfo = sqlite
     .prepare(`INSERT INTO empresas (nome, cnpj, email, origem, origem_cadastro, escritorio_id) VALUES (?, ?, ?, 'manual', ?, ?)`)
     .run(opts.nomeEmpresa, opts.cnpj || null, emailNorm, opts.origem, escritorioId);
@@ -5214,6 +5215,10 @@ app.put("/api/minha-empresa", requireCliente, (req, res) => {
   const cnpjTravado = !!sqlite.prepare(`SELECT 1 FROM nfse_emissoes WHERE empresa_id = ? AND status = 'emitida' LIMIT 1`).get(empresaId);
   if (cnpjTravado && cnpj !== undefined && String(cnpj || "").replace(/\D/g, "") !== String(existing.cnpj || "").replace(/\D/g, "")) {
     return res.status(400).json({ error: "Não é possível alterar o CNPJ depois de emitir a primeira NFS-e — fale com o suporte." });
+  }
+  if (cnpj !== undefined && String(cnpj || "").replace(/\D/g, "") !== String(existing.cnpj || "").replace(/\D/g, "")) {
+    const dup = empresaJaCadastrada(existing.escritorio_id, cnpj, inscricaoEstadual, empresaId);
+    if (dup) return res.status(409).json({ error: "Já existe um cadastro com esse CNPJ/CPF — não é possível cadastrar a mesma empresa duas vezes. Fale com o suporte." });
   }
   const regimeTributarioFinal =
     regimeTributario !== undefined
@@ -5999,10 +6004,36 @@ function empresaSalvarCeiCaepf(empresaId: number, body: any) {
   if (body?.cei !== undefined) sqlite.prepare(`UPDATE empresas SET cei = ? WHERE id = ?`).run(limpa(body.cei), empresaId);
   if (body?.caepf !== undefined) sqlite.prepare(`UPDATE empresas SET caepf = ? WHERE id = ?`).run(limpa(body.caepf), empresaId);
 }
+// EMPRESA NÃO SE CADASTRA DUAS VEZES (2026-12-14). Regra única, usada por todo caminho que cria empresa ou troca o
+// CNPJ/CPF dela (tela, cliente, importação CSV, sincronização do Domínio/Onvio, proposta):
+//  - CNPJ (14 dígitos): um cadastro por escritório, ativo ou inativo — a mesma filial com dois códigos do Domínio
+//    virava duas empresas, cada uma com metade do histórico.
+//  - CPF (11 dígitos): pode repetir (produtor rural com várias fazendas no mesmo CPF), desde que a INSCRIÇÃO
+//    ESTADUAL seja diferente — mesmo CPF com a mesma IE (ou os dois sem IE) é o mesmo cadastro.
+// Devolve o cadastro que já existe, ou null.
+const DOC_SO_DIGITOS_SQL = (col: string) => `replace(replace(replace(replace(COALESCE(${col},''),'.',''),'/',''),'-',''),' ','')`;
+function empresaJaCadastrada(escritorioId: number | null, cnpj: any, inscricaoEstadual?: any, ignorarId?: number): { id: number; nome: string; ativo: number; codigo_dominio: string | null } | null {
+  const doc = String(cnpj ?? "").replace(/\D/g, "");
+  if (doc.length !== 14 && doc.length !== 11) return null;
+  const rows = sqlite
+    .prepare(`SELECT id, nome, ativo, codigo_dominio, inscricao_estadual FROM empresas WHERE ${DOC_SO_DIGITOS_SQL("cnpj")} = ? AND id != ? ${escritorioId ? "AND escritorio_id = ?" : ""} ORDER BY ativo DESC, id`)
+    .all(...(escritorioId ? [doc, ignorarId || 0, escritorioId] : [doc, ignorarId || 0])) as any[];
+  if (!rows.length) return null;
+  if (doc.length === 14) return rows[0];
+  const ie = String(inscricaoEstadual ?? "").replace(/\D/g, "");
+  return rows.find((r) => String(r.inscricao_estadual ?? "").replace(/\D/g, "") === ie) || null;
+}
+function empresaJaCadastradaMsg(dup: { nome: string; ativo: number; codigo_dominio: string | null }, cnpj: any): string {
+  const doc = String(cnpj ?? "").replace(/\D/g, "");
+  const quem = `"${dup.nome}"${dup.codigo_dominio ? ` (cód. ${dup.codigo_dominio})` : ""}`;
+  if (doc.length === 11) return `Já existe um cadastro com esse CPF e a mesma inscrição estadual: ${quem}${dup.ativo ? "" : ", que está INATIVO — reative em vez de cadastrar de novo"}. Para cadastrar outra fazenda do mesmo CPF, informe a inscrição estadual dela.`;
+  return `Já existe uma empresa com esse CNPJ: ${quem}${dup.ativo ? "" : ", que está INATIVA — reative em vez de cadastrar de novo"}. Não é possível cadastrar a mesma empresa duas vezes.`;
+}
 app.post("/api/empresas", blockCliente, requirePermissao("empresas", "postar"), (req, res) => {
   const user = (req as any).user;
   const { nome, cnpj, codigoDominio, apelido, email, telefone, endereco, cidade, uf, cep, inscricaoMunicipal, inscricaoEstadual, nomeRepresentanteLegal, cpfRepresentanteLegal, codigoMunicipioIbge, nomeMunicipioIbge, regimeTributario } = req.body || {};
   if (!nome) return res.status(400).json({ error: "Informe o nome da empresa." });
+  { const dup = empresaJaCadastrada(user.escritorioId, cnpj, inscricaoEstadual); if (dup) return res.status(409).json({ error: empresaJaCadastradaMsg(dup, cnpj) }); }
   const info = sqlite
     .prepare(
       `INSERT INTO empresas (nome, cnpj, codigo_dominio, apelido, email, telefone, endereco, cidade, uf, cep, inscricao_municipal, inscricao_estadual, nome_representante_legal, cpf_representante_legal, codigo_municipio_ibge, nome_municipio_ibge, regime_tributario, origem, escritorio_id)
@@ -6064,6 +6095,14 @@ app.put("/api/empresas/:id", blockCliente, requirePermissao("empresas", "editar"
   const id = Number(req.params.id);
   const existing = sqlite.prepare(`SELECT * FROM empresas WHERE id = ?`).get(id) as any;
   if (!existing || !podeAcessarEmpresa((req as any).user, id)) return res.status(404).json({ error: "Empresa não encontrada." });
+  {
+    const d = (v: any) => String(v ?? "").replace(/\D/g, "");
+    const b = req.body || {};
+    if (d(b.cnpj) !== d(existing.cnpj) || (d(b.cnpj).length === 11 && d(b.inscricaoEstadual) !== d(existing.inscricao_estadual))) {
+      const dup = empresaJaCadastrada(existing.escritorio_id, b.cnpj, b.inscricaoEstadual, id);
+      if (dup) return res.status(409).json({ error: empresaJaCadastradaMsg(dup, b.cnpj) });
+    }
+  }
   empresaSalvarCeiCaepf(id, req.body);
   const { nome, cnpj, codigoDominio, apelido, email, telefone, endereco, cidade, uf, cep, inscricaoMunicipal, inscricaoEstadual, nomeRepresentanteLegal, cpfRepresentanteLegal, codigoMunicipioIbge, nomeMunicipioIbge, regimeTributario, ativo, visivelRelatorios, isentoAssinatura, buscaFgts, comparativoMovimentoDiario, programacaoFerias, demonstrativoMensal, obrigDctfweb, obrigFolha, obrigFgts } = req.body || {};
   const regimeTributarioFinal =
@@ -7292,6 +7331,7 @@ app.post("/api/dominio/importar-clientes", blockCliente, requirePermissao("confi
   if (idxNome === -1) return res.status(400).json({ error: "Não encontrei a coluna de nome/razão social no CSV." });
 
   let novas = 0, atualizadas = 0;
+  const repetidas: string[] = [];
   const escritorioId = (req as any).user.escritorioId;
   const getByCodigo = sqlite.prepare(`SELECT id FROM empresas WHERE codigo_dominio = ? AND escritorio_id = ?`);
   const getByNome = sqlite.prepare(`SELECT id FROM empresas WHERE LOWER(nome) = LOWER(?) AND escritorio_id = ?`);
@@ -7317,15 +7357,18 @@ app.post("/api/dominio/importar-clientes", blockCliente, requirePermissao("confi
     if (existente) {
       update.run(nome, cnpj || null, codigo || null, apelido || null, inscricaoEstadual || null, (existente as any).id);
       atualizadas++;
+    } else if (empresaJaCadastrada(escritorioId, cnpj, inscricaoEstadual)) {
+      // Mesmo CNPJ (ou CPF + inscrição estadual) já cadastrado com outro código/nome: não cria de novo.
+      repetidas.push(`${codigo ? codigo + " - " : ""}${nome}`);
     } else {
       insert.run(nome, cnpj || null, codigo || null, apelido || null, inscricaoEstadual || null, ativo, escritorioId);
       novas++;
     }
   }
   sqlite
-    .prepare(`INSERT INTO dominio_sync_log (origem, empresas_novas, empresas_atualizadas, status, escritorio_id) VALUES ('importacao-csv', ?, ?, 'ok', ?)`)
-    .run(novas, atualizadas, escritorioId);
-  res.json({ ok: true, novas, atualizadas });
+    .prepare(`INSERT INTO dominio_sync_log (origem, empresas_novas, empresas_atualizadas, status, detalhe, escritorio_id) VALUES ('importacao-csv', ?, ?, 'ok', ?, ?)`)
+    .run(novas, atualizadas, repetidas.length ? `Não cadastradas por já existir empresa com o mesmo CNPJ/CPF: ${repetidas.join("; ")}`.slice(0, 2000) : null, escritorioId);
+  res.json({ ok: true, novas, atualizadas, repetidas });
 });
 app.get("/api/dominio/sync-log", blockCliente, requirePermissao("configuracoes", "visualizar"), (req, res) => {
   const escritorioId = (req as any).user.escritorioId;
@@ -7423,6 +7466,7 @@ async function executarSincronizacaoOnvio(escritorioId: number, jobId?: number):
     const items = (await buscarViaOnvio(sessaoTempPath, (etapa) => progresso(etapa))).filter((it) => it.codigo && it.nome);
     progresso("gravando", items.length, 0);
     let novas = 0, atualizadas = 0;
+    const repetidas: string[] = [];
     const getByCodigo = sqlite.prepare(`SELECT id FROM empresas WHERE codigo_dominio = ? AND escritorio_id = ?`);
     const insert = sqlite.prepare(
       `INSERT INTO empresas (nome, cnpj, codigo_dominio, apelido, email, telefone, endereco, cidade, uf, cep, inscricao_municipal, inscricao_estadual, nome_representante_legal, cpf_representante_legal, origem, escritorio_id)
@@ -7456,6 +7500,9 @@ async function executarSincronizacaoOnvio(escritorioId: number, jobId?: number):
         );
         updateCeiCaepf.run(it.cei || null, it.caepf || null, existente.id);
         atualizadas++;
+      } else if (empresaJaCadastrada(escritorioId, it.cnpj, it.inscricaoEstadual)) {
+        // Código novo no Domínio para um CNPJ (ou CPF + IE) que já está cadastrado: não cria a empresa de novo.
+        repetidas.push(`${it.codigo} - ${it.nome}`);
       } else {
         const novaInfo = insert.run(
           it.nome, it.cnpj || null, String(it.codigo), it.apelido || null, it.email || null, it.telefone || null,
@@ -7467,7 +7514,8 @@ async function executarSincronizacaoOnvio(escritorioId: number, jobId?: number):
         novas++;
       }
     }
-    sqlite.prepare(`INSERT INTO dominio_sync_log (origem, empresas_novas, empresas_atualizadas, status, escritorio_id) VALUES ('nuvem', ?, ?, 'ok', ?)`).run(novas, atualizadas, escritorioId);
+    sqlite.prepare(`INSERT INTO dominio_sync_log (origem, empresas_novas, empresas_atualizadas, status, detalhe, escritorio_id) VALUES ('nuvem', ?, ?, 'ok', ?, ?)`)
+      .run(novas, atualizadas, repetidas.length ? `Não cadastradas por já existir empresa com o mesmo CNPJ/CPF: ${repetidas.join("; ")}`.slice(0, 2000) : null, escritorioId);
     if (jobId) sqlite.prepare(`UPDATE dominio_sync_jobs SET status='ok', novas=?, atualizadas=?, resolvido_em=datetime('now') WHERE id=?`).run(novas, atualizadas, jobId);
   } catch (e: any) {
     sqlite.prepare(`INSERT INTO dominio_sync_log (origem, empresas_novas, empresas_atualizadas, status, detalhe, escritorio_id) VALUES ('nuvem', 0, 0, 'erro', ?, ?)`).run(e.message, escritorioId);
@@ -31746,6 +31794,8 @@ app.post("/api/propostas-escritorio/:id/aprovar", blockCliente, requirePermissao
         const info = sqlite.prepare(`INSERT INTO contratos_modelos (nome, conteudo_html, campos, escritorio_id) VALUES (?, ?, ?, ?)`).run(pronto.nome, pronto.conteudoHtml, JSON.stringify(pronto.campos), user.escritorioId);
         modelo = sqlite.prepare(`SELECT * FROM contratos_modelos WHERE id = ?`).get(Number(info.lastInsertRowid));
       }
+      // Mesmo CNPJ já cadastrado: usa esse cadastro em vez de criar a empresa de novo.
+      if (!empresaId) { const dup = empresaJaCadastrada(user.escritorioId, e.cnpj); if (dup) empresaId = dup.id; }
       if (!empresaId) {
         const info = sqlite
           .prepare(`INSERT INTO empresas (nome, cnpj, email, telefone, cidade, uf, nome_representante_legal, cpf_representante_legal, escritorio_id, ativo, visivel_relatorios, origem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'proposta')`)
@@ -38278,6 +38328,8 @@ app.post("/api/dominio-agent/empresas", requireDominioAgent, (req, res) => {
         existente.id
       );
       atualizadas++;
+    } else if (empresaJaCadastrada(1, it.cnpj, it.inscricaoEstadual)) {
+      // Código novo no Domínio para um CNPJ (ou CPF + IE) já cadastrado: não cria a empresa de novo.
     } else {
       insert.run(
         it.nome,
