@@ -16794,6 +16794,16 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
     }catch(e){ toast(e.message,'err'); }
   });
   document.getElementById('mflCancel').addEventListener('click', closeModal);
+  {
+    const campos = ['mflDescricao','mflTerceiro','mflTipoDoc','mflValor','mflVencimento','mflConta','mflStatus','mflNatureza','mflFormaPagamento','mflObs'];
+    const estado = ()=>JSON.stringify(campos.map(id=>{ const el=document.getElementById(id); return el?el.value:''; }));
+    const inicial = estado(), btnS = document.getElementById('mflSalvar');
+    const atualizar = ()=>{ btnS.disabled = estado()===inicial; };
+    atualizar();
+    // Um ouvinte por campo (o calendário avisa a troca de data direto no campo, sem subir pro modal).
+    [...campos, 'mflVencimento_text', 'mflCadastro'].forEach(id=>{ const el=document.getElementById(id); if(el){ el.addEventListener('input', atualizar); el.addEventListener('change', atualizar); } });
+    if(btnNovoTipo) btnNovoTipo.addEventListener('click', ()=>setTimeout(atualizar, 800));
+  }
   document.getElementById('mflSalvar').addEventListener('click', async ()=>{
     const descricao = document.getElementById('mflDescricao').value.trim();
     const valor = Number(document.getElementById('mflValor').value);
@@ -17713,7 +17723,7 @@ async function finRenderRelatorios(basePath, containerId){
       ${items.length? `<div style="overflow-x:auto;"><table class="data-table" style="white-space:nowrap;">
         <thead><tr><th>Vencimento</th><th>${quem}</th><th>Tipo Doc.</th><th>Valor</th><th>Baixado</th><th>Saldo</th><th>Status</th><th>Descrição</th><th>Histórico do banco</th></tr></thead>
         <tbody>${items.map(i=>{ const bx = i.status==='pago'?(i.valor||0):(i.valorPago||0); const saldo=(i.valor||0)-bx; const st={pendente:['Pendente','warn'],pago:['Baixado','ok'],atrasado:['Atrasado','bad'],cancelado:['Cancelado','muted']}[i.status]||[i.status,'muted'];
-          return `<tr>
+          return `<tr class="linha-clicavel" data-fin-lanc="${i.id}" style="cursor:pointer;" title="Clique para ver e editar este lançamento (inclusive a natureza)">
             <td>${i.vencimento?fmtDateIso(String(i.vencimento).slice(0,10)):'—'}</td>
             <td>${esc((tipo==='receber'?i.clienteNome:i.fornecedor)||'—')}</td>
             <td>${esc(i.tipoDocumentoNome||'—')}</td>
@@ -17726,6 +17736,12 @@ async function finRenderRelatorios(basePath, containerId){
           </tr>`; }).join('')}</tbody>
       </table></div>` : `<div class="empty-state">Nenhum lançamento desta natureza no período.</div>`}`;
     document.getElementById('finNatVoltar').addEventListener('click', carregarRelatorioNatureza);
+    // Clicar na linha abre o formulário do lançamento (ver/editar, inclusive a natureza). Ao salvar, a grade
+    // recarrega na mesma natureza — se a natureza mudou, o lançamento sai desta lista e vai pra nova.
+    body.querySelectorAll('tr[data-fin-lanc]').forEach(tr=>tr.addEventListener('click', ()=>{
+      const item = items.find(x=>String(x.id)===tr.dataset.finLanc);
+      if(item) finLancamentoModal(basePath, tipo, item, ()=>abrirLancamentosNatureza(tipo, natId, natNome));
+    }));
   }
   async function carregarRelatorioNatureza(){
     const body = document.getElementById('finRelNaturezaBody');
