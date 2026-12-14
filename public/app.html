@@ -18515,7 +18515,16 @@ async function renderHonorarios(){
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
-        <thead><tr><th>Empresa</th><th>Valor mensal</th><th>Vencimento (dia)</th><th>Ativo</th><th title="Marque o cliente que não paga">Inadimplente</th><th></th></tr></thead>
+        <thead>
+          <tr id="honSomaLinha">
+            <th style="text-align:right; text-transform:none; letter-spacing:0;">Somatório do que está na tela</th>
+            <th id="honSomaValor" style="text-transform:none; letter-spacing:0; white-space:nowrap;"></th>
+            <th></th><th></th>
+            <th id="honSomaInad" style="text-transform:none; letter-spacing:0; white-space:nowrap;"></th>
+            <th></th>
+          </tr>
+          <tr><th>Empresa</th><th>Valor mensal</th><th>Vencimento (dia)</th><th>Ativo</th><th title="Marque o cliente que não paga">Inadimplente</th><th></th></tr>
+        </thead>
         <tbody id="honBody"></tbody>
       </table>
     </div>
@@ -18538,11 +18547,24 @@ async function renderHonorarios(){
     const termos = normalizaTxt(document.getElementById('honBusca').value).split(/\s+/).filter(Boolean);
     const inad = document.getElementById('honFiltroInad').value;
     let visiveis = 0;
+    // Somatório em cima das colunas: acompanha a busca/filtro (soma só o que está na tela) e as marcações de inadimplente.
+    let somaValor = 0, somaAtivos = 0, somaInad = 0, qtdInad = 0;
     document.querySelectorAll('#honBody tr[data-empresa]').forEach(tr=>{
       const h = linhas.find(x=>x.empresa_id===Number(tr.dataset.empresa));
       const ok = buscaPadraoCasa(tr.dataset.busca, document.getElementById('honBusca').value) && (!inad || (inad==='sim') === !!(h && h.inadimplente));
       tr.style.display = ok ? '' : 'none'; if(ok) visiveis++;
+      if(ok && h){
+        const v = Math.round((Number(h.valor)||0)*100);
+        somaValor += v; if(h.ativo) somaAtivos += v;
+        if(h.inadimplente){ somaInad += v; qtdInad++; }
+      }
     });
+    const mini = 'display:block; font-size:11px; font-weight:400; color:var(--ink-soft);';
+    document.getElementById('honSomaValor').innerHTML = `<span style="font-size:14px; font-weight:700; color:var(--ink);">${fmtMoney(somaValor/100)}</span>`
+      + (somaAtivos!==somaValor ? `<span style="${mini}" title="Soma só das empresas com cobrança ativa">Ativos: ${fmtMoney(somaAtivos/100)}</span>` : '');
+    document.getElementById('honSomaInad').innerHTML = qtdInad
+      ? `<span style="font-size:14px; font-weight:700; color:var(--debit);">${fmtMoney(somaInad/100)}</span><span style="${mini}">${qtdInad} inadimplente(s)</span>` : '';
+    document.getElementById('honSomaLinha').style.display = linhas.length ? '' : 'none';
     document.getElementById('honContagem').textContent = linhas.length ? (termos.length || inad ? `${visiveis} de ${linhas.length} empresa(s)` : `${linhas.length} empresa(s)`) : '';
   };
   document.getElementById('honBusca').addEventListener('input', filtrar);
