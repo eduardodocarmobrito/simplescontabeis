@@ -13419,6 +13419,9 @@ function nfeIntegrarFinanceiro(docId: number, userId: number): { ok: boolean; er
   const terceiro = (emitida ? row.destinatario_nome : row.emitente_nome) || null;
   const jaExiste = sqlite.prepare(`SELECT 1 FROM ${tabela} WHERE nfe_documento_id = ?`).get(docId);
   if (jaExiste) return { ok: true }; // já integrada — idempotente, não duplica
+  // Nota CANCELADA não entra no Financeiro (achado 2026-12-14: um "integrar" em lote na Busca de XML criou
+  // títulos a receber de NFS-e canceladas meses antes — depois foram baixados e apareciam nos relatórios).
+  if (docFiscalCancelado(row)) return { ok: false, erro: "Nota cancelada não entra no Financeiro." };
 
   // NFS-e emitida pela própria empresa também aparece na Busca de XML (o Sistema Nacional/ADN devolve
   // até as notas que o próprio escritório emitiu) — é a MESMA nota que o módulo de emissão de NFS-e já
@@ -13482,6 +13485,53 @@ function nfeDesintegrarFinanceiro(docId: number): { ok: boolean; erro?: string }
   sqlite.prepare(`UPDATE nfe_documentos SET integrado_financeiro = 0 WHERE id = ?`).run(docId);
   return { ok: true };
 }
+// Documento fiscal cancelado, por QUALQUER evidência: o próprio XML/evento na Busca de XML (nfeDocCancelado)
+// ou, para NFS-e emitida por aqui, a emissão marcada como cancelada (casada pela chave de acesso) — o
+// cancelamento feito no módulo de emissão não marca a cópia que chega pela Busca de XML.
+function docFiscalCancelado(row: any): boolean {
+  if (nfeDocCancelado(row)) return true;
+  if (!row?.chave_acesso) return false;
+  return !!sqlite.prepare(`SELECT 1 FROM nfse_emissoes WHERE chave_acesso = ? AND lower(status) LIKE 'cancel%' LIMIT 1`).get(row.chave_acesso);
+}
+// Mesma regra em SQL (alias "d" = nfe_documentos), pra varredura abaixo.
+const DOC_FISCAL_CANCELADO_SQL = `(COALESCE(d.cancelada_xml,0) = 1
+  OR EXISTS (SELECT 1 FROM nfe_documentos ev WHERE ev.escritorio_id = d.escritorio_id AND ev.tipo = 'evento' AND ev.chave_acesso = d.chave_acesso AND ev.evento_descricao LIKE '%ancela%' AND ev.evento_descricao NOT LIKE '%CT-e%' AND ev.evento_descricao NOT LIKE '%MDF-e%')
+  OR EXISTS (SELECT 1 FROM nfse_emissoes em WHERE em.chave_acesso IS NOT NULL AND em.chave_acesso <> '' AND em.chave_acesso = d.chave_acesso AND lower(em.status) LIKE 'cancel%'))`;
+// Trava de segurança: título (a receber ou a pagar) de nota CANCELADA vira "cancelado", venha de onde vier
+// (emissão de NFS-e ou "integrar ao Financeiro" da Busca de XML) e esteja como estiver (pendente ou baixado).
+// O estado anterior fica na observação. Roda no boot, a cada 10 min e logo após cada cancelamento de NFS-e —
+// assim nota cancelada nunca fica valendo em A receber/A pagar nem nos relatórios.
+function financeiroCancelarTitulosDeNotaCancelada(): number {
+  let n = 0;
+  const hoje = new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10).split("-").reverse().join("/");
+  try {
+    for (const tab of ["financeiro_receber", "financeiro_pagar"]) {
+      const colData = tab === "financeiro_receber" ? "data_recebimento" : "data_pagamento";
+      const temData = (sqlite.prepare(`PRAGMA table_info(${tab})`).all() as any[]).some((c) => c.name === colData);
+      const ids = sqlite.prepare(
+        `SELECT r.id, r.status, ${temData ? `r.${colData}` : "NULL"} AS baixa, r.observacao FROM ${tab} r JOIN nfe_documentos d ON d.id = r.nfe_documento_id
+          WHERE lower(COALESCE(r.status,'')) NOT LIKE 'cancel%' AND ${DOC_FISCAL_CANCELADO_SQL}`
+      ).all() as any[];
+      if (tab === "financeiro_receber")
+        ids.push(...(sqlite.prepare(
+          `SELECT r.id, r.status, r.data_recebimento AS baixa, r.observacao FROM financeiro_receber r JOIN nfse_emissoes em ON em.id = r.nfse_emissao_id
+            WHERE lower(COALESCE(r.status,'')) NOT LIKE 'cancel%' AND lower(em.status) LIKE 'cancel%'`
+        ).all() as any[]));
+      const upd = sqlite.prepare(`UPDATE ${tab} SET status = 'cancelado', observacao = ? WHERE id = ?`);
+      for (const t of ids) {
+        const nota = `Cancelado automaticamente em ${hoje}: a nota fiscal deste título está cancelada (estava "${t.status}"${t.baixa ? `, baixado em ${String(t.baixa).slice(0, 10).split("-").reverse().join("/")}` : ""}).`;
+        upd.run([t.observacao, nota].filter(Boolean).join(" · "), t.id);
+        n++;
+      }
+    }
+    if (n) console.log(`[Financeiro] ${n} título(s) de nota cancelada marcado(s) como cancelado.`);
+  } catch (e: any) {
+    console.error("[Financeiro] varredura de títulos de nota cancelada falhou:", e.message);
+  }
+  return n;
+}
+setTimeout(() => financeiroCancelarTitulosDeNotaCancelada(), 45_000);
+setInterval(() => financeiroCancelarTitulosDeNotaCancelada(), 10 * 60_000);
 app.put("/api/nfe/documentos/:id/integrar-financeiro", blockCliente, requirePermissao("nfe-busca", "editar"), (req, res) => {
   const user = (req as any).user;
   const row = sqlite.prepare(`SELECT escritorio_id, empresa_id FROM nfe_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
@@ -22719,6 +22769,7 @@ app.post("/api/nfse/emissoes/:id/cancelar", blockCliente, requirePermissao("nfse
     // O recebível gerado por essa nota fica marcado como cancelado, não é apagado — quem vê o
     // Financeiro continua tendo o histórico completo, só que sinalizado como não mais válido.
     sqlite.prepare(`UPDATE financeiro_receber SET status='cancelado' WHERE nfse_emissao_id = ?`).run(row.id);
+    financeiroCancelarTitulosDeNotaCancelada(); // também o título criado pelo "integrar" da Busca de XML (ligado ao documento)
     // O cancelamento em si (governo + banco) já está feito e é IRREVERSÍVEL — a notificação por
     // e-mail/WhatsApp é só um aviso best-effort, fora do try principal. Achado ao vivo: uma falha
     // aqui (ex.: e-mail fora do ar) fazia a rota inteira responder 500, o modal não fechava e a tela
@@ -24315,6 +24366,7 @@ app.post("/api/nfse/minha-empresa/emissoes/:id/cancelar", requireCliente, requir
     // O recebível gerado por essa nota fica marcado como cancelado, não é apagado — quem vê o
     // Financeiro continua tendo o histórico completo, só que sinalizado como não mais válido.
     sqlite.prepare(`UPDATE financeiro_receber SET status='cancelado' WHERE nfse_emissao_id = ?`).run(row.id);
+    financeiroCancelarTitulosDeNotaCancelada(); // também o título criado pelo "integrar" da Busca de XML (ligado ao documento)
     // O cancelamento em si (governo + banco) já está feito e é IRREVERSÍVEL — a notificação por
     // e-mail/WhatsApp é só um aviso best-effort, fora do try principal. Mesmo motivo do bug achado
     // na rota de admin: uma falha aqui respondia 500 mesmo com o cancelamento já concluído.
