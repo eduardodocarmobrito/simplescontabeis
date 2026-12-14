@@ -1913,6 +1913,12 @@ function setupDatePicker(hiddenId, textId){
     if(e.key==='Escape'){ closeCalendar(); text.blur(); }
     if(e.key==='Enter'){ e.preventDefault(); closeCalendar(); }
   });
+  // Saiu do campo com ele APAGADO = sem data (o calendário nativo tinha "Limpar"; aqui é só apagar). Antes o
+  // valor antigo continuava valendo por baixo do campo vazio. Espera um instante: se a pessoa clicou num dia
+  // do calendário, o campo já não está vazio e nada é limpo.
+  text.addEventListener('blur', ()=>{ setTimeout(()=>{
+    if(document.body.contains(text) && text.value==='' && hidden.value){ hidden.value=''; hidden.dispatchEvent(new Event('change')); }
+  }, 220); });
 }
 // Monta o par de campos (texto mascarado dd/mm/aaaa + input date escondido) — troque um
 // <input type="date" id="X"> por isso e chame setupDatePicker(idHidden, idHidden+'_text') logo
@@ -10891,7 +10897,7 @@ async function ruralRenderLancamentos(){
   const linhaPrevia = (l)=>`
     <tr data-rurallinha="${l.id}">
       <td style="text-align:center;"><input type="checkbox" class="rural-sel" value="${l.id}"></td>
-      <td><input type="date" class="inp" data-rcampo="data" value="${esc(l.data||'')}" style="min-width:140px;"></td>
+      <td style="min-width:140px;"><div class="date-input-wrap"><input type="text" id="ruralData_${l.id}_text" class="date-text" placeholder="dd/mm/aaaa" inputmode="numeric" autocomplete="off" maxlength="10"><input type="date" id="ruralData_${l.id}" data-rcampo="data" value="${esc(l.data||'')}" style="display:none;"></div></td>
       <td><select class="inp" data-rcampo="codImovel">${optImoveis(l.cod_imovel)}</select></td>
       <td><select class="inp" data-rcampo="natureza">${optNatureza(l.natureza)}</select></td>
       <td><input class="inp" data-rcampo="historico" value="${esc(l.historico||'')}" style="min-width:220px;"></td>
@@ -10968,12 +10974,13 @@ async function ruralRenderLancamentos(){
   // Salva o campo ao sair dele — conferir em lote fica fluido, sem botão por linha.
   alvo.querySelectorAll('tr[data-rurallinha]').forEach(tr=>{
     const id = tr.dataset.rurallinha;
+    if(document.getElementById('ruralData_'+id)) setupDatePicker('ruralData_'+id, 'ruralData_'+id+'_text');
     tr.querySelectorAll('[data-rcampo]').forEach(el=>{
       el.addEventListener('change', async ()=>{
         const campo = el.dataset.rcampo;
         let valor = el.value;
         if(campo==='valor') valor = Number(String(valor).replace(/\./g,'').replace(',','.')) || 0;
-        try{ await api(`/rural/lancamentos/${id}`, { method:'PUT', body: { [campo]: valor } }); el.style.borderColor = 'var(--credit)'; setTimeout(()=>{ el.style.borderColor=''; }, 900); }
+        try{ await api(`/rural/lancamentos/${id}`, { method:'PUT', body: { [campo]: valor } }); const vis = (el.type==='date' && document.getElementById(el.id+'_text')) || el; vis.style.borderColor = 'var(--credit)'; setTimeout(()=>{ vis.style.borderColor=''; }, 900); }
         catch(e){ toast(e.message,'err'); }
       });
     });
@@ -11079,7 +11086,7 @@ function ruralRenderCadastro(){
             <option value="3" ${Number(p.situacao_especial)===3?'selected':''}>Saída definitiva do País</option>
           </select>
         </div>
-        <div class="field" style="max-width:170px;"><label>Data da situação especial</label><input type="date" class="inp" id="rpDataSitEspecial" value="${esc(p.data_situacao_especial||'')}"></div>
+        <div class="field" style="max-width:170px;"><label>Data da situação especial</label>${dateInputHtml('rpDataSitEspecial', p.data_situacao_especial||'')}</div>
       </div>
       <b style="display:block; margin-top:10px;">Signatário (contador)</b>
       <p class="mut" style="font-size:12px; margin:4px 0 8px;">Registro 9999. Os campos são opcionais no leiaute, mas o e-CAC costuma cobrar.</p>
@@ -11170,6 +11177,7 @@ function ruralRenderCadastro(){
 
   const $ = id=>document.getElementById(id);
   const v = id=>($(id)?$(id).value.trim():'');
+  if($('rpDataSitEspecial')) setupDatePicker('rpDataSitEspecial', 'rpDataSitEspecial_text');
   if($('rpSalvar')) $('rpSalvar').addEventListener('click', async ev=>{
     ev.target.disabled = true;
     try{
@@ -17530,7 +17538,7 @@ async function finRenderRelatorios(basePath, containerId){
     const btnGran = g=>`<button type="button" class="btn small fin-gran${g===gran?' primary':''}" data-gran="${g}" style="${g===gran?'':'background:var(--paper);'}">${GRAN_INFO[g].label}</button>`;
     box.innerHTML = `
     <div class="row" style="gap:8px; justify-content:flex-end; align-items:flex-end; flex-wrap:wrap; margin-bottom:10px;">
-      <div class="field" style="margin:0 auto 0 0; min-width:230px;"><label title="Títulos em aberto com vencimento anterior a esta data ficam fora de A receber, A pagar e do fluxo projetado. Deixe em branco pra considerar tudo.">Considerar vencimentos a partir de</label><input id="finRelDesde" type="date" value="${esc(FIN_REL_DESDE)}"></div>
+      <div class="field" style="margin:0 auto 0 0; min-width:230px;"><label title="Títulos em aberto com vencimento anterior a esta data ficam fora de A receber, A pagar e do fluxo projetado. Deixe em branco pra considerar tudo.">Considerar vencimentos a partir de</label>${dateInputHtml('finRelDesde', FIN_REL_DESDE)}</div>
       <a class="btn small" href="/api${basePath}/relatorios/pdf" target="_blank" rel="noopener">📄 Exportar PDF</a>
       <a class="btn small" href="/api${basePath}/relatorios/csv">📊 Exportar Excel</a>
     </div>
@@ -17585,9 +17593,11 @@ async function finRenderRelatorios(basePath, containerId){
     </div>
     <div id="finRelExtras"></div>`;
     box.querySelectorAll('.fin-gran').forEach(b=> b.addEventListener('click', ()=> render(b.dataset.gran)));
+    // Calendário padrão do sistema (antes era o nativo do navegador, fora do tema). Apagar a data = considerar tudo.
+    setupDatePicker('finRelDesde', 'finRelDesde_text');
     document.getElementById('finRelDesde').addEventListener('change', async ev=>{
-      try{ await api(basePath+'/relatorios/desde', { method:'PUT', body:{ desde: ev.target.value } }); render(gran); }
-      catch(e){ toast(e.message,'err'); ev.target.value = FIN_REL_DESDE; }
+      try{ await api(basePath+'/relatorios/desde', { method:'PUT', body:{ desde: ev.target.value } }); closeCalendar(); render(gran); }
+      catch(e){ toast(e.message,'err'); ev.target.value = FIN_REL_DESDE; if(ev.target._syncText) ev.target._syncText(); }
     });
     box.querySelectorAll('.fin-drill').forEach(el=> el.addEventListener('click', ()=> finAbrirTitulosResumo(basePath, el.dataset.tipo, el.dataset.bucket, el.dataset.label)));
     document.getElementById('finRelExtras').innerHTML = `
@@ -25304,7 +25314,7 @@ async function obrAgendaEcacModal(){
       </div>
       <div class="field"><label>Datas avulsas (uma vez só)</label>
         <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
-          <input type="date" id="agEcacData" min="${hojeIso}" style="max-width:190px;">
+          <div style="max-width:190px;">${dateInputHtml('agEcacData', '')}</div>
           <button type="button" class="btn small" id="agEcacAddData">+ Adicionar data</button>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
@@ -25317,7 +25327,8 @@ async function obrAgendaEcacModal(){
       ${salvo.ultimaData?`<div style="font-size:11.5px; color:var(--ink-soft);">Última rodada automática: ${esc(dataBr(salvo.ultimaData))}.</div>`:''}`;
     document.getElementById('agEcacAtivo').addEventListener('change', e=>{ cfg.ativo = e.target.checked; sync(); });
     box.querySelectorAll('.agEcacDia').forEach(b=>b.addEventListener('click', ()=>{ const d = Number(b.dataset.dia); cfg.dias = cfg.dias.includes(d) ? cfg.dias.filter(x=>x!==d) : [...cfg.dias, d].sort((a,b)=>a-b); render(); sync(); }));
-    document.getElementById('agEcacAddData').addEventListener('click', ()=>{ const v = document.getElementById('agEcacData').value; if(!v){ toast('Escolha a data.','err'); return; } if(!cfg.datas.includes(v)) cfg.datas = [...cfg.datas, v].sort(); render(); sync(); });
+    setupDatePicker('agEcacData', 'agEcacData_text');
+    document.getElementById('agEcacAddData').addEventListener('click', ()=>{ const v = document.getElementById('agEcacData').value; if(!v){ toast('Escolha a data.','err'); return; } if(v < hojeIso){ toast('Escolha uma data de hoje em diante.','err'); return; } if(!cfg.datas.includes(v)) cfg.datas = [...cfg.datas, v].sort(); render(); sync(); });
     box.querySelectorAll('.agEcacRemData').forEach(a=>a.addEventListener('click', ev=>{ ev.preventDefault(); cfg.datas = cfg.datas.filter(x=>x!==a.dataset.data); render(); sync(); }));
     document.getElementById('agEcacHora').addEventListener('change', e=>{ cfg.hora = Number(e.target.value); sync(); });
   }
