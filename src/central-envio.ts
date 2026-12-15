@@ -620,7 +620,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   // Nada é extraído nem gravado. Empresa e competência só valem quando são as mesmas em todos os PDFs.
   async function identificarZip(escId: number, setor: string, conteudo: Buffer, nomeZip: string) {
     const linhas: string[] = [], vistos = new Set<string>();
-    const empresas = new Map<number, { nome: string; cnpj: string | null }>(), comps = new Set<string>();
+    const empresas = new Map<number, { id: number; nome: string; cnpj: string | null; n: number }>(), comps = new Set<string>();
     let pdfs = 0, bytes = 0, semEmpresa = 0, outros = 0, parou = false;
     const abrir = async (buf: Buffer, nivel: number, prefixo: string): Promise<void> => {
       const zip = await JSZip.loadAsync(buf);
@@ -639,21 +639,45 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
           pdfs++;
           const a = await analisarPdf(escId, setor, b, nome);
           const emp = a.empresaId ? (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(a.empresaId) as any)?.nome : null;
-          if (a.empresaId) empresas.set(a.empresaId, { nome: emp || "", cnpj: a.cnpj }); else semEmpresa++;
+          if (a.empresaId) empresas.set(a.empresaId, { id: a.empresaId, nome: emp || "", cnpj: a.cnpj, n: (empresas.get(a.empresaId)?.n || 0) + 1 }); else semEmpresa++;
           if (a.competencia) comps.add(a.competencia);
           linhas.push(`${caminho} — ${a.titulo}`);
         } catch { outros++; linhas.push(`${caminho} (não foi possível ler)`); }
       }
     };
     try { await abrir(conteudo, 0, ""); } catch { linhas.push("Pacote com senha ou corrompido: não deu para ver o conteúdo."); }
-    const unica = empresas.size === 1 && !semEmpresa && !parou ? [...empresas.entries()][0] : null;
+    const lista = [...empresas.values()];
+    const completo = lista.length > 0 && !semEmpresa && !parou;
+    // Várias empresas do mesmo cliente: se todas têm exatamente os mesmos contatos ativos, o pacote vai para as mesmas
+    // pessoas de qualquer jeito. Fica no nome da que tem mais PDFs; no empate, a citada nos nomes de arquivo e, por fim,
+    // a cadastrada primeiro. Contatos diferentes: não escolhe, quem decide é o usuário.
+    const contatos = (id: number) => { const c = contatosDaEmpresa(id); return [...c.whatsapp.map((x) => x.telefone.replace(/\D/g, "")), ...c.email.map((x) => x.email.trim().toLowerCase())].sort().join("|"); };
+    const mesmoContato = lista.length > 1 && !!contatos(lista[0].id) && lista.every((x) => contatos(x.id) === contatos(lista[0].id));
+    const nomes = norm(`${nomeZip} ${linhas.map((l) => l.split(" — ")[0]).join(" ")}`);
+    const citada = (x: { nome: string }) => { const p = norm(x.nome).split(/\s+/)[0] || ""; return p.length >= 4 && nomes.includes(p) ? 1 : 0; };
+    const principal = completo && (lista.length === 1 || mesmoContato) ? [...lista].sort((x, y) => y.n - x.n || citada(y) - citada(x) || x.id - y.id)[0] : null;
     const competencia = comps.size === 1 ? [...comps][0] : null;
     return {
-      pdfs, empresaId: unica ? unica[0] : null, cnpj: unica ? unica[1].cnpj : null, competencia,
-      texto: linhas.join("\n"), resumo: JSON.stringify({ pdfs, outros, semEmpresa, empresas: [...empresas.values()].map((x) => x.nome) }),
-      titulo: tituloZip(nomeZip, unica ? unica[1].nome : null, competencia),
+      pdfs, empresaId: principal?.id ?? null, unica: lista.length === 1, competencia, cnpj: principal?.cnpj ?? null,
+      texto: linhas.join("\n"), resumo: JSON.stringify({ pdfs, outros, semEmpresa, mesmoContato, empresas: lista.map((x) => x.nome) }),
+      titulo: tituloZip(TIPO_ZIP, principal?.nome, competencia),
     };
   }
+  const TIPO_ZIP = "Vários";
+  async function relerZip(doc: any): Promise<string> {
+    const z = await identificarZip(doc.escritorio_id, doc.setor, fs.readFileSync(doc.arquivo_path), doc.nome_arquivo);
+    // Pacote com várias empresas: a empresa escolhida à mão continua valendo.
+    const empresaId = (z.unica ? z.empresaId : null) ?? doc.empresa_id ?? z.empresaId, competencia = z.competencia ?? doc.competencia;
+    const nomeEmp = empresaId ? (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empresaId) as any)?.nome : null;
+    const tipoNome = doc.tipo_nome || TIPO_ZIP, titulo = tituloZip(tipoNome, nomeEmp, competencia);
+    db.prepare(`UPDATE central_envio_docs SET tipo_nome=?, empresa_id=?, cnpj=?, competencia=?, titulo=?, texto_amostra=?, conteudo_zip=? WHERE id=? AND status='pendente'`).run(tipoNome, empresaId, z.cnpj ?? doc.cnpj, competencia, titulo, z.texto.slice(0, 20000), z.resumo, doc.id);
+    return titulo;
+  }
+  // Pacotes que entraram antes do tipo "Vários": completa o tipo e a empresa.
+  setTimeout(async () => {
+    for (const doc of db.prepare(`SELECT * FROM central_envio_docs WHERE status = 'pendente' AND tipo_nome IS NULL AND arquivo_path LIKE '%.zip'`).all() as any[])
+      try { await relerZip(doc); } catch (e: any) { console.error(`[central-envio] reler ${doc.nome_arquivo}:`, e.message); }
+  }, 5_000).unref();
   const tituloZip = (nomeZip: string, empresa: string | null | undefined, competencia: string | null) => [String(nomeZip).replace(/\.zip$/i, ""), empresa, competencia].filter(Boolean).join(" - ");
   // .zip na pasta entra como UM documento, do jeito que está, sem extrair (pedido do usuário, 2026-12-15).
   async function processarZip(escId: number, cred: Cred, arq: any, raiz: { pastaId: string; setor: string; userId: number | null }): Promise<number> {
@@ -670,9 +694,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const destino = path.join(dir, `${Date.now()}-${crypto.createHash("md5").update(conteudo).digest("hex").slice(0, 12)}.zip`);
     fs.writeFileSync(destino, conteudo);
     db.prepare(
-      `INSERT INTO central_envio_docs (escritorio_id, setor, user_id, pasta_id, drive_file_id, nome_arquivo, modificado_em, md5, tamanho, empresa_id, cnpj, competencia, titulo, arquivo_path, versao, texto_amostra, conteudo_zip)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(escId, raiz.setor, raiz.userId, raiz.pastaId, arq.id, arq.name, arq.modifiedTime, md5, conteudo.length, z.empresaId, z.cnpj, z.competencia, z.titulo, destino, versao, z.texto.slice(0, 20000), z.resumo);
+      `INSERT INTO central_envio_docs (escritorio_id, setor, user_id, pasta_id, drive_file_id, nome_arquivo, modificado_em, md5, tamanho, tipo_nome, empresa_id, cnpj, competencia, titulo, arquivo_path, versao, texto_amostra, conteudo_zip)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(escId, raiz.setor, raiz.userId, raiz.pastaId, arq.id, arq.name, arq.modifiedTime, md5, conteudo.length, TIPO_ZIP, z.empresaId, z.cnpj, z.competencia, z.titulo, destino, versao, z.texto.slice(0, 20000), z.resumo);
     marcar(z.pdfs, 1);
     return 1;
   }
@@ -1086,7 +1110,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const emp = b.empresaId ? (db.prepare(`SELECT id, nome FROM empresas WHERE id = ? AND escritorio_id = ?`).get(Number(b.empresaId), user.escritorioId) as any) : null;
     const colab = b.colaborador !== undefined ? String(b.colaborador || "").trim() || null : doc.colaborador_nome;
     const comp = b.competencia !== undefined ? String(b.competencia || "").trim() || null : doc.competencia;
-    const tipoNome = b.tipoId !== undefined ? tipo?.nome || null : doc.tipo_nome;
+    const tipoNome = b.tipoId !== undefined ? tipo?.nome || (ehZipDoc(doc) ? TIPO_ZIP : null) : doc.tipo_nome;
     const empId = b.empresaId !== undefined ? emp?.id ?? null : doc.empresa_id;
     const empNome = empId ? (emp?.nome || (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empId) as any)?.nome) : null;
     const titulo = [tipoNome || String(doc.nome_arquivo).replace(/\.(pdf|zip)$/i, ""), colab, empNome, comp].filter(Boolean).join(" - ");
@@ -1105,13 +1129,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     if (doc.e_grupo) return res.status(409).json({ error: "Este PDF junta vários arquivos da mesma empresa. Solte de novo os arquivos na pasta se precisar reler algum." });
     if (!fs.existsSync(doc.arquivo_path)) return res.status(404).json({ error: "O arquivo não está mais no servidor." });
     if (ehZipDoc(doc)) {
-      const z = await identificarZip(doc.escritorio_id, doc.setor, fs.readFileSync(doc.arquivo_path), doc.nome_arquivo);
-      // Pacote com várias empresas: a empresa escolhida à mão continua valendo.
-      const empresaId = z.empresaId ?? doc.empresa_id, competencia = z.competencia ?? doc.competencia;
-      const nomeEmp = empresaId ? (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empresaId) as any)?.nome : null;
-      const titulo = tituloZip(doc.tipo_nome || doc.nome_arquivo, nomeEmp, competencia);
-      db.prepare(`UPDATE central_envio_docs SET empresa_id=?, cnpj=?, competencia=?, titulo=?, texto_amostra=?, conteudo_zip=? WHERE id=?`).run(empresaId, z.cnpj ?? doc.cnpj, competencia, titulo, z.texto.slice(0, 20000), z.resumo, doc.id);
-      return res.json({ ok: true, titulo });
+      return res.json({ ok: true, titulo: await relerZip(doc) });
     }
     const a = await analisarPdf(doc.escritorio_id, doc.setor, fs.readFileSync(doc.arquivo_path), doc.nome_arquivo);
     db.prepare(`UPDATE central_envio_docs SET tipo_id=?, tipo_nome=?, empresa_id=?, cnpj=?, colaborador_nome=?, cpf=?, competencia=?, titulo=?, texto_amostra=? WHERE id=?`)

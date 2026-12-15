@@ -26836,6 +26836,7 @@ async function centralEnvioMontar(escopo, box){
 function cenvZipAviso(z){
   if(!z) return '';
   const emp = z.empresas||[];
+  if(emp.length>1 && z.mesmoContato) return `<div style="margin-top:3px; font-size:12px; color:var(--ink-soft);">Documentos de ${emp.length} empresas com o mesmo contato: ${emp.map(esc).join('; ')}</div>`;
   return emp.length>1 ? `<div style="margin-top:3px; font-size:12px; color:var(--danger,#b3261e);">⚠ Tem documentos de ${emp.length} empresas: ${emp.map(esc).join('; ')}</div>`
     : (z.semEmpresa && emp.length ? `<div style="margin-top:3px; font-size:12px; color:var(--ink-soft);">${z.semEmpresa} PDF(s) dentro sem empresa identificada.</div>` : '');
 }
@@ -26985,9 +26986,9 @@ async function cenvEditarModal(doc, escopo, recarregar){
   });
   // Tipo do documento com busca (a lista é longa) — reaproveita o combo filtrável, com "— sem tipo —".
   let tipoSel = doc.tipoId || '';
-  setupComboSelect('cenvTipoCombo', [{ id:'', label:'— sem tipo —' }, ...tipos.map(t=>({ id:t.id, label:t.nome }))], v=>{ tipoSel = v || ''; });
+  setupComboSelect('cenvTipoCombo', [{ id:'', label:doc.zip?'Vários':'— sem tipo —' }, ...tipos.map(t=>({ id:t.id, label:t.nome }))], v=>{ tipoSel = v || ''; });
   { const root = document.getElementById('cenvTipoCombo'); const t = tipos.find(x=>x.id===doc.tipoId);
-    root.querySelector('.combo-input').value = t ? t.nome : ''; root.querySelector('.combo-value').value = t ? t.id : ''; }
+    root.querySelector('.combo-input').value = t ? t.nome : (doc.zip?'Vários':''); root.querySelector('.combo-value').value = t ? t.id : ''; }
   let empId = doc.empresaId || null;
   setupComboSelect('cenvEmpCombo', empresas.filter(e=>e.ativo).map(e=>({ id:e.id, label:e.nome })), v=>{ empId = v ? Number(v) : null; });
   if(empId){ const e = empresas.find(x=>x.id===empId); const root = document.getElementById('cenvEmpCombo'); if(e){ root.querySelector('.combo-input').value = e.nome; root.querySelector('.combo-value').value = e.id; } }
