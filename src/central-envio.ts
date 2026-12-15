@@ -334,7 +334,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   `);
 
   const colsDocs = (db.prepare(`PRAGMA table_info(central_envio_docs)`).all() as any[]).map((c) => c.name);
-  for (const [col, ddl] of [["texto_amostra", "TEXT"], ["grupo_id", "INTEGER"], ["e_grupo", "INTEGER NOT NULL DEFAULT 0"], ["grupo_chave", "TEXT"], ["n_arquivos", "INTEGER NOT NULL DEFAULT 1"]] as const)
+  for (const [col, ddl] of [["texto_amostra", "TEXT"], ["grupo_id", "INTEGER"], ["e_grupo", "INTEGER NOT NULL DEFAULT 0"], ["grupo_chave", "TEXT"], ["n_arquivos", "INTEGER NOT NULL DEFAULT 1"], ["conteudo_zip", "TEXT"]] as const)
     if (!colsDocs.includes(col)) db.exec(`ALTER TABLE central_envio_docs ADD COLUMN ${col} ${ddl}`);
   if (!(db.prepare(`PRAGMA table_info(central_envio_tipos)`).all() as any[]).some((c) => c.name === "agrupar")) db.exec(`ALTER TABLE central_envio_tipos ADD COLUMN agrupar INTEGER NOT NULL DEFAULT 0`);
   // Liga o tipo a um modelo da grade "Envio de Documentos" (envio_templates) — ver
@@ -429,6 +429,22 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   // ------------------------------------------------------------ varredura
   const emVarredura = new Set<number>();
   const zipRetroativo = new Set<number>();
+  // Zips lidos quando o site ainda extraía os PDFs (14-15/12/2026): os PDFs extraídos que seguem pendentes vão para
+  // Dispensados (dá para voltar) e o pacote é lido de novo, agora inteiro. Zip já guardado como documento não é tocado.
+  for (const z of db.prepare(`SELECT z.escritorio_id, z.drive_file_id FROM central_envio_zips z WHERE z.n_pdfs > 0 AND NOT EXISTS (SELECT 1 FROM central_envio_docs x WHERE x.escritorio_id = z.escritorio_id AND x.drive_file_id = z.drive_file_id)`).all() as any[]) {
+    db.prepare(`UPDATE central_envio_docs SET status = 'ignorado' WHERE escritorio_id = ? AND drive_file_id LIKE ? AND status = 'pendente'`).run(z.escritorio_id, `${z.drive_file_id}:%`);
+    db.prepare(`DELETE FROM central_envio_zips WHERE escritorio_id = ? AND drive_file_id = ?`).run(z.escritorio_id, z.drive_file_id);
+  }
+  // O documento guardado é um .zip (vai ao cliente fechado, do jeito que veio) ou um PDF?
+  const ehZipDoc = (doc: any) => /\.zip$/i.test(String(doc?.arquivo_path || ""));
+  const mimeDoc = (doc: any) => (ehZipDoc(doc) ? "application/zip" : "application/pdf");
+  // Nome do anexo: PDF sai com o título; o .zip mantém o nome original do arquivo.
+  const nomeAnexo = (doc: any) => {
+    if (!ehZipDoc(doc)) return `${nomeArquivoSeguro(doc.titulo)}.pdf`;
+    const original = doc.nome_arquivo || (doc.doc_id ? (db.prepare(`SELECT nome_arquivo FROM central_envio_docs WHERE id = ?`).get(doc.doc_id) as any)?.nome_arquivo : null) || doc.titulo;
+    return `${nomeArquivoSeguro(String(original).replace(/\.zip$/i, ""))}.zip`;
+  };
+  const ZIP_META = "O WhatsApp oficial (Meta) não aceita arquivo .zip. Envie pela conversa (atendimento) ou por e-mail.";
   const varreduraManual = new Set<number>(); // leitura pedida pela pessoa (só ela mostra "Lendo…" na tela)
   // Descobre a qual pasta configurada (raiz) um PDF pertence subindo pelos "pais" — só das pastas dos arquivos que mudaram,
   // em vez de listar todas as subpastas do Drive (que podem ser milhares). O caminho de cada pasta fica em cache.
@@ -600,44 +616,65 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     return true;
   }
 
-  // .zip na pasta: cada PDF de dentro entra como se tivesse sido colocado solto (inclusive em subpastas e em zip dentro
-  // de zip). O mesmo PDF — repetido no pacote ou já lido antes — não entra duas vezes.
+  // Abre o .zip só na memória, para saber de quem é e o que tem dentro (inclusive em subpastas e em zip dentro de zip).
+  // Nada é extraído nem gravado. Empresa e competência só valem quando são as mesmas em todos os PDFs.
+  async function identificarZip(escId: number, setor: string, conteudo: Buffer, nomeZip: string) {
+    const linhas: string[] = [], vistos = new Set<string>();
+    const empresas = new Map<number, { nome: string; cnpj: string | null }>(), comps = new Set<string>();
+    let pdfs = 0, bytes = 0, semEmpresa = 0, outros = 0, parou = false;
+    const abrir = async (buf: Buffer, nivel: number, prefixo: string): Promise<void> => {
+      const zip = await JSZip.loadAsync(buf);
+      for (const e of Object.values(zip.files).filter((x) => !x.dir && !/(^|\/)(__MACOSX\/|\.)/.test(x.name))) {
+        if (parou) return;
+        const caminho = prefixo + e.name, nome = e.name.split("/").pop() || e.name, ehZip = /\.zip$/i.test(nome);
+        if (!ehZip && !/\.pdf$/i.test(nome)) { outros++; linhas.push(caminho); continue; }
+        if (pdfs >= 500 || bytes + (Number((e as any)._data?.uncompressedSize) || 0) > 200 * 1024 * 1024) { parou = true; linhas.push("(pacote grande: o restante não foi conferido)"); return; }
+        try {
+          const b = await e.async("nodebuffer");
+          bytes += b.length;
+          if (ehZip) { if (nivel < 2) await abrir(b, nivel + 1, `${caminho} › `); else { outros++; linhas.push(caminho); } continue; }
+          const h = crypto.createHash("md5").update(b).digest("hex");
+          if (vistos.has(h)) { linhas.push(`${caminho} (repetido)`); continue; }
+          vistos.add(h);
+          pdfs++;
+          const a = await analisarPdf(escId, setor, b, nome);
+          const emp = a.empresaId ? (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(a.empresaId) as any)?.nome : null;
+          if (a.empresaId) empresas.set(a.empresaId, { nome: emp || "", cnpj: a.cnpj }); else semEmpresa++;
+          if (a.competencia) comps.add(a.competencia);
+          linhas.push(`${caminho} — ${a.titulo}`);
+        } catch { outros++; linhas.push(`${caminho} (não foi possível ler)`); }
+      }
+    };
+    try { await abrir(conteudo, 0, ""); } catch { linhas.push("Pacote com senha ou corrompido: não deu para ver o conteúdo."); }
+    const unica = empresas.size === 1 && !semEmpresa && !parou ? [...empresas.entries()][0] : null;
+    const competencia = comps.size === 1 ? [...comps][0] : null;
+    return {
+      pdfs, empresaId: unica ? unica[0] : null, cnpj: unica ? unica[1].cnpj : null, competencia,
+      texto: linhas.join("\n"), resumo: JSON.stringify({ pdfs, outros, semEmpresa, empresas: [...empresas.values()].map((x) => x.nome) }),
+      titulo: tituloZip(nomeZip, unica ? unica[1].nome : null, competencia),
+    };
+  }
+  const tituloZip = (nomeZip: string, empresa: string | null | undefined, competencia: string | null) => [String(nomeZip).replace(/\.zip$/i, ""), empresa, competencia].filter(Boolean).join(" - ");
+  // .zip na pasta entra como UM documento, do jeito que está, sem extrair (pedido do usuário, 2026-12-15).
   async function processarZip(escId: number, cred: Cred, arq: any, raiz: { pastaId: string; setor: string; userId: number | null }): Promise<number> {
     const md5 = arq.md5Checksum || `${arq.modifiedTime}-${arq.size}`;
     if (db.prepare(`SELECT 1 FROM central_envio_zips WHERE escritorio_id = ? AND drive_file_id = ? AND md5 = ?`).get(escId, arq.id, md5)) return 0;
+    if (db.prepare(`SELECT 1 FROM central_envio_docs WHERE escritorio_id = ? AND drive_file_id = ? AND md5 = ?`).get(escId, arq.id, md5)) return 0;
     const marcar = (pdfs: number, novos: number) => db.prepare(`INSERT OR REPLACE INTO central_envio_zips (escritorio_id, drive_file_id, md5, nome, n_pdfs, n_novos) VALUES (?, ?, ?, ?, ?, ?)`).run(escId, arq.id, md5, arq.name, pdfs, novos);
     if (Number(arq.size) > 40 * 1024 * 1024) { registrarLog(escId, arq.id, arq.name, "", "Arquivo .zip maior que 40 MB — não é lido."); marcar(0, 0); return 0; }
     const conteudo = await driveBaixar(escId, cred, arq.id);
-    let pdfs = 0, novos = 0, bytes = 0;
-    const vistos = new Set<string>();
-    const abrir = async (buf: Buffer, nivel: number): Promise<void> => {
-      const zip = await JSZip.loadAsync(buf);
-      // PDFs soltos antes dos zips internos: se o conteúdo se repete, vale o de fora.
-      const entradas = Object.values(zip.files).filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\.)/.test(e.name)).sort((x, y) => Number(/\.zip$/i.test(x.name)) - Number(/\.zip$/i.test(y.name)));
-      for (const e of entradas) {
-        const nome = e.name.split("/").pop() || e.name;
-        if (/\.(rar|7z)$/i.test(nome)) { registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, "Arquivo .rar/.7z dentro do .zip — não é lido. Coloque os PDFs soltos ou em .zip."); continue; }
-        const ehZip = /\.zip$/i.test(nome);
-        if (!ehZip && !/\.pdf$/i.test(nome)) continue;
-        try {
-          if (pdfs >= 500 || bytes + (Number((e as any)._data?.uncompressedSize) || 0) > 200 * 1024 * 1024) { registrarLog(escId, arq.id, arq.name, "", "O .zip passa de 500 PDFs ou 200 MB — o restante não foi lido."); return; }
-          const b = await e.async("nodebuffer");
-          bytes += b.length;
-          if (ehZip) { if (nivel < 2) await abrir(b, nivel + 1); else registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, "Zip dentro de zip em níveis demais — não é lido."); continue; }
-          pdfs++;
-          const md5Pdf = crypto.createHash("md5").update(b).digest("hex");
-          if (vistos.has(md5Pdf)) continue;
-          vistos.add(md5Pdf);
-          if (db.prepare(`SELECT 1 FROM central_envio_docs WHERE escritorio_id = ? AND md5 = ?`).get(escId, md5Pdf)) { registrarLog(escId, `${arq.id}:${md5Pdf}`, nome, arq.name, "Este mesmo PDF já tinha sido lido antes — não entrou de novo."); continue; }
-          await gravarPdf(escId, { id: `${arq.id}:${md5Pdf}`, name: nome, modifiedTime: arq.modifiedTime }, b, md5Pdf, raiz);
-          novos++;
-        } catch (err: any) { registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, `Erro ao ler o arquivo de dentro do .zip: ${err.message}`); }
-      }
-    };
-    try { await abrir(conteudo, 0); } catch (err: any) { registrarLog(escId, arq.id, arq.name, "", `Não consegui abrir o .zip (com senha ou corrompido): ${err.message}`); }
-    if (!pdfs) registrarLog(escId, arq.id, arq.name, "", "Nenhum PDF encontrado dentro do .zip.");
-    marcar(pdfs, novos);
-    return novos;
+    const z = await identificarZip(escId, raiz.setor, conteudo, arq.name);
+    const versao = ((db.prepare(`SELECT COUNT(*) n FROM central_envio_docs WHERE escritorio_id = ? AND drive_file_id = ?`).get(escId, arq.id) as any).n || 0) + 1;
+    const dir = path.join(d.uploadsDir, "central-envio", String(escId));
+    fs.mkdirSync(dir, { recursive: true });
+    const destino = path.join(dir, `${Date.now()}-${crypto.createHash("md5").update(conteudo).digest("hex").slice(0, 12)}.zip`);
+    fs.writeFileSync(destino, conteudo);
+    db.prepare(
+      `INSERT INTO central_envio_docs (escritorio_id, setor, user_id, pasta_id, drive_file_id, nome_arquivo, modificado_em, md5, tamanho, empresa_id, cnpj, competencia, titulo, arquivo_path, versao, texto_amostra, conteudo_zip)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(escId, raiz.setor, raiz.userId, raiz.pastaId, arq.id, arq.name, arq.modifiedTime, md5, conteudo.length, z.empresaId, z.cnpj, z.competencia, z.titulo, destino, versao, z.texto.slice(0, 20000), z.resumo);
+    marcar(z.pdfs, 1);
+    return 1;
   }
 
   async function varrer(escId: number, opts: { dias?: number } = {}): Promise<{ novos: number }> {
@@ -824,7 +861,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   // "Por que meu arquivo não apareceu?": arquivos que a leitura viu e não pôde usar (pasta não lida, erro, grande demais).
   const situacaoZip = (escId: number, fileId: string): string => {
     const z = db.prepare(`SELECT n_pdfs, n_novos FROM central_envio_zips WHERE escritorio_id = ? AND drive_file_id = ? ORDER BY lido_em DESC LIMIT 1`).get(escId, fileId) as any;
-    return z ? `ZIP lido: ${z.n_pdfs} PDF(s) dentro, ${z.n_novos} novo(s)` : "ZIP visível, AINDA NÃO lido";
+    return z ? (z.n_novos ? `ZIP lido: entrou inteiro, com ${z.n_pdfs} PDF(s) dentro` : "ZIP maior que 40 MB, não lido") : "ZIP visível, AINDA NÃO lido";
   };
   app.get("/api/central-envio/diagnostico", d.blockCliente, async (req, res) => {
     const user = (req as any).user;
@@ -893,7 +930,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
        WHERE x.escritorio_id = ? AND x.setor IN (${marcas}) AND x.status = '${statusLista}' AND (LOWER(x.titulo) LIKE ? OR LOWER(COALESCE(e.nome,'')) LIKE ?)
        ORDER BY x.id DESC LIMIT 500`
     ).all(esc, ...setores, busca, busca) as any[];
-    res.json({ itens: rows.map((r) => ({ id: r.id, setor: r.setor, titulo: r.titulo, tipoId: r.tipo_id, tipoNome: r.tipo_nome, empresaId: r.empresa_id, empresaNome: r.empresa_nome, colaborador: r.colaborador_nome, cpf: r.cpf, competencia: r.competencia, arquivo: r.nome_arquivo, grupo: !!r.e_grupo, nArquivos: r.n_arquivos, versao: r.versao, modificadoEm: r.modificado_em, criadoEm: r.criado_em })) });
+    res.json({ itens: rows.map((r) => ({ id: r.id, setor: r.setor, titulo: r.titulo, tipoId: r.tipo_id, tipoNome: r.tipo_nome, empresaId: r.empresa_id, empresaNome: r.empresa_nome, colaborador: r.colaborador_nome, cpf: r.cpf, competencia: r.competencia, arquivo: r.nome_arquivo, grupo: !!r.e_grupo, nArquivos: r.n_arquivos, zip: ehZipDoc(r) ? JSON.parse(r.conteudo_zip || "{}") : null, versao: r.versao, modificadoEm: r.modificado_em, criadoEm: r.criado_em })) });
   });
   // Monitor (painel do CRM e página 2 da TV): por setor, pendentes / agendados / enviados (hoje, mês) e as listas por trás de cada número.
   app.get("/api/central-envio/painel", d.blockCliente, (req, res) => {
@@ -1025,8 +1062,8 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   app.get("/api/central-envio/docs/:id/pdf", d.blockCliente, (req, res) => {
     const doc = docDoUsuario(req, res); if (!doc) return;
     if (!fs.existsSync(doc.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado no servidor." });
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(nomeArquivoSeguro(doc.titulo) + ".pdf")}`);
+    res.setHeader("Content-Type", mimeDoc(doc));
+    res.setHeader("Content-Disposition", `${ehZipDoc(doc) ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(nomeAnexo(doc))}`);
     res.sendFile(path.resolve(doc.arquivo_path));
   });
   app.get("/api/central-envio/enviados/:id/pdf", d.blockCliente, (req, res) => {
@@ -1034,8 +1071,8 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const e = db.prepare(`SELECT * FROM central_envio_enviados WHERE id = ? AND escritorio_id = ?`).get(Number(req.params.id), user.escritorioId) as any;
     if (!e || !e.arquivo_path || !d.hasPermissao(user, e.setor, "visualizar")) return res.status(404).json({ error: "Arquivo não encontrado." });
     if (!fs.existsSync(e.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado no servidor." });
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(nomeArquivoSeguro(e.titulo) + ".pdf")}`);
+    res.setHeader("Content-Type", mimeDoc(e));
+    res.setHeader("Content-Disposition", `${ehZipDoc(e) ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(nomeAnexo(e))}`);
     res.sendFile(path.resolve(e.arquivo_path));
   });
   // Correção manual do que o site leu (tipo, empresa, colaborador, competência) — o título é refeito.
@@ -1052,7 +1089,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const tipoNome = b.tipoId !== undefined ? tipo?.nome || null : doc.tipo_nome;
     const empId = b.empresaId !== undefined ? emp?.id ?? null : doc.empresa_id;
     const empNome = empId ? (emp?.nome || (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empId) as any)?.nome) : null;
-    const titulo = [tipoNome || String(doc.nome_arquivo).replace(/\.pdf$/i, ""), colab, empNome, comp].filter(Boolean).join(" - ");
+    const titulo = [tipoNome || String(doc.nome_arquivo).replace(/\.(pdf|zip)$/i, ""), colab, empNome, comp].filter(Boolean).join(" - ");
     db.prepare(`UPDATE central_envio_docs SET tipo_id=?, tipo_nome=?, empresa_id=?, colaborador_nome=?, competencia=?, titulo=? WHERE id=?`).run(b.tipoId !== undefined ? tipo?.id ?? null : doc.tipo_id, tipoNome, empId, colab, comp, titulo, doc.id);
     res.json({ ok: true, titulo });
   });
@@ -1067,6 +1104,15 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     if (doc.status !== "pendente") return res.status(409).json({ error: "Só documentos pendentes podem ser relidos." });
     if (doc.e_grupo) return res.status(409).json({ error: "Este PDF junta vários arquivos da mesma empresa. Solte de novo os arquivos na pasta se precisar reler algum." });
     if (!fs.existsSync(doc.arquivo_path)) return res.status(404).json({ error: "O arquivo não está mais no servidor." });
+    if (ehZipDoc(doc)) {
+      const z = await identificarZip(doc.escritorio_id, doc.setor, fs.readFileSync(doc.arquivo_path), doc.nome_arquivo);
+      // Pacote com várias empresas: a empresa escolhida à mão continua valendo.
+      const empresaId = z.empresaId ?? doc.empresa_id, competencia = z.competencia ?? doc.competencia;
+      const nomeEmp = empresaId ? (db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empresaId) as any)?.nome : null;
+      const titulo = tituloZip(doc.tipo_nome || doc.nome_arquivo, nomeEmp, competencia);
+      db.prepare(`UPDATE central_envio_docs SET empresa_id=?, cnpj=?, competencia=?, titulo=?, texto_amostra=?, conteudo_zip=? WHERE id=?`).run(empresaId, z.cnpj ?? doc.cnpj, competencia, titulo, z.texto.slice(0, 20000), z.resumo, doc.id);
+      return res.json({ ok: true, titulo });
+    }
     const a = await analisarPdf(doc.escritorio_id, doc.setor, fs.readFileSync(doc.arquivo_path), doc.nome_arquivo);
     db.prepare(`UPDATE central_envio_docs SET tipo_id=?, tipo_nome=?, empresa_id=?, cnpj=?, colaborador_nome=?, cpf=?, competencia=?, titulo=?, texto_amostra=? WHERE id=?`)
       .run(a.tipoId, a.tipoNome, a.empresaId, a.cnpj, a.colaborador, a.cpf, a.competencia, a.titulo, a.texto.slice(0, 8000), doc.id);
@@ -1123,10 +1169,11 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const telefones: string[] = (Array.isArray(body?.telefones) ? body.telefones : []).map(String);
     const emails: string[] = (Array.isArray(body?.emails) ? body.emails : []).map(String);
     if (!canais.length) return { status: 400, erro: "Escolha WhatsApp e/ou e-mail." };
+    if (ehZipDoc(doc) && canais.includes("whatsapp") && telefones.length && body?.canalWhatsapp === "meta") return { status: 400, erro: ZIP_META };
     const empresa = db.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(doc.empresa_id) as any;
     const permitidos = db.prepare(`SELECT email, telefone FROM empresa_contatos WHERE empresa_id = ?`).all(doc.empresa_id) as any[];
     const pdf = fs.readFileSync(doc.arquivo_path);
-    const nomePdf = `${nomeArquivoSeguro(doc.titulo)}.pdf`;
+    const nomePdf = nomeAnexo(doc);
     const tipo = (doc.tipo_id ? db.prepare(`SELECT texto_whatsapp FROM central_envio_tipos WHERE id = ?`).get(doc.tipo_id) : doc.tipo_nome ? db.prepare(`SELECT texto_whatsapp FROM central_envio_tipos WHERE escritorio_id = ? AND nome = ? LIMIT 1`).get(doc.escritorio_id, doc.tipo_nome) : null) as any;
     const resultados: { canal: string; destino: string; ok: boolean; erro?: string }[] = [];
     const registrar = (canal: string, destino: string, ok: boolean, erro?: string) => {
@@ -1142,7 +1189,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
         try {
           const enviadoId = registrar("whatsapp", tel, true);
           try {
-            await d.enviarWhatsapp(doc.escritorio_id, tel, [{ nome: "empresa_nome", valor: empresa?.nome || "" }, { nome: "descricao", valor: tipo?.texto_whatsapp || doc.titulo }], { nome: nomePdf, tipo: "application/pdf", buffer: pdf }, { tabela: "central_envio_enviados", id: enviadoId }, body?.canalWhatsapp);
+            await d.enviarWhatsapp(doc.escritorio_id, tel, [{ nome: "empresa_nome", valor: empresa?.nome || "" }, { nome: "descricao", valor: tipo?.texto_whatsapp || doc.titulo }], { nome: nomePdf, tipo: mimeDoc(doc), buffer: pdf }, { tabela: "central_envio_enviados", id: enviadoId }, body?.canalWhatsapp);
           } catch (e: any) {
             db.prepare(`UPDATE central_envio_enviados SET status = 'erro', erro = ? WHERE id = ?`).run(String(e.message).slice(0, 300), enviadoId);
             resultados[resultados.length - 1] = { canal: "whatsapp", destino: tel, ok: false, erro: e.message };
@@ -1285,7 +1332,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     res.json({ itens: rows.map((r) => {
       const c = contatosDaEmpresa(r.empresa_id);
       const problema = r.status !== "pendente" ? "Já foi enviado, agendado ou dispensado" : !d.hasPermissao(user, r.setor, "postar") ? "Sem permissão neste setor" : !r.empresa_id ? "Sem empresa — corrija antes" : !fs.existsSync(r.arquivo_path) ? "Arquivo não está no servidor" : !c.whatsapp.length && !c.email.length ? "Empresa sem contato de WhatsApp/e-mail ativo" : null;
-      return { id: r.id, titulo: r.titulo, empresaNome: r.empresa_nome, whatsapp: c.whatsapp, email: c.email, problema };
+      return { id: r.id, titulo: r.titulo, empresaNome: r.empresa_nome, whatsapp: c.whatsapp, email: c.email, problema, zip: ehZipDoc(r) ? JSON.parse(r.conteudo_zip || "{}") : null };
     }) });
   });
   app.post("/api/central-envio/lote", d.blockCliente, (req, res) => {
@@ -1306,7 +1353,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     for (const id of ids) {
       const doc = db.prepare(`SELECT * FROM central_envio_docs WHERE id = ? AND escritorio_id = ?`).get(id, user.escritorioId) as any;
       if (!doc) continue;
-      const motivo = doc.status !== "pendente" ? "já foi enviado, agendado ou dispensado" : !d.hasPermissao(user, doc.setor, "postar") ? "sem permissão neste setor" : !doc.empresa_id ? "sem empresa" : !fs.existsSync(doc.arquivo_path) ? "arquivo não está no servidor" : null;
+      const motivo = doc.status !== "pendente" ? "já foi enviado, agendado ou dispensado" : !d.hasPermissao(user, doc.setor, "postar") ? "sem permissão neste setor" : !doc.empresa_id ? "sem empresa" : !fs.existsSync(doc.arquivo_path) ? "arquivo não está no servidor" : ehZipDoc(doc) && canais.includes("whatsapp") && req.body?.canalWhatsapp === "meta" ? "o WhatsApp oficial (Meta) não aceita .zip — use a conversa ou só e-mail" : null;
       const c = contatosDaEmpresa(doc.empresa_id);
       let telefones: string[], emails: string[];
       if (escolhas) {
@@ -1329,7 +1376,8 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     for (const v of validos) {
       // Mesma empresa e mesmos destinatários saem juntos; se os destinatários marcados forem diferentes, cada grupo sai separado.
       const assinatura = [...v.telefones].sort().join(",") + "|" + [...v.emails].sort().join(",");
-      const chave = req.body?.porEmpresa ? `e${v.doc.empresa_id}|${assinatura}` : `d${v.doc.id}`;
+      // .zip não se junta com PDF: sai sempre na própria mensagem.
+      const chave = req.body?.porEmpresa && !ehZipDoc(v.doc) ? `e${v.doc.empresa_id}|${assinatura}` : `d${v.doc.id}`;
       const g = grupos.get(chave);
       if (g) g.extras.push(v.doc.id); else grupos.set(chave, { ...v, extras: [] });
     }
@@ -1355,6 +1403,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const emails = (Array.isArray(req.body?.emails) ? req.body.emails : []).map(String).filter((e: string) => c.email.some((m: any) => m.email === e));
     if (!canais.length || (!telefones.length && !emails.length)) return res.status(400).json({ error: "Marque pelo menos um destinatário (contatos cadastrados na empresa)." });
     const canalWhatsapp = req.body?.canalWhatsapp === "meta" ? "meta" : "conversa";
+    if (ehZipDoc(doc) && canalWhatsapp === "meta" && canais.includes("whatsapp") && telefones.length) return res.status(400).json({ error: ZIP_META });
     db.prepare(`INSERT INTO central_envio_agendados (escritorio_id, doc_id, agendado_para, canais_json, telefones_json, emails_json, criado_por, criado_por_nome, canal_whatsapp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(doc.escritorio_id, doc.id, quando.toISOString(), JSON.stringify(canais), JSON.stringify(telefones), JSON.stringify(emails), user.id, user.nome, canalWhatsapp);
     db.prepare(`UPDATE central_envio_docs SET status = 'agendado' WHERE id = ?`).run(doc.id);

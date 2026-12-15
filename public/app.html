@@ -26832,8 +26832,15 @@ async function centralEnvioMontar(escopo, box){
   await carregar();
   CENV.timer = setInterval(()=>{ if(!document.hidden && !document.getElementById('modalBg')?.classList.contains('open')) carregar(); }, 10000);
 }
+// .zip com documentos de mais de uma empresa: avisa antes de mandar o pacote para uma delas.
+function cenvZipAviso(z){
+  if(!z) return '';
+  const emp = z.empresas||[];
+  return emp.length>1 ? `<div style="margin-top:3px; font-size:12px; color:var(--danger,#b3261e);">⚠ Tem documentos de ${emp.length} empresas: ${emp.map(esc).join('; ')}</div>`
+    : (z.semEmpresa && emp.length ? `<div style="margin-top:3px; font-size:12px; color:var(--ink-soft);">${z.semEmpresa} PDF(s) dentro sem empresa identificada.</div>` : '');
+}
 function cenvDesenharPendentes(box, itens, escopo, podePostar, recarregar, dispensados){
-  if(!itens.length){ box.innerHTML = dispensados ? '<div class="card"><div class="empty-state">Nenhum documento dispensado.</div></div>' : '<div class="card"><div class="empty-state">Nenhum documento pendente de envio. Coloque os PDFs (ou um .zip com eles) na pasta do Drive — o site confere sozinho a cada 10 segundos.</div></div>'; return; }
+  if(!itens.length){ box.innerHTML = dispensados ? '<div class="card"><div class="empty-state">Nenhum documento dispensado.</div></div>' : '<div class="card"><div class="empty-state">Nenhum documento pendente de envio. Coloque os PDFs (ou um .zip, que vai fechado para o cliente) na pasta do Drive — o site confere sozinho a cada 10 segundos.</div></div>'; return; }
   const selecionaveis = !dispensados && podePostar;
   const nSel = itens.filter(i=>CENV.sel.has(i.id)).length;
   box.innerHTML = `${selecionaveis?`<div class="row" style="gap:8px; align-items:center; margin-bottom:8px; flex-wrap:wrap;">
@@ -26844,16 +26851,17 @@ function cenvDesenharPendentes(box, itens, escopo, podePostar, recarregar, dispe
     <div class="card" style="padding:0; overflow-x:auto;"><table class="data-table">
     <thead><tr>${selecionaveis?'<th style="width:28px;"></th>':''}<th>Documento</th><th>Empresa</th><th>Colaborador</th><th>Competência</th><th>Lido em</th><th></th></tr></thead><tbody>
     ${itens.map(i=>`<tr data-id="${i.id}">${selecionaveis?`<td><input type="checkbox" class="cenvSel" ${CENV.sel.has(i.id)?'checked':''}></td>`:''}
-      <td><b>${esc(i.titulo)}</b><div style="margin-top:3px;">${i.tipoNome?`<span class="tag ok">${esc(i.tipoNome)}</span>`:'<span class="tag warn">Tipo não identificado</span>'}
+      <td><b>${esc(i.titulo)}</b><div style="margin-top:3px;">${i.tipoNome?`<span class="tag ok">${esc(i.tipoNome)}</span>`:i.zip?'':'<span class="tag warn">Tipo não identificado</span>'}
+        ${i.zip?`<span class="tag ok" title="Vai para o cliente fechado, do jeito que está na pasta">📦 ZIP${i.zip.pdfs?` · ${i.zip.pdfs} PDF(s) dentro`:''}</span>`:''}
         ${i.grupo?`<span class="tag ok" title="Todos os PDFs desta empresa e competência juntos num arquivo só">📚 ${i.nArquivos} arquivo(s) juntos num PDF</span>`:''}
         ${i.versao>1?'<span class="tag muted" title="O arquivo foi alterado no Drive depois de lido">versão nova</span>':''}
         ${escopo==='crm'?`<span class="tag muted">${esc(CENV_SETORES[i.setor]||i.setor)}</span>`:''}</div>
-        <div style="font-size:11.5px; color:var(--ink-soft);">${esc(i.arquivo)}</div></td>
+        <div style="font-size:11.5px; color:var(--ink-soft);">${esc(i.arquivo)}</div>${cenvZipAviso(i.zip)}</td>
       <td>${i.empresaNome?esc(i.empresaNome):'<span class="tag bad">Sem empresa</span>'}</td>
       <td>${esc(i.colaborador||'—')}</td><td>${esc(i.competencia||'—')}</td>
       <td style="font-size:12px;">${esc(cenvDataHora(i.criadoEm))}</td>
       <td style="text-align:right; white-space:nowrap;">
-        <a class="btn small" href="/api/central-envio/docs/${i.id}/pdf" target="_blank" rel="noopener">👁 Ver</a>
+        <a class="btn small" href="/api/central-envio/docs/${i.id}/pdf" target="_blank" rel="noopener">${i.zip?'⬇ Baixar':'👁 Ver'}</a>
         ${podePostar? (dispensados ? `<button class="btn small primary" data-a="restaurar">↩ Voltar para Pendentes</button>` : `${i.grupo?'':'<button class="btn small" data-a="editar">✏ Corrigir</button>'}<button class="btn small primary" data-a="enviar">Enviar</button><button class="btn small" data-a="ignorar" title="Não enviar este documento">Dispensar</button>`) : ''}
       </td></tr>`).join('')}
     </tbody></table></div>`;
@@ -26942,7 +26950,7 @@ function cenvDesenharEnviados(box, itens, podePostarEnv, recarregar){
     <td>${i.canal==='whatsapp'?'WhatsApp':'E-mail'}<div style="font-size:11.5px; color:var(--ink-soft);">${esc(i.destino||'')}</div></td>
     <td>${esc(i.enviado_por_nome||'—')}</td>
     <td>${i.status==='ok'?`<span class="tag ok">Enviado${esc(entrega(i.entrega))}</span>`:`<span class="tag bad" title="${esc(i.erro||'')}">Erro</span>`}</td>
-    <td style="white-space:nowrap;">${i.arquivo_path?`<a class="btn small" href="/api/central-envio/enviados/${i.id}/pdf" target="_blank" rel="noopener" title="Ver o PDF enviado">👁</a>`:''}${podePostarEnv&&i.empresa_id&&i.arquivo_path?` <button class="btn small" data-reenviar="${i.id}" title="Enviar de novo, escolhendo os contatos">↻ Reenviar</button>`:''}</td></tr>`;
+    <td style="white-space:nowrap;">${i.arquivo_path?`<a class="btn small" href="/api/central-envio/enviados/${i.id}/pdf" target="_blank" rel="noopener" title="Ver o arquivo enviado">👁</a>`:''}${podePostarEnv&&i.empresa_id&&i.arquivo_path?` <button class="btn small" data-reenviar="${i.id}" title="Enviar de novo, escolhendo os contatos">↻ Reenviar</button>`:''}</td></tr>`;
   let corpo;
   if(CENV.agrupar){
     const g = new Map();
@@ -26964,11 +26972,11 @@ async function cenvEditarModal(doc, escopo, recarregar){
     <div class="field"><label>Empresa</label>${comboSelectHtml('cenvEmpCombo','Digite para buscar a empresa…')}</div>
     <div class="field"><label>Colaborador</label><input type="text" id="cenvColab" value="${esc(doc.colaborador||'')}"></div>
     <div class="field"><label>Competência (MM/AAAA)</label><input type="text" id="cenvComp" value="${esc(doc.competencia||'')}" placeholder="09/2026"></div>
-    <div class="row" style="gap:8px; margin-top:4px; flex-wrap:wrap;"><button class="btn small" id="cenvReler" title="Lê o PDF de novo com as regras de tipo e de leitura atuais">↻ Reler o PDF</button><button class="btn small" id="cenvVerTexto">Ver texto lido do PDF</button></div>
+    <div class="row" style="gap:8px; margin-top:4px; flex-wrap:wrap;"><button class="btn small" id="cenvReler" title="Lê o arquivo de novo com as regras de tipo e de leitura atuais">↻ Reler o ${doc.zip?'ZIP':'PDF'}</button><button class="btn small" id="cenvVerTexto">${doc.zip?'Ver o que tem no ZIP':'Ver texto lido do PDF'}</button></div>
     <pre id="cenvTexto" class="hidden" style="max-height:200px; overflow:auto; background:var(--paper); padding:8px; border-radius:8px; font-size:11px; white-space:pre-wrap; margin:8px 0 0;"></pre>
     <div class="row" style="justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn" onclick="closeModal()">Cancelar</button><button class="btn primary" id="cenvSalvar">Salvar</button></div>`, '560px');
   document.getElementById('cenvReler').addEventListener('click', async ()=>{
-    try{ await api(`/central-envio/docs/${doc.id}/reler`, { method:'POST' }); closeModal(); toast('PDF lido de novo.','ok'); recarregar(); }catch(e){ toast(e.message,'err'); }
+    try{ await api(`/central-envio/docs/${doc.id}/reler`, { method:'POST' }); closeModal(); toast('Arquivo lido de novo.','ok'); recarregar(); }catch(e){ toast(e.message,'err'); }
   });
   document.getElementById('cenvVerTexto').addEventListener('click', async ()=>{
     const pre = document.getElementById('cenvTexto');
@@ -27011,10 +27019,10 @@ async function cenvLoteModal(ids, recarregar){
     </div>
     <div class="card" style="padding:0; max-height:300px; overflow-y:auto;"><table class="data-table"><thead><tr><th style="width:28px;"></th><th>Documento</th><th>Empresa</th><th>Destinatários</th></tr></thead><tbody>
     ${previa.map(p=>`<tr data-id="${p.id}"><td><input type="checkbox" class="cenvLoteDoc" ${p.problema?'disabled':'checked'}></td>
-      <td><b>${esc(p.titulo)}</b>${p.problema?`<div><span class="tag bad">${esc(p.problema)}</span></div>`:''}</td><td>${esc(p.empresaNome||'—')}</td>
+      <td><b>${esc(p.titulo)}</b>${cenvZipAviso(p.zip)}${p.problema?`<div><span class="tag bad">${esc(p.problema)}</span></div>`:''}</td><td>${esc(p.empresaNome||'—')}</td>
       <td style="font-size:12px;">${p.whatsapp.map(w=>`<label class="checkbox-row" style="margin:0 0 2px;"><input type="checkbox" class="cenvLoteTelCk" data-doc="${p.id}" value="${esc(w.telefone)}" checked> WhatsApp: ${esc(w.nome?w.nome+' — ':'')}${esc(w.telefone)}</label>`).join('')}${p.email.map(m=>`<label class="checkbox-row" style="margin:0 0 2px;"><input type="checkbox" class="cenvLoteMailCk" data-doc="${p.id}" value="${esc(m.email)}" checked> E-mail: ${esc(m.nome?m.nome+' — ':'')}${esc(m.email)}</label>`).join('')}${(!p.whatsapp.length&&!p.email.length)?'<span style="color:var(--ink-soft);">Sem contato cadastrado</span>':''}</td></tr>`).join('')}
     </tbody></table></div>
-    <label class="checkbox-row" style="margin:10px 0 0;"><input type="checkbox" id="cenvPorEmpresa" checked> <span><b>Uma mensagem por empresa</b> — os documentos da mesma empresa saem juntos (e-mail único com todos os anexos; no WhatsApp, um PDF só com todos os arquivos)</span></label>
+    <label class="checkbox-row" style="margin:10px 0 0;"><input type="checkbox" id="cenvPorEmpresa" checked> <span><b>Uma mensagem por empresa</b> — os documentos da mesma empresa saem juntos (e-mail único com todos os anexos; no WhatsApp, um PDF só com todos os arquivos). Arquivo .zip sai sempre em mensagem própria.</span></label>
     <div style="margin-top:12px; padding:10px 12px; border:1px solid var(--rule); border-radius:10px; background:var(--paper);">
       <label class="checkbox-row" style="margin:0;"><input type="radio" name="cenvLoteQuando" value="agora"> Enviar <b>agora</b> (dispara em segundos, em segundo plano)</label>
       <label class="checkbox-row" style="margin:4px 0 0;"><input type="radio" name="cenvLoteQuando" value="agendar" checked> <b>Agendar</b> tudo para:</label>
@@ -27063,7 +27071,7 @@ async function cenvEnviarModal(doc, recarregar, opc){
   // Reenvio: já vem marcado só quem recebeu daquela linha; o resto é escolha sua. Envio novo: todos marcados.
   const marcado = v => !reenvio || String(v)===String(opc.destino||'') ? 'checked' : '';
   openModal(`<h3>${reenvio?'Reenviar documento':'Enviar documento'}</h3>
-    <p style="margin:0 0 6px;"><b>${esc(doc.titulo)}</b></p><p class="subtitle" style="margin:0 0 10px;">Para: ${esc(doc.empresaNome||'')}${reenvio?' · será enviado de novo o mesmo PDF já guardado':''}</p>
+    <p style="margin:0 0 6px;"><b>${esc(doc.titulo)}</b></p><p class="subtitle" style="margin:0 0 10px;">Para: ${esc(doc.empresaNome||'')}${reenvio?' · será enviado de novo o mesmo arquivo já guardado':''}</p>${cenvZipAviso(doc.zip)}
     <div style="font-weight:600; font-size:13px; margin:8px 0 4px;">WhatsApp</div>
     ${c.whatsapp.length ? c.whatsapp.map(w=>`<label class="checkbox-row"><input type="checkbox" class="cenvTel" value="${esc(w.telefone)}" ${marcado(w.telefone)}> ${esc(w.nome||'')} — ${esc(w.telefone)}</label>`).join('') : '<div style="font-size:12.5px; color:var(--ink-soft);">Nenhum contato com WhatsApp ativo cadastrado nessa empresa.</div>'}
     ${c.whatsapp.length?`<div style="margin:4px 0 0 22px; display:flex; gap:14px; flex-wrap:wrap;">
