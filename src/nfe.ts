@@ -244,7 +244,7 @@ function montarConsultaMdfe(params: {
 // vivo: a conexão falhava com "unable to get local issuer certificate" até passar essa raiz
 // explicitamente. Baixado do repositório oficial do ITI (acraiz.icpbrasil.gov.br) e validado contra a
 // cadeia real do servidor antes de embutir aqui.
-const ICP_BRASIL_RAIZ_V10 = `-----BEGIN CERTIFICATE-----
+export const ICP_BRASIL_RAIZ_V10 = `-----BEGIN CERTIFICATE-----
 MIIGrDCCBJSgAwIBAgIJANLVi0S/gZNCMA0GCSqGSIb3DQEBDQUAMIGYMQswCQYD
 VQQGEwJCUjETMBEGA1UECgwKSUNQLUJyYXNpbDE9MDsGA1UECww0SW5zdGl0dXRv
 IE5hY2lvbmFsIGRlIFRlY25vbG9naWEgZGEgSW5mb3JtYWNhbyAtIElUSTE1MDMG
