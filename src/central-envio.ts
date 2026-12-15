@@ -8,6 +8,7 @@ import path from "path";
 import type express from "express";
 import multer from "multer";
 import { PDFDocument } from "pdf-lib";
+import JSZip from "jszip";
 import { gerarPdfDeHtml } from "./contratos";
 
 export const SETORES_CENTRAL = ["crm", "dprh", "contabil", "fiscal"] as const;
@@ -242,6 +243,19 @@ export function extrairCompetenciaTagGfd(texto: string): string | null {
   const m = /\bTag\b[\s\S]{0,20}?\d{5,9}\s+(0[1-9]|1[0-2])\/(20\d{2})\s+\S/i.exec(texto);
   return m ? `${m[1]}/${m[2]}` : null;
 }
+// Relatório "Detalhe da Guia Emitida" do FGTS Digital: a competência só aparece na tabela de trabalhadores, sozinha na linha.
+export function extrairCompetenciaDetalheGuia(texto: string): string | null {
+  if (!/Detalhe\s+da\s+Guia\s+Emitida/i.test(texto)) return null;
+  const comps = new Set([...texto.matchAll(/^\s*((?:0[1-9]|1[0-2])\/20\d{2})\s*$/gm)].map((m) => m[1]));
+  return comps.size === 1 ? [...comps][0] : comps.size > 1 ? "Vários" : null;
+}
+const ehReciboDctfWeb = (texto: string) => /Recibo\s+de\s+Entrega\s+da\s+Declara[çc][ãa]o\s+de\s+D[ée]bitos\s+e\s+Cr[ée]ditos/i.test(texto);
+// 13º salário na DCTFWeb: o período de apuração é só o ano ("2026"), no recibo e no DARF ("PA:2026").
+export function extrairCompetencia13(texto: string): string | null {
+  const m = ehReciboDctfWeb(texto) ? /Per[íi]odo\s+de\s+apura[çc][ãa]o\s*[:\-]?\s*(20\d{2})\b(?!\s*\/)/i.exec(texto)
+    : /Documento\s+de\s+Arrecada[çc][ãa]o/i.test(texto) && /13\s*[º°o]?\s*SAL[ÁA]RIO/i.test(texto) ? /\bPA\s*:\s*(20\d{2})\b(?!\s*\/)/i.exec(texto) : null;
+  return m ? `13º/${m[1]}` : null;
+}
 const rotuloCompetencia = (p: { inicio: string; fim: string } | null): string | null => {
   const f = p?.fim || p?.inicio;
   return f && /^\d{4}-\d{2}/.test(f) ? `${f.slice(5, 7)}/${f.slice(0, 4)}` : null;
@@ -287,6 +301,10 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
       nome_arquivo TEXT NOT NULL, modificado_em TEXT, md5 TEXT NOT NULL, tamanho INTEGER, tipo_id INTEGER, tipo_nome TEXT, empresa_id INTEGER, cnpj TEXT,
       colaborador_nome TEXT, cpf TEXT, competencia TEXT, titulo TEXT NOT NULL, arquivo_path TEXT NOT NULL, versao INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'pendente', criado_em TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (escritorio_id, drive_file_id, md5)
+    );
+    CREATE TABLE IF NOT EXISTS central_envio_zips (
+      escritorio_id INTEGER NOT NULL, drive_file_id TEXT NOT NULL, md5 TEXT NOT NULL, nome TEXT, n_pdfs INTEGER NOT NULL DEFAULT 0, n_novos INTEGER NOT NULL DEFAULT 0,
+      lido_em TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (escritorio_id, drive_file_id, md5)
     );
     CREATE INDEX IF NOT EXISTS idx_central_docs_status ON central_envio_docs(escritorio_id, setor, status);
     CREATE TABLE IF NOT EXISTS central_envio_enviados (
@@ -410,6 +428,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
 
   // ------------------------------------------------------------ varredura
   const emVarredura = new Set<number>();
+  const zipRetroativo = new Set<number>();
   const varreduraManual = new Set<number>(); // leitura pedida pela pessoa (só ela mostra "Lendo…" na tela)
   // Descobre a qual pasta configurada (raiz) um PDF pertence subindo pelos "pais" — só das pastas dos arquivos que mudaram,
   // em vez de listar todas as subpastas do Drive (que podem ser milhares). O caminho de cada pasta fica em cache.
@@ -433,6 +452,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     return null;
   }
 
+  // "fgts_11_cda.pdf": o _11_ é o MÊS (13 = 13º), mas identificarEmpresa lê "_N_" como código da empresa no Domínio e
+  // punha a guia no nome de outra empresa. Números de 1 a 13 no nome não valem como código aqui.
+  const semMesNoNome = (nome: string) => nome.replace(/_0?(?:[1-9]|1[0-3])(?=_)/g, "");
   async function analisarPdf(escId: number, setor: string, buf: Buffer, nomeArquivo: string) {
     let texto = "";
     try { texto = (await d.pdfParse(buf)).text || ""; } catch { /* PDF de imagem/protegido: cai em "sem tipo" */ }
@@ -459,7 +481,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
       const score = casadas.reduce((s, p) => s + p.length * (tn.includes(p) ? 1000 : 1), 0);
       if (score > melhorScore) { tipo = t; melhorScore = score; }
     }
-    let { empresa, cnpjDetectado } = d.identificarEmpresa(d.mapaDocumentos(escId), texto, nomeArquivo);
+    let { empresa, cnpjDetectado } = d.identificarEmpresa(d.mapaDocumentos(escId), texto, semMesNoNome(nomeArquivo));
     // Documentos sem CNPJ (aviso/recibo de férias): acha a empresa pelo NOME dentro do texto (o mais longo que aparecer).
     if (!empresa) {
       const flat = norm(texto).replace(/\s+/g, " ");
@@ -492,7 +514,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     // truncado/variante do cadastro — por isso o filtro de empresa não o reconhecia) e jogava na coluna
     // Colaborador. Título fica só "FGTS - <empresa> - <competência>".
     const ehFgts = norm(tipo?.nome || "").includes("FGTS");
-    const semColaborador = ehContribSindical || ehFgts;
+    // Recibo da DCTFWeb: o nome que aparece é o do responsável pela empresa, não de um colaborador.
+    const reciboDctf = ehReciboDctfWeb(texto);
+    const semColaborador = ehContribSindical || ehFgts || reciboDctf;
     const colaborador = semColaborador ? null : extraidoColab.colaborador;
     const cpf = semColaborador ? null : extraidoColab.cpf;
     // extrairCompetenciaMes primeiro: quando o PDF tem um rótulo explícito "Competência: MM/AAAA" (caso do Extrato
@@ -508,9 +532,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const competencia = ehContribSindical
       ? (mesAnterior(extrairCompetenciaDataProcessamento(texto)) || extrairCompetenciaMes(texto))
       : ehFgts
-      ? (extrairCompetenciaTagGfd(texto) || extrairCompetenciaMes(texto) || extrairDataAfastamento(texto) || rotuloCompetencia(d.extrairPeriodo(texto, nomeArquivo)))
-      : (extrairCompetenciaMes(texto) || extrairDataAfastamento(texto) || rotuloCompetencia(d.extrairPeriodo(texto, nomeArquivo)));
-    const titulo = [tipo?.nome || String(nomeArquivo).replace(/\.pdf$/i, ""), colaborador, empresa?.nome, competencia].filter(Boolean).join(" - ");
+      ? (extrairCompetenciaTagGfd(texto) || extrairCompetenciaDetalheGuia(texto) || extrairCompetenciaMes(texto) || extrairDataAfastamento(texto) || rotuloCompetencia(d.extrairPeriodo(texto, nomeArquivo)))
+      : (extrairCompetenciaMes(texto) || extrairCompetencia13(texto) || extrairDataAfastamento(texto) || rotuloCompetencia(d.extrairPeriodo(texto, nomeArquivo)));
+    const titulo = [tipo?.nome || (reciboDctf ? "Recibo DCTF-Web" : String(nomeArquivo).replace(/\.pdf$/i, "")), colaborador, empresa?.nome, competencia].filter(Boolean).join(" - ");
     return { texto, agrupar: !!tipo?.agrupar, tipoId: tipo?.id ?? null, tipoNome: tipo?.nome ?? null, tipoSetor: tipo?.setor ?? null, tipoTemplateId: tipo?.template_id ?? null, empresaId: empresa?.id ?? null, cnpj: cnpjDetectado, colaborador, cpf, competencia, titulo };
   }
   async function mesclarPdfs(caminhos: string[]): Promise<Buffer> {
@@ -549,7 +573,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     const md5 = arq.md5Checksum || `${arq.modifiedTime}-${arq.size}`;
     if (db.prepare(`SELECT 1 FROM central_envio_docs WHERE escritorio_id = ? AND drive_file_id = ? AND md5 = ?`).get(escId, arq.id, md5)) return false;
     if (Number(arq.size) > 40 * 1024 * 1024) { registrarLog(escId, arq.id, arq.name, "", "Arquivo maior que 40 MB — não é lido."); return false; }
-    const buf = await driveBaixar(escId, cred, arq.id);
+    return gravarPdf(escId, arq, await driveBaixar(escId, cred, arq.id), md5, raiz);
+  }
+  async function gravarPdf(escId: number, arq: { id: string; name: string; modifiedTime: string }, buf: Buffer, md5: string, raiz: { pastaId: string; setor: string; userId: number | null }) {
     const a = await analisarPdf(escId, raiz.setor, buf, arq.name);
     const versao = ((db.prepare(`SELECT COUNT(*) n FROM central_envio_docs WHERE escritorio_id = ? AND drive_file_id = ?`).get(escId, arq.id) as any).n || 0) + 1;
     const dir = path.join(d.uploadsDir, "central-envio", String(escId));
@@ -574,6 +600,46 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     return true;
   }
 
+  // .zip na pasta: cada PDF de dentro entra como se tivesse sido colocado solto (inclusive em subpastas e em zip dentro
+  // de zip). O mesmo PDF — repetido no pacote ou já lido antes — não entra duas vezes.
+  async function processarZip(escId: number, cred: Cred, arq: any, raiz: { pastaId: string; setor: string; userId: number | null }): Promise<number> {
+    const md5 = arq.md5Checksum || `${arq.modifiedTime}-${arq.size}`;
+    if (db.prepare(`SELECT 1 FROM central_envio_zips WHERE escritorio_id = ? AND drive_file_id = ? AND md5 = ?`).get(escId, arq.id, md5)) return 0;
+    const marcar = (pdfs: number, novos: number) => db.prepare(`INSERT OR REPLACE INTO central_envio_zips (escritorio_id, drive_file_id, md5, nome, n_pdfs, n_novos) VALUES (?, ?, ?, ?, ?, ?)`).run(escId, arq.id, md5, arq.name, pdfs, novos);
+    if (Number(arq.size) > 40 * 1024 * 1024) { registrarLog(escId, arq.id, arq.name, "", "Arquivo .zip maior que 40 MB — não é lido."); marcar(0, 0); return 0; }
+    const conteudo = await driveBaixar(escId, cred, arq.id);
+    let pdfs = 0, novos = 0, bytes = 0;
+    const vistos = new Set<string>();
+    const abrir = async (buf: Buffer, nivel: number): Promise<void> => {
+      const zip = await JSZip.loadAsync(buf);
+      // PDFs soltos antes dos zips internos: se o conteúdo se repete, vale o de fora.
+      const entradas = Object.values(zip.files).filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\.)/.test(e.name)).sort((x, y) => Number(/\.zip$/i.test(x.name)) - Number(/\.zip$/i.test(y.name)));
+      for (const e of entradas) {
+        const nome = e.name.split("/").pop() || e.name;
+        if (/\.(rar|7z)$/i.test(nome)) { registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, "Arquivo .rar/.7z dentro do .zip — não é lido. Coloque os PDFs soltos ou em .zip."); continue; }
+        const ehZip = /\.zip$/i.test(nome);
+        if (!ehZip && !/\.pdf$/i.test(nome)) continue;
+        try {
+          if (pdfs >= 500 || bytes + (Number((e as any)._data?.uncompressedSize) || 0) > 200 * 1024 * 1024) { registrarLog(escId, arq.id, arq.name, "", "O .zip passa de 500 PDFs ou 200 MB — o restante não foi lido."); return; }
+          const b = await e.async("nodebuffer");
+          bytes += b.length;
+          if (ehZip) { if (nivel < 2) await abrir(b, nivel + 1); else registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, "Zip dentro de zip em níveis demais — não é lido."); continue; }
+          pdfs++;
+          const md5Pdf = crypto.createHash("md5").update(b).digest("hex");
+          if (vistos.has(md5Pdf)) continue;
+          vistos.add(md5Pdf);
+          if (db.prepare(`SELECT 1 FROM central_envio_docs WHERE escritorio_id = ? AND md5 = ?`).get(escId, md5Pdf)) { registrarLog(escId, `${arq.id}:${md5Pdf}`, nome, arq.name, "Este mesmo PDF já tinha sido lido antes — não entrou de novo."); continue; }
+          await gravarPdf(escId, { id: `${arq.id}:${md5Pdf}`, name: nome, modifiedTime: arq.modifiedTime }, b, md5Pdf, raiz);
+          novos++;
+        } catch (err: any) { registrarLog(escId, `${arq.id}:${nome}`, nome, arq.name, `Erro ao ler o arquivo de dentro do .zip: ${err.message}`); }
+      }
+    };
+    try { await abrir(conteudo, 0); } catch (err: any) { registrarLog(escId, arq.id, arq.name, "", `Não consegui abrir o .zip (com senha ou corrompido): ${err.message}`); }
+    if (!pdfs) registrarLog(escId, arq.id, arq.name, "", "Nenhum PDF encontrado dentro do .zip.");
+    marcar(pdfs, novos);
+    return novos;
+  }
+
   async function varrer(escId: number, opts: { dias?: number } = {}): Promise<{ novos: number }> {
     const cred = credDe(escId);
     if (!cred || emVarredura.has(escId)) return { novos: 0 };
@@ -582,14 +648,19 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     if (opts.dias) varreduraManual.add(escId);
     try {
       const cfg = db.prepare(`SELECT ultima_varredura, dias_inicial FROM central_envio_config WHERE escritorio_id = ?`).get(escId) as any;
-      const inicioMs = opts.dias ? Date.now() - opts.dias * 86400000 : cfg?.ultima_varredura ? new Date(cfg.ultima_varredura).getTime() - 10 * 60_000 : Date.now() - (cfg?.dias_inicial || 30) * 86400000;
+      let inicioMs = opts.dias ? Date.now() - opts.dias * 86400000 : cfg?.ultima_varredura ? new Date(cfg.ultima_varredura).getTime() - 10 * 60_000 : Date.now() - (cfg?.dias_inicial || 30) * 86400000;
+      // Primeira leitura com suporte a .zip: volta 2 dias, para pegar os pacotes que estavam na pasta e eram ignorados.
+      if (!zipRetroativo.has(escId)) {
+        zipRetroativo.add(escId);
+        if (!db.prepare(`SELECT 1 FROM central_envio_zips WHERE escritorio_id = ?`).get(escId)) inicioMs = Math.min(inicioMs, Date.now() - 2 * 86400000);
+      }
       const desde = new Date(inicioMs).toISOString();
       const inicioVarredura = new Date().toISOString();
       const raizes = new Map<string, { pastaId: string; setor: string; userId: number | null }>();
       for (const r of db.prepare(`SELECT pasta_id, setor, user_id FROM central_envio_pastas WHERE escritorio_id = ?`).all(escId) as any[]) raizes.set(r.pasta_id, { pastaId: r.pasta_id, setor: r.setor, userId: r.user_id ?? null });
       let novos = 0, pagina: string | undefined;
       do {
-        const j = await driveGet(escId, cred, "files", { q: `mimeType='application/pdf' and trashed=false and (modifiedTime > '${desde}' or createdTime > '${desde}')`, orderBy: "modifiedTime", pageSize: "100", fields: "nextPageToken,files(id,name,parents,modifiedTime,createdTime,md5Checksum,size)", ...(pagina ? { pageToken: pagina } : {}) });
+        const j = await driveGet(escId, cred, "files", { q: `(mimeType='application/pdf' or mimeType='application/zip' or mimeType='application/x-zip-compressed') and trashed=false and (modifiedTime > '${desde}' or createdTime > '${desde}')`, orderBy: "modifiedTime", pageSize: "100", fields: "nextPageToken,files(id,name,mimeType,parents,modifiedTime,createdTime,md5Checksum,size)", ...(pagina ? { pageToken: pagina } : {}) });
         for (const a of j.files || []) {
           let raiz: any = null;
           for (const p of a.parents || []) { raiz = await raizDaPasta(escId, cred, p, raizes); if (raiz) break; }
@@ -601,7 +672,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
             }
             continue;
           }
-          try { if (await processarArquivo(escId, cred, a, raiz)) novos++; } catch (e: any) { console.error(`[central-envio] ${a.name}:`, e.message); registrarLog(escId, a.id, a.name, "", `Erro ao ler o arquivo: ${e.message}`); }
+          try { if (/zip/.test(a.mimeType || "")) novos += await processarZip(escId, cred, a, raiz); else if (await processarArquivo(escId, cred, a, raiz)) novos++; } catch (e: any) { console.error(`[central-envio] ${a.name}:`, e.message); registrarLog(escId, a.id, a.name, "", `Erro ao ler o arquivo: ${e.message}`); }
         }
         pagina = j.nextPageToken;
       } while (pagina);
@@ -751,6 +822,10 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
   });
   // Testa uma amostra: vê que tipo/empresa/colaborador o site tiraria de um PDF enviado (sem gravar nada).
   // "Por que meu arquivo não apareceu?": arquivos que a leitura viu e não pôde usar (pasta não lida, erro, grande demais).
+  const situacaoZip = (escId: number, fileId: string): string => {
+    const z = db.prepare(`SELECT n_pdfs, n_novos FROM central_envio_zips WHERE escritorio_id = ? AND drive_file_id = ? ORDER BY lido_em DESC LIMIT 1`).get(escId, fileId) as any;
+    return z ? `ZIP lido: ${z.n_pdfs} PDF(s) dentro, ${z.n_novos} novo(s)` : "ZIP visível, AINDA NÃO lido";
+  };
   app.get("/api/central-envio/diagnostico", d.blockCliente, async (req, res) => {
     const user = (req as any).user;
     if (!SETORES_CENTRAL.some((s) => d.hasPermissao(user, s, "visualizar"))) return semAcesso(res);
@@ -766,7 +841,7 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
           const j = await driveGet(user.escritorioId, cred, "files", { q: `'${r.pasta_id}' in parents and trashed=false`, orderBy: "createdTime desc", pageSize: "12", fields: "files(id,name,mimeType,createdTime,modifiedTime)" });
           for (const f of j.files || []) {
             const docs = db.prepare(`SELECT status, titulo FROM central_envio_docs WHERE escritorio_id = ? AND drive_file_id = ? ORDER BY id DESC`).all(user.escritorioId, f.id) as any[];
-            visao.push({ pasta: r.pasta_nome, nome: f.name, tipo: f.mimeType, criadoEm: f.createdTime, situacao: !/pdf|folder/.test(f.mimeType) ? "Não é PDF — ignorado" : /folder/.test(f.mimeType) ? "Subpasta" : docs.length ? `Lido: ${docs.map((x) => x.status).join(", ")}` : "PDF visível, AINDA NÃO lido" });
+            visao.push({ pasta: r.pasta_nome, nome: f.name, tipo: f.mimeType, criadoEm: f.createdTime, situacao: /zip/.test(f.mimeType) ? situacaoZip(user.escritorioId, f.id) : !/pdf|folder/.test(f.mimeType) ? "Não é PDF nem ZIP — ignorado" : /folder/.test(f.mimeType) ? "Subpasta" : docs.length ? `Lido: ${docs.map((x) => x.status).join(", ")}` : "PDF visível, AINDA NÃO lido" });
           }
         } catch (e: any) { visao.push({ pasta: r.pasta_nome, nome: "—", tipo: "", criadoEm: null, situacao: `Erro ao listar a pasta: ${e.message}` }); }
       }

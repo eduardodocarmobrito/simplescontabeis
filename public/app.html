@@ -26833,7 +26833,7 @@ async function centralEnvioMontar(escopo, box){
   CENV.timer = setInterval(()=>{ if(!document.hidden && !document.getElementById('modalBg')?.classList.contains('open')) carregar(); }, 10000);
 }
 function cenvDesenharPendentes(box, itens, escopo, podePostar, recarregar, dispensados){
-  if(!itens.length){ box.innerHTML = dispensados ? '<div class="card"><div class="empty-state">Nenhum documento dispensado.</div></div>' : '<div class="card"><div class="empty-state">Nenhum documento pendente de envio. Coloque os PDFs na pasta do Drive — o site confere sozinho a cada 10 segundos.</div></div>'; return; }
+  if(!itens.length){ box.innerHTML = dispensados ? '<div class="card"><div class="empty-state">Nenhum documento dispensado.</div></div>' : '<div class="card"><div class="empty-state">Nenhum documento pendente de envio. Coloque os PDFs (ou um .zip com eles) na pasta do Drive — o site confere sozinho a cada 10 segundos.</div></div>'; return; }
   const selecionaveis = !dispensados && podePostar;
   const nSel = itens.filter(i=>CENV.sel.has(i.id)).length;
   box.innerHTML = `${selecionaveis?`<div class="row" style="gap:8px; align-items:center; margin-bottom:8px; flex-wrap:wrap;">

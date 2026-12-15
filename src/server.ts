@@ -16944,7 +16944,8 @@ registerCentralEnvio(app, {
   mapaDocumentos: domRelMapaDocumentos,
   identificarEmpresa: domRelIdentificarEmpresa,
   extrairPeriodo: domRelExtrairPeriodo,
-  pdfParse: (buf) => require("pdf-parse")(buf),
+  // Cópia em Uint8Array: com o Buffer direto o pdf-parse falha de forma intermitente ("bad XRef entry") em PDFs pequenos.
+  pdfParse: (buf) => require("pdf-parse")(new Uint8Array(buf)),
   envioObterOuCriarTemplateDraft,
   envioAtribuicaoObterOuCriar,
   envioAnexarPdf: integraContadorAnexarPdfEmEnvio,
