@@ -12750,7 +12750,8 @@ async function extratonfeSincronizar(escritorioId: number, opts: { completa?: bo
         try {
           const vista = sqlite.prepare(`SELECT * FROM extratonfe_notas_vistas WHERE id = ?`).get(n.id) as any;
           const fonte = extratonfeFonteDoModelo(String(n.modelo));
-          const chaveNota = soDigitos(n.chave_nfe) || null;
+          // NFS-e: a chave nacional passou a ter LETRAS (ex.: ...RAN70, dez/2026) — tirar as letras fazia o cancelamento não casar com a nota.
+          const chaveNota = (fonte === "nfse" ? String(n.chave_nfe || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase() : soDigitos(n.chave_nfe)) || null;
           // Empresas candidatas pela lista (sem baixar XML): emitente / destinatário.
           const candidatas = new Set<number>();
           for (const d of [soDigitos(n.cnpj_emitente), soDigitos(n.destinatario_cpf_cnpj)]) { const id = porDoc.get(d); if (id) candidatas.add(id); }
@@ -12864,6 +12865,16 @@ if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'cancelamento_
     AND (xml LIKE '%<tpEvento>110111</tpEvento>%' OR xml LIKE '%<tpEvento>110112</tpEvento>%')`);
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('cancelamento_pasta_mes_nota_20261215')`);
 }
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'cancelamento_nfse_20261215'`).get()) {
+  // Cancelamentos de NFS-e feitos pelo próprio site já têm o XML oficial: sobem pra pasta agora.
+  sqlite.exec(`UPDATE nfe_documentos SET drive_reexportar = 1 WHERE doc_schema = 'eventoCancelamentoNfse' AND xml LIKE '%<infEvento%'`);
+  // Marcadores gravados com a chave sem as letras: acerta pela nota correspondente da mesma empresa.
+  for (const m of sqlite.prepare(`SELECT id, empresa_id, chave_acesso FROM nfe_documentos WHERE doc_schema = 'extratonfe_cancelamento' AND fonte = 'nfse' AND length(chave_acesso) < 50`).all() as any[]) {
+    const n = (sqlite.prepare(`SELECT chave_acesso FROM nfe_documentos WHERE empresa_id = ? AND tipo = 'nfse' AND chave_acesso GLOB '*[A-Za-z]*'`).all(m.empresa_id) as any[]).filter((x) => String(x.chave_acesso).replace(/\D/g, "") === m.chave_acesso);
+    if (n.length === 1) sqlite.prepare(`UPDATE OR IGNORE nfe_documentos SET chave_acesso = ?, nsu = ? WHERE id = ?`).run(n[0].chave_acesso, `extratonfe_canc_${n[0].chave_acesso}`, m.id);
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('cancelamento_nfse_20261215')`);
+}
 let cancelamentosBuscando = false;
 async function nfeBuscarEventosCancelamento(limite = 60): Promise<{ ok: number; falhas: number }> {
   const out = { ok: 0, falhas: 0 };
@@ -12873,10 +12884,10 @@ async function nfeBuscarEventosCancelamento(limite = 60): Promise<{ ok: number; 
     // As mais novas primeiro. Só onde a nota está na base (o evento só serve junto dela) e há certificado válido.
     const rows = sqlite
       .prepare(
-        `SELECT m.id, m.empresa_id, m.chave_acesso as chave, c.arquivo_path, c.senha_cifrada, COALESCE(q.tentativas, 0) as tentativas
+        `SELECT m.id, m.empresa_id, m.fonte, m.chave_acesso as chave, c.arquivo_path, c.senha_cifrada, COALESCE(q.tentativas, 0) as tentativas
          FROM nfe_documentos m JOIN nfe_busca_config c ON c.empresa_id = m.empresa_id AND c.validade_ate >= date('now')
          LEFT JOIN nfe_cancelamento_consultas q ON q.doc_id = m.id
-         WHERE m.doc_schema = 'extratonfe_cancelamento' AND m.fonte != 'nfse' AND length(m.chave_acesso) = 44
+         WHERE m.doc_schema = 'extratonfe_cancelamento' AND length(m.chave_acesso) = CASE WHEN m.fonte = 'nfse' THEN 50 ELSE 44 END
            AND (q.doc_id IS NULL OR (q.tentativas < 8 AND q.proxima_em <= datetime('now')))
            AND EXISTS (SELECT 1 FROM nfe_documentos n WHERE n.empresa_id = m.empresa_id AND n.chave_acesso = m.chave_acesso AND n.tipo != 'evento')
          ORDER BY m.id DESC LIMIT ?`
@@ -12892,14 +12903,20 @@ async function nfeBuscarEventosCancelamento(limite = 60): Promise<{ ok: number; 
           if (!certs.has(r.empresa_id)) { try { certs.set(r.empresa_id, nfeCarregarCertificado(r)); } catch { certs.set(r.empresa_id, null); } }
           const cert = certs.get(r.empresa_id);
           if (!cert) throw new Error("Certificado da empresa não abriu.");
-          const sit = await sefazSituacao.consultarSituacao(r.chave, cert);
-          resultado = `${sit.cStat} ${sit.xMotivo}`.slice(0, 200);
-          evento = sit.eventoCancelamento;
+          if (r.fonte === "nfse") {
+            const ev = await nfse.consultarEventoCancelamentoNfse(r.chave, cert);
+            resultado = ev.resultado;
+            evento = ev.xml;
+          } else {
+            const sit = await sefazSituacao.consultarSituacao(r.chave, cert);
+            resultado = `${sit.cStat} ${sit.xMotivo}`.slice(0, 200);
+            evento = sit.eventoCancelamento;
+          }
           if (evento) eventoPorChave.set(r.chave, evento);
           await new Promise((ok) => setTimeout(ok, 1200)); // devagar: a SEFAZ bloqueia consulta em rajada
         }
         if (evento) {
-          sqlite.prepare(`UPDATE nfe_documentos SET xml = ?, doc_schema = 'eventoCancelamentoSefaz', drive_reexportar = 1 WHERE id = ?`).run(evento, r.id);
+          sqlite.prepare(`UPDATE nfe_documentos SET xml = ?, doc_schema = ?, drive_reexportar = 1 WHERE id = ?`).run(evento, r.fonte === "nfse" ? "eventoCancelamentoNfse" : "eventoCancelamentoSefaz", r.id);
           sqlite.prepare(`DELETE FROM nfe_cancelamento_consultas WHERE doc_id = ?`).run(r.id);
           out.ok++;
           continue;
@@ -15262,7 +15279,7 @@ app.get("/api/nfe/minha-empresa/documentos/baixar-lote", requireCliente, require
     return final;
   };
   // Nota cancelada leva junto o evento oficial de cancelamento, senão o Domínio importa como válida.
-  const eventoCanc = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE empresa_id = ? AND chave_acesso = ? AND tipo = 'evento' AND (xml LIKE '%<tpEvento>110111</tpEvento>%' OR xml LIKE '%<tpEvento>110112</tpEvento>%') LIMIT 1`);
+  const eventoCanc = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE empresa_id = ? AND chave_acesso = ? AND tipo = 'evento' AND (xml LIKE '%<tpEvento>110111</tpEvento>%' OR xml LIKE '%<tpEvento>110112</tpEvento>%' OR (doc_schema = 'eventoCancelamentoNfse' AND xml LIKE '%<infEvento%')) LIMIT 1`);
   for (const row of permitidas) {
     if (formato === "xml" || formato === "ambos") {
       zip.append(row.xml, { name: nomeUnico(nfeDocNomeArquivo(row, "xml")) });
@@ -15323,7 +15340,7 @@ app.get("/api/nfe/documentos/baixar-lote", blockCliente, requirePermissao("nfe-b
     return final;
   };
   // Nota cancelada leva junto o evento oficial de cancelamento, senão o Domínio importa como válida.
-  const eventoCanc = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE empresa_id = ? AND chave_acesso = ? AND tipo = 'evento' AND (xml LIKE '%<tpEvento>110111</tpEvento>%' OR xml LIKE '%<tpEvento>110112</tpEvento>%') LIMIT 1`);
+  const eventoCanc = sqlite.prepare(`SELECT id, xml FROM nfe_documentos WHERE empresa_id = ? AND chave_acesso = ? AND tipo = 'evento' AND (xml LIKE '%<tpEvento>110111</tpEvento>%' OR xml LIKE '%<tpEvento>110112</tpEvento>%' OR (doc_schema = 'eventoCancelamentoNfse' AND xml LIKE '%<infEvento%')) LIMIT 1`);
   for (const row of permitidas) {
     if (formato === "xml" || formato === "ambos") {
       zip.append(row.xml, { name: nomeUnico(nfeDocNomeArquivo(row, "xml")) });
@@ -16242,11 +16259,12 @@ async function gdriveExportarDocumentosNovos(escritorioId: number): Promise<{ no
       }
       return paiId;
     };
-    const SQL_DOCS = `SELECT d.id, d.xml, d.tipo, d.chave_acesso as chaveAcesso, d.emitente_cnpj as emitenteCnpj, d.nsu, d.data_emissao as dataEmissao,
+    const SQL_DOCS = `SELECT d.id, d.xml, d.tipo, d.fonte, d.chave_acesso as chaveAcesso, d.emitente_cnpj as emitenteCnpj, d.nsu, d.data_emissao as dataEmissao,
                   e.nome as empresaNome, e.codigo_dominio as empresaCodigo, e.apelido as empresaApelido, e.cnpj as empresaCnpj
            FROM nfe_documentos d JOIN empresas e ON e.id = d.empresa_id
            WHERE d.escritorio_id = ? AND d.id > ?
-             AND (d.tipo != 'evento' OR d.xml LIKE '%<tpEvento>110111</tpEvento>%' OR d.xml LIKE '%<tpEvento>110112</tpEvento>%')`;
+             AND (d.tipo != 'evento' OR d.xml LIKE '%<tpEvento>110111</tpEvento>%' OR d.xml LIKE '%<tpEvento>110112</tpEvento>%'
+                  OR (d.doc_schema = 'eventoCancelamentoNfse' AND d.xml LIKE '%<infEvento%'))`;
     // Sobe um documento pra pasta "código-apelido/competência" da empresa. false = não é pra subir (CT-e de outro tomador).
     const raizPromessa: { N?: Promise<string>; S?: Promise<string> } = {};
     const exportarDoc = async (doc: any): Promise<boolean> => {
@@ -16262,12 +16280,20 @@ async function gdriveExportarDocumentosNovos(escritorioId: number): Promise<{ no
         if (tomador && tomador !== String(doc.empresaCnpj || "").replace(/\D/g, "")) return false;
       }
       // Cancelamento vai pra pasta do mês da NOTA (AAMM da chave), não do dia do evento: é lá que o Domínio é importado.
-      const aamm = doc.tipo === "evento" && /^\d{44}$/.test(String(doc.chaveAcesso || "")) ? String(doc.chaveAcesso).slice(2, 6) : "";
+      const eventoNfse = doc.tipo === "evento" && doc.fonte === "nfse";
+      let aamm = doc.tipo === "evento" && /^\d{44}$/.test(String(doc.chaveAcesso || "")) ? String(doc.chaveAcesso).slice(2, 6) : "";
+      if (eventoNfse) {
+        // NFS-e: acompanha a pasta da própria nota (data de emissão e, abaixo, serviço prestado × tomado).
+        const nota = sqlite.prepare(`SELECT n.data_emissao as dt, n.emitente_cnpj as emit FROM nfe_documentos m JOIN nfe_documentos n ON n.empresa_id = m.empresa_id AND n.chave_acesso = m.chave_acesso AND n.tipo = 'nfse' WHERE m.id = ? LIMIT 1`).get(doc.id) as any;
+        if (!nota) return false;
+        aamm = `${String(nota.dt).slice(2, 4)}${String(nota.dt).slice(5, 7)}`;
+        doc.emitenteCnpj = nota.emit;
+      }
       const competencia = aamm ? `${aamm.slice(2)}20${aamm.slice(0, 2)}` : doc.dataEmissao ? `${String(doc.dataEmissao).slice(5, 7)}${String(doc.dataEmissao).slice(0, 4)}` : "sem-data";
       const pastaEmpresa = (doc.empresaCodigo && doc.empresaApelido ? `${doc.empresaCodigo}-${doc.empresaApelido}` : String(doc.empresaNome || "Sem empresa")).replace(/[\\/:*?"<>|]/g, "_");
       const baseNome = String(doc.chaveAcesso || `doc-${doc.id}`).replace(/[\\/:*?"<>|]/g, "_");
       const nomeArquivo = doc.tipo === "evento" ? `${baseNome}-cancelamento.xml` : `${baseNome}.xml`;
-      const ehServicoPrestado = doc.tipo === "nfse" && doc.emitenteCnpj && String(doc.emitenteCnpj).replace(/\D/g, "") === String(doc.empresaCnpj || "").replace(/\D/g, "");
+      const ehServicoPrestado = (doc.tipo === "nfse" || eventoNfse) && doc.emitenteCnpj && String(doc.emitenteCnpj).replace(/\D/g, "") === String(doc.empresaCnpj || "").replace(/\D/g, "");
       let raizId: string;
       if (ehServicoPrestado) {
         if (!servicosRaizId) {

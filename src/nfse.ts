@@ -734,6 +734,52 @@ export function consultarDistribuicaoNfse(ambiente: AmbienteNfse, nsu: string, c
   });
 }
 
+// Evento oficial de CANCELAMENTO de uma NFS-e (XML assinado pelo Sistema Nacional). Dois caminhos, conferidos ao vivo em
+// 2026-12-15 com o certificado do prestador: o ADN devolve a nota e todos os eventos dela; a Sefin devolve por tipo de
+// evento (aqui o arquivo vem em base64 DUAS vezes). Tipos: 101101 cancelamento; 105102 por substituição; 105104 deferido
+// por análise fiscal; 305101 de ofício pelo município.
+const EVENTOS_CANCELAMENTO_NFSE = ["101101", "105102", "105104", "305101"];
+const ehEventoCancelamentoNfse = (xml: string, chave: string) => /<(?:\w+:)?infEvento[\s>]/.test(xml) && xml.includes(chave) && EVENTOS_CANCELAMENTO_NFSE.some((t) => new RegExp(`<(?:\\w+:)?e${t}[\\s>]`).test(xml));
+function abrirArquivoNfse(b64: string): string {
+  let buf = Buffer.from(String(b64 || ""), "base64");
+  if (buf.subarray(0, 4).toString("latin1") === "H4sI") buf = Buffer.from(buf.toString("latin1"), "base64");
+  return zlib.gunzipSync(buf).toString("utf8");
+}
+export async function consultarEventoCancelamentoNfse(chaveAcesso: string, cert: CertificadoInfo): Promise<{ xml: string | null; resultado: string }> {
+  const pedir = (url: string) =>
+    new Promise<{ status: number; json: any }>((resolve, reject) => {
+      const u = new URL(url);
+      const req = https.request(
+        { hostname: u.hostname, path: u.pathname, method: "GET", agent: new https.Agent({ cert: cert.certPem, key: cert.privateKeyPem }), headers: { Accept: "application/json" }, timeout: 30000 },
+        (res) => {
+          const partes: Buffer[] = [];
+          res.on("data", (c) => partes.push(c));
+          res.on("end", () => { let json: any = null; try { json = JSON.parse(Buffer.concat(partes).toString("utf8")); } catch { /* sem corpo JSON */ } resolve({ status: res.statusCode || 0, json }); });
+        }
+      );
+      req.on("timeout", () => req.destroy(new Error("Tempo esgotado ao consultar os eventos da NFS-e.")));
+      req.on("error", reject);
+      req.end();
+    });
+  const achar = (arquivos: any[]): string | null => {
+    for (const a of arquivos) { try { const x = abrirArquivoNfse(a); if (ehEventoCancelamentoNfse(x, chaveAcesso)) return x; } catch { /* arquivo ilegível: tenta o próximo */ } }
+    return null;
+  };
+  const chave = encodeURIComponent(chaveAcesso);
+  const adn = await pedir(`${ADN_DISTRIBUICAO_BASE_URL.producao}/NFSe/${chave}/Eventos`);
+  const doAdn = achar((Array.isArray(adn.json?.LoteDFe) ? adn.json.LoteDFe : []).map((i: any) => i.ArquivoXml));
+  if (doAdn) return { xml: doAdn, resultado: "ADN" };
+  const status = [`ADN ${adn.status}`];
+  for (const tipo of EVENTOS_CANCELAMENTO_NFSE) {
+    const r = await pedir(`${ADN_BASE_URL.producao}/nfse/${chave}/eventos/${tipo}/1`);
+    status.push(`${tipo} ${r.status}`);
+    const x = achar((Array.isArray(r.json?.eventos) ? r.json.eventos : []).map((i: any) => i.arquivoXml));
+    if (x) return { xml: x, resultado: "Sefin" };
+    if (r.status === 429) break;
+  }
+  return { xml: null, resultado: `sem evento de cancelamento (${status.join(", ")})` };
+}
+
 const xmlParserNfse = new XMLParser({ attributeNamePrefix: "@_", ignoreAttributes: false, parseAttributeValue: false, parseTagValue: false, trimValues: true });
 export interface NfseDistribuidaInfo {
   chaveAcesso: string | null;
