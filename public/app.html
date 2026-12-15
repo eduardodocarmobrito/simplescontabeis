@@ -13563,7 +13563,7 @@ async function pageNfeBusca(){
           </div>
           ${dateFieldHtml('nfeDocDataDe','Data de',_mesPrimeiro)}
           ${dateFieldHtml('nfeDocDataAte','Data até',_mesUltimo)}
-          <div class="field" style="margin-bottom:0; width:180px;"><label>Tipo</label>${comboSelectHtml('nfeDocTipoCombo')}</div>
+          <div class="field" style="margin-bottom:0; width:180px;"><label>Tipo</label><select id="nfeDocTipo"></select></div>
         </div>
         <div class="row" style="margin-bottom:8px; align-items:center; gap:10px;">
           <span style="font-size:12.5px; color:var(--ink-soft);"><span id="nfeDocSelecionadosCount">0</span> selecionado(s)</span>
@@ -13734,7 +13734,7 @@ async function pageNfeBusca(){
     document.getElementById('btnNfeBaixarLotePdf').addEventListener('click', ()=>baixarLote('pdf'));
     document.getElementById('btnNfeBaixarLoteAmbos').addEventListener('click', ()=>baixarLote('ambos'));
     function exportarAnaliticoPdf(uf, ids){
-      const tipo = document.querySelector('#nfeDocTipoCombo .combo-value').value;
+      const tipo = document.getElementById('nfeDocTipo').value;
       const busca = document.getElementById('nfeDocBusca').value.trim();
       const dataDe = document.getElementById('nfeDocDataDe').value;
       const dataAte = document.getElementById('nfeDocDataAte').value;
@@ -13782,7 +13782,7 @@ async function pageNfeBusca(){
       // Mesmo motivo do carregarDashboard acima: não apaga a tabela antes de buscar (o HTML inicial já
       // cobre a 1ª carga) — evita o encolhe-e-cresce que empurrava a tela ao trocar o filtro de data.
       document.getElementById('nfeDocSelecionarTodos').checked = false;
-      const tipo = document.querySelector('#nfeDocTipoCombo .combo-value').value;
+      const tipo = document.getElementById('nfeDocTipo').value;
       const busca = document.getElementById('nfeDocBusca').value.trim();
       const dataDe = document.getElementById('nfeDocDataDe').value;
       const dataAte = document.getElementById('nfeDocDataAte').value;
@@ -14030,13 +14030,10 @@ async function pageNfeBusca(){
       {id:'cte', label:'CT-e'}, {id:'nf3e', label:'NF3-e'}, {id:'satcfe', label:'SAT-CF-e'},
       {id:'evento', label:'Evento'}, {id:'outro', label:'Outro'},
     ];
-    const nfeDocTipoSetCombo = (tp)=>{
-      const combo = document.getElementById('nfeDocTipoCombo');
-      const item = NFE_DOC_TIPO_OPCOES.find(o=>o.id===(tp||'')) || NFE_DOC_TIPO_OPCOES[0];
-      combo.querySelector('.combo-value').value = item.id;
-      combo.querySelector('.combo-input').value = item.label;
-    };
-    setupComboSelect('nfeDocTipoCombo', NFE_DOC_TIPO_OPCOES, ()=>carregarDocumentos());
+    const nfeDocTipoSel = document.getElementById('nfeDocTipo');
+    nfeDocTipoSel.innerHTML = NFE_DOC_TIPO_OPCOES.map(o=>`<option value="${o.id}">${esc(o.label)}</option>`).join('');
+    const nfeDocTipoSetCombo = (tp)=>{ nfeDocTipoSel.value = NFE_DOC_TIPO_OPCOES.some(o=>o.id===tp) ? tp : ''; };
+    nfeDocTipoSel.addEventListener('change', ()=>carregarDocumentos());
     // Tipo pré-selecionado pelo sub-menu (NF-e/CT-e/NFC-e/NF3-e/SAT-CF-e). Fica disponível pro menu
     // aplicar o filtro na hora, sem sair da empresa aberta.
     nfeDocTipoSetCombo(NFE_TIPO_SEL);
