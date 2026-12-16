@@ -18955,6 +18955,7 @@ registerFerias(app, {
   enviarEmail,
   enviarWhatsapp: enviarDocumentoWhatsapp as any,
   reprocessarExistentes: feriasReprocessarExistentes,
+  timbrado: (escritorioId) => contratos.timbradoDataUri(timbradoParaEscritorio(escritorioId)),
 });
 // Módulo Certificados: assinatura digital de PDF com o certificado A1 do escritório + chave de acesso
 // por colaborador (trilha de auditoria — ver aviso jurídico no topo de certificados.ts).

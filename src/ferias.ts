@@ -22,6 +22,8 @@ type Deps = {
   // novo em cada um — usado pelo agendador de verificação e pelo botão "Verificar agora" (a esteira
   // de 10s do Drive já pega arquivo NOVO sozinha; isso aqui é pra reconferir o que já tem).
   reprocessarExistentes: (escritorioId: number) => Promise<number>;
+  // Papel timbrado do escritório (data URI) — fundo do relatório que vai pro cliente.
+  timbrado?: (escritorioId: number) => string | null;
 };
 
 let deps: Deps;
@@ -142,68 +144,118 @@ const MENSAGEM_STATUS: Record<string, string> = {
   proxima: "Último mês para conceder as férias",
 };
 
-// Layout "empolgante" pra mandar pro cliente: faixa colorida no topo com o total de pendências,
-// cards por funcionário (não uma tabela seca) e uma chamada clara pra ação.
-function gerarHtmlRelatorio(escritorioNome: string, empresaNome: string, funcionarios: any[]): string {
-  const vencidas = funcionarios.filter((f) => f.status === "vencida");
-  const proximas = funcionarios.filter((f) => f.status === "proxima");
-  const cardFuncionario = (f: any) => `
-    <div class="pessoa ${f.status}">
-      <div class="pessoa-topo">
-        <span class="selo ${f.status}">${f.status === "vencida" ? "⚠ VENCIDA" : "⏳ ÚLTIMO MÊS"}</span>
-        <span class="nome">${f.nome}</span>
-      </div>
-      <div class="linhas">
-        <span>Admissão: <b>${isoParaBr(f.data_admissao)}</b></span>
-        <span>Período aquisitivo: <b>${isoParaBr(f.inicio_aquisitivo)} a ${isoParaBr(f.fim_aquisitivo)}</b></span>
-        <span>Prazo para conceder: <b>${isoParaBr(f.limite_gozo)}</b></span>
-        ${f.dias_restantes != null ? `<span>Dias de férias em aberto: <b>${f.dias_restantes}</b></span>` : ""}
-      </div>
-      <div class="msg">${MENSAGEM_STATUS[f.status] || ""}</div>
-    </div>`;
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-    body{font-family:'Helvetica Neue',Arial,sans-serif; color:#1c2b24; margin:0; background:#f4f8f6;}
-    .topo{background:linear-gradient(135deg,#1f6f4d,#154d36); color:#fff; padding:30px 36px 26px;}
-    .topo h1{margin:0 0 4px; font-size:21px;}
-    .topo p{margin:0; opacity:.85; font-size:12.5px;}
-    .resumo{display:flex; gap:14px; margin-top:16px;}
-    .pill{background:rgba(255,255,255,.14); border-radius:10px; padding:10px 16px;}
-    .pill b{display:block; font-size:22px;}
-    .pill span{font-size:11px; opacity:.85; text-transform:uppercase; letter-spacing:.04em;}
-    .corpo{padding:22px 36px 30px;}
-    .pessoa{background:#fff; border-radius:12px; padding:14px 18px; margin-bottom:12px; border-left:5px solid #cfd8d3; box-shadow:0 1px 3px rgba(20,40,30,.06);}
-    .pessoa.vencida{border-left-color:#c0392b;}
-    .pessoa.proxima{border-left-color:#c9861a;}
-    .pessoa-topo{display:flex; align-items:center; gap:10px; margin-bottom:8px;}
-    .selo{font-size:10.5px; font-weight:700; letter-spacing:.03em; padding:3px 9px; border-radius:20px; color:#fff;}
-    .selo.vencida{background:#c0392b;}
-    .selo.proxima{background:#c9861a;}
-    .nome{font-weight:700; font-size:14px;}
-    .linhas{display:flex; flex-wrap:wrap; gap:4px 18px; font-size:12px; color:#4a5852; margin-bottom:6px;}
-    .msg{font-size:12px; font-weight:600; color:#3c584a;}
-    .rodape{padding:16px 36px 26px; font-size:10.5px; color:#8a938d;}
-  </style></head><body>
-    <div class="topo">
-      <h1>Programação de Férias — ${empresaNome}</h1>
-      <p>Relatório gerado em ${new Date().toLocaleDateString("pt-BR")} por ${escritorioNome}</p>
-      <div class="resumo">
-        ${vencidas.length ? `<div class="pill"><b>${vencidas.length}</b><span>Vencidas</span></div>` : ""}
-        ${proximas.length ? `<div class="pill"><b>${proximas.length}</b><span>Último mês</span></div>` : ""}
-      </div>
-    </div>
-    <div class="corpo">${funcionarios.map(cardFuncionario).join("")}</div>
-    <p class="rodape">Férias vencidas geram pagamento em dobro previsto na CLT — recomendamos agendar o quanto antes. Qualquer dúvida, estamos à disposição.</p>
-  </body></html>`;
+// PRAZO ("Limite p/ gozo"): dias de hoje até a data-limite pra iniciar as férias. Negativo = prazo já passou
+// (férias sujeitas a pagamento em dobro, CLT art. 137); 0 a 60 = perto do limite. Regra ÚNICA da contagem — a
+// tela, o PDF de controle interno e o PDF do cliente usam a mesma (antes o resumo contava só a situação
+// "Último mês" e dizia "0 próximas do limite" com funcionário a 46 dias do prazo).
+export const FERIAS_DIAS_ALERTA = 60;
+export function feriasDiasAteLimite(limiteIso: string | null | undefined, hoje = hojeIso()): number | null {
+  if (!limiteIso || !/^\d{4}-\d{2}-\d{2}/.test(limiteIso)) return null;
+  return Math.round((new Date(limiteIso.slice(0, 10) + "T00:00:00Z").getTime() - new Date(hoje + "T00:00:00Z").getTime()) / 86400000);
 }
-export async function gerarPdfFeriasVencidas(escritorioNome: string, empresaNome: string, funcionarios: any[]): Promise<Buffer> {
-  const html = gerarHtmlRelatorio(escritorioNome, empresaNome, funcionarios);
+export function feriasPrazo(f: any, hoje = hojeIso()): "ultrapassado" | "perto" | null {
+  const d = feriasDiasAteLimite(f.limite_gozo, hoje);
+  if (d == null) return null;
+  return d < 0 ? "ultrapassado" : d <= FERIAS_DIAS_ALERTA ? "perto" : null;
+}
+function feriasContar(funcionarios: any[], hoje = hojeIso()) {
+  return {
+    vencidas: funcionarios.filter((f) => f.status === "vencida").length,
+    ultimoMes: funcionarios.filter((f) => f.status === "proxima").length,
+    perto: funcionarios.filter((f) => feriasPrazo(f, hoje) === "perto").length,
+    ultrapassado: funcionarios.filter((f) => feriasPrazo(f, hoje) === "ultrapassado").length,
+  };
+}
+function feriasPrazoTexto(f: any, hoje = hojeIso()): string {
+  const d = feriasDiasAteLimite(f.limite_gozo, hoje);
+  if (d == null) return "";
+  if (d < 0) return `Prazo ultrapassado há ${-d} dia(s)`;
+  if (d <= FERIAS_DIAS_ALERTA) return d === 0 ? "Prazo termina hoje" : `Faltam ${d} dia(s) para o prazo`;
+  return "";
+}
+const escH = (v: any) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+// Relatório que vai pro CLIENTE: documento sóbrio no papel timbrado do escritório (mesmo padrão dos demais
+// relatórios: imagem de fundo + tabela com cabeçalho/rodapé vazios reservando o espaço do timbrado em toda
+// página). Sem faixa colorida, cartões nem emoji — tabela simples e texto formal.
+function gerarHtmlRelatorio(escritorioNome: string, empresaNome: string, funcionarios: any[], timbrado: string | null = null): string {
+  const hoje = hojeIso();
+  const c = feriasContar(funcionarios, hoje);
+  const linha = (f: any) => {
+    const prazo = feriasPrazo(f, hoje);
+    const obs = feriasPrazoTexto(f, hoje);
+    return `<tr>
+      <td>${escH(f.nome)}</td>
+      <td>${isoParaBr(f.data_admissao)}</td>
+      <td>${isoParaBr(f.inicio_aquisitivo)} a ${isoParaBr(f.fim_aquisitivo)}</td>
+      <td>${isoParaBr(f.limite_gozo)}</td>
+      <td class="c">${f.dias_restantes ?? "—"}</td>
+      <td>${f.status === "vencida" ? "Vencidas" : "Último mês para conceder"}${obs ? `<br><span class="${prazo === "ultrapassado" ? "alerta" : "obs"}">${obs}</span>` : ""}</td>
+    </tr>`;
+  };
+  const resumo = [
+    c.vencidas ? `${c.vencidas} com férias vencidas` : "",
+    c.ultimoMes ? `${c.ultimoMes} no último mês para concessão` : "",
+    c.perto ? `${c.perto} com prazo de concessão nos próximos ${FERIAS_DIAS_ALERTA} dias` : "",
+    c.ultrapassado ? `${c.ultrapassado} com prazo de concessão ultrapassado` : "",
+  ].filter(Boolean).join("; ");
+  const corpo = `
+  <h1>Programação de Férias</h1>
+  <p class="subt">Funcionários com férias pendentes de concessão</p>
+  <table class="id">
+    <tr><td>Empresa</td><td>${escH(empresaNome)}</td><td>Data</td><td>${isoParaBr(hoje)}</td></tr>
+    <tr><td>Funcionários</td><td>${funcionarios.length}</td><td>Emitido por</td><td>${escH(escritorioNome)}</td></tr>
+  </table>
+  <p>Prezado(a) cliente,</p>
+  <p>Apresentamos abaixo a relação dos funcionários com férias pendentes de concessão, conforme a programação de férias da folha de pagamento${resumo ? ` (${resumo})` : ""}. Solicitamos que nos informe as datas de início das férias de cada um, para que possamos emitir o aviso e o recibo dentro do prazo.</p>
+  <table class="rep">
+    <colgroup><col style="width:29%"><col style="width:11%"><col style="width:21%"><col style="width:12%"><col style="width:8%"><col style="width:19%"></colgroup>
+    <thead><tr><th>Funcionário</th><th>Admissão</th><th>Período aquisitivo</th><th>Prazo para conceder</th><th class="c">Dias em aberto</th><th>Situação</th></tr></thead>
+    <tbody>${funcionarios.map(linha).join("")}</tbody>
+  </table>
+  <p class="nota"><b>Observações:</b> as férias devem ser concedidas nos 12 meses seguintes ao término do período aquisitivo (CLT, art. 134). Quando concedidas fora desse prazo, a remuneração das férias é devida em dobro (CLT, art. 137). O "prazo para conceder" é a data-limite para o início do gozo; o aviso de férias deve ser entregue ao empregado com antecedência mínima de 30 dias (CLT, art. 135).</p>
+  <p class="nota">Permanecemos à disposição para qualquer esclarecimento.</p>
+  <p class="ass">${escH(escritorioNome)}</p>`;
+  const bg = timbrado ? `<img class="bg" src="${timbrado}">` : "";
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Programação de Férias</title><style>
+  @page { size: A4; margin: ${timbrado ? "0" : "16mm 14mm"}; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #222; font-size: 10px; line-height: 1.45; }
+  .bg { position: fixed; top: 0; left: 0; width: 210mm; height: 297mm; z-index: -1; }
+  table.layout { width: ${timbrado ? "210mm" : "100%"}; border-collapse: collapse; }
+  table.layout > thead td, table.layout > tfoot td, table.layout > tbody > tr > td.corpo { border: none; padding: 0; }
+  .espaco-topo { height: ${timbrado ? "48mm" : "0"}; } .espaco-rodape { height: ${timbrado ? "38mm" : "0"}; }
+  td.corpo { padding: 0 ${timbrado ? "20mm" : "0"} !important; vertical-align: top; }
+  h1 { font-size: 14px; text-align: center; text-transform: uppercase; letter-spacing: .4px; margin: 0 0 2px; color: #222; }
+  .subt { text-align: center; margin: 0 0 10px; color: #444; font-size: 10px; }
+  p { margin: 6px 0; text-align: justify; }
+  table.id { width: 100%; border-collapse: collapse; margin: 0 0 10px; }
+  table.id td { border: 1px solid #9a9a9a; padding: 3px 6px; vertical-align: top; }
+  table.id td:nth-child(odd) { width: 14%; background: #f1f1f1; font-weight: bold; white-space: nowrap; } table.id td:nth-child(2) { width: 46%; }
+  table.rep { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 8px 0 10px; }
+  table.rep th, table.rep td { border: 1px solid #9a9a9a; padding: 3px 5px; vertical-align: top; overflow-wrap: break-word; font-size: 9px; text-align: left; }
+  table.rep th { background: #f1f1f1; font-weight: bold; }
+  table.rep tr { break-inside: avoid; } table.rep thead { display: table-header-group; }
+  .c { text-align: center !important; }
+  .obs { font-size: 8.2px; color: #444; } .alerta { font-size: 8.2px; color: #a11; font-weight: bold; }
+  .nota { font-size: 9px; color: #333; }
+  .ass { margin-top: 16px; font-weight: bold; text-align: left; }
+  </style></head><body>${bg}<table class="layout"><thead><tr><td class="espaco-topo"></td></tr></thead><tfoot><tr><td class="espaco-rodape"></td></tr></tfoot><tbody><tr><td class="corpo">${corpo}</td></tr></tbody></table></body></html>`;
+}
+export async function gerarPdfFeriasVencidas(escritorioNome: string, empresaNome: string, funcionarios: any[], timbrado: string | null = null): Promise<Buffer> {
+  const html = gerarHtmlRelatorio(escritorioNome, empresaNome, funcionarios, timbrado);
   const { chromium } = require("playwright");
   const browser = await chromium.launch();
   try {
-    const page = await browser.newPage();
+    // Mesma blindagem dos outros PDFs: JS desligado e rede bloqueada (só data:/about: passam).
+    const page = await browser.newPage({ javaScriptEnabled: false });
+    await page.route("**/*", (route: any) => {
+      const url = route.request().url();
+      if (url.startsWith("data:") || url === "about:blank") return route.continue();
+      return route.abort();
+    });
     await page.setContent(html, { waitUntil: "networkidle" });
-    const pdf = await page.pdf({ format: "A4", printBackground: true, margin: { top: "0", bottom: "0", left: "0", right: "0" } });
-    return pdf as Buffer;
+    return (await page.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true })) as Buffer;
   } finally {
     await browser.close();
   }
@@ -212,24 +264,30 @@ export async function gerarPdfFeriasVencidas(escritorioNome: string, empresaNome
 // Exportação pro controle interno do escritório: separado por empresa (um bloco + tabela por
 // empresa, igual os cards da tela) em vez de uma tabela só com a empresa repetida em toda linha.
 export async function gerarPdfControleInterno(escritorioNome: string, empresas: { nome: string; funcionarios: any[] }[]): Promise<Buffer> {
-  const totalVencidas = empresas.reduce((s, e) => s + e.funcionarios.filter((f) => f.status === "vencida").length, 0);
-  const totalProximas = empresas.reduce((s, e) => s + e.funcionarios.filter((f) => f.status === "proxima").length, 0);
+  const hoje = hojeIso();
+  const tot = feriasContar(empresas.flatMap((e) => e.funcionarios), hoje);
   const linhaFunc = (f: any) => `<tr>
         <td>${f.codigo || "—"}</td>
-        <td>${f.nome}</td>
+        <td>${escH(f.nome)}</td>
         <td class="${f.status}">${f.status === "vencida" ? "Vencida" : "Último mês"}</td>
         <td>${isoParaBr(f.data_admissao)}</td>
         <td>${isoParaBr(f.inicio_aquisitivo)} a ${isoParaBr(f.fim_aquisitivo)}</td>
         <td>${isoParaBr(f.limite_gozo)}</td>
         <td>${f.dias_restantes ?? "—"}</td>
+        <td class="${feriasPrazo(f, hoje) === "ultrapassado" ? "vencida" : "proxima"}">${feriasPrazoTexto(f, hoje) || '<span style="color:#8a938d; font-weight:400;">—</span>'}</td>
       </tr>`;
   const blocoEmpresa = (emp: { nome: string; funcionarios: any[] }) => {
-    const v = emp.funcionarios.filter((f) => f.status === "vencida").length;
-    const p = emp.funcionarios.filter((f) => f.status === "proxima").length;
+    const c = feriasContar(emp.funcionarios, hoje);
+    const cont = [
+      c.vencidas ? `<b class="vencida">${c.vencidas} vencida(s)</b>` : "",
+      c.ultimoMes ? `<b class="proxima">${c.ultimoMes} no último mês</b>` : "",
+      c.perto ? `<b class="proxima">${c.perto} perto do limite</b>` : "",
+      c.ultrapassado ? `<b class="vencida">${c.ultrapassado} com limite ultrapassado</b>` : "",
+    ].filter(Boolean).join(" · ");
     return `<div class="empresa">
-      <div class="empresa-topo"><span class="empresa-nome">${emp.nome}</span>
-        <span class="empresa-cont">${v ? `<b class="vencida">${v} vencida(s)</b>` : ""}${v && p ? " · " : ""}${p ? `<b class="proxima">${p} próxima(s)</b>` : ""}</span></div>
-      <table><colgroup><col style="width:8%"><col style="width:25%"><col style="width:11%"><col style="width:11%"><col style="width:21%"><col style="width:12%"><col style="width:12%"></colgroup><thead><tr><th>Código</th><th>Funcionário</th><th>Situação</th><th>Admissão</th><th>Período aquisitivo</th><th>Limite p/ gozo</th><th>Dias em aberto</th></tr></thead>
+      <div class="empresa-topo"><span class="empresa-nome">${escH(emp.nome)}</span>
+        <span class="empresa-cont">${cont}</span></div>
+      <table><colgroup><col style="width:6%"><col style="width:23%"><col style="width:9%"><col style="width:9%"><col style="width:18%"><col style="width:10%"><col style="width:8%"><col style="width:17%"></colgroup><thead><tr><th>Código</th><th>Funcionário</th><th>Situação</th><th>Admissão</th><th>Período aquisitivo</th><th>Limite p/ gozo</th><th>Dias em aberto</th><th>Alerta</th></tr></thead>
       <tbody>${emp.funcionarios.map(linhaFunc).join("")}</tbody></table>
     </div>`;
   };
@@ -252,7 +310,7 @@ export async function gerarPdfControleInterno(escritorioNome: string, empresas: 
   </style></head><body>
     <h1>Programação de Férias — Controle interno</h1>
     <p class="sub">${escritorioNome} · gerado em ${new Date().toLocaleDateString("pt-BR")} às ${new Date().toLocaleTimeString("pt-BR")}</p>
-    <p class="resumo"><b class="vencida">${totalVencidas} vencida(s)</b> · <b class="proxima">${totalProximas} próxima(s) do limite</b> · ${empresas.length} empresa(s)</p>
+    <p class="resumo"><b class="vencida">${tot.vencidas} vencida(s)</b>${tot.ultimoMes ? ` · <b class="proxima">${tot.ultimoMes} no último mês para conceder</b>` : ""} · <b class="proxima">${tot.perto} perto do limite (até ${FERIAS_DIAS_ALERTA} dias)</b> · <b class="vencida">${tot.ultrapassado} com limite ultrapassado</b> · ${empresas.length} empresa(s)</p>
     ${empresas.map(blocoEmpresa).join("")}
   </body></html>`;
   const { chromium } = require("playwright");
@@ -277,7 +335,7 @@ async function enviarRelatorioEmpresa(escritorioId: number, empresa: any, canal:
   const funcionarios = funcionariosPendentes(deps.sqlite, empresa.id);
   if (!funcionarios.length) return { ok: false, erro: "Nenhum funcionário com férias vencidas ou próximas do limite.", qtd: 0 };
   const escritorio = deps.sqlite.prepare(`SELECT nome FROM escritorios WHERE id = ?`).get(escritorioId) as any;
-  const pdf = await gerarPdfFeriasVencidas(escritorio?.nome || "Escritório Contábil", empresa.nome, funcionarios);
+  const pdf = await gerarPdfFeriasVencidas(escritorio?.nome || "Escritório Contábil", empresa.nome, funcionarios, deps.timbrado ? deps.timbrado(escritorioId) : null);
   const nomeArquivo = `Programacao de Ferias - Pendencias - ${empresa.nome}.pdf`;
   const contatosEmail = deps.sqlite.prepare(`SELECT email FROM empresa_contatos WHERE empresa_id = ? AND receber_emails = 1 AND email IS NOT NULL AND email != ''`).all(empresa.id) as any[];
   const contatosWpp = deps.sqlite.prepare(`SELECT telefone FROM empresa_contatos WHERE empresa_id = ? AND receber_whatsapp = 1 AND telefone IS NOT NULL AND telefone != ''`).all(empresa.id) as any[];
