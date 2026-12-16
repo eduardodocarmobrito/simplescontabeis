@@ -23,32 +23,36 @@ export interface AutentiqueSigner {
 
 // A Autentique responde só "validation" na mensagem; o motivo de verdade vem em extensions.validation,
 // por campo (ex.: {"signers.2.phone": ["must_be_a_valid_phone_number"]}). Traduz dizendo de quem é.
-export function explicarErros(errors: any[], nomes: (string | undefined)[] = []): string {
+export function explicarErros(errors: any[], signers: AutentiqueSigner[] = []): string {
   const CAMPOS: Record<string, string> = { phone: "telefone/WhatsApp", email: "e-mail", name: "nome", cpf: "CPF" };
   const partes: string[] = [];
   for (const e of errors) {
     const validacao = e?.extensions?.validation;
-    if (!validacao || typeof validacao !== "object") { partes.push(String(e?.message || "erro sem descrição")); continue; }
+    if (!validacao || typeof validacao !== "object") { const msg = String(e?.message || "");
+      partes.push(/unauthenticated|unauthorized/i.test(msg) ? "o token da Autentique foi recusado — confira o token configurado no servidor" : msg || "erro sem descrição");
+      continue; }
     for (const [caminho, motivos] of Object.entries(validacao)) {
       const m = caminho.match(/^signers\.(\d+)\./);
-      const nome = m ? nomes[Number(m[1])] || `signatário ${Number(m[1]) + 1}` : caminho.startsWith("signer.") ? nomes[0] || "signatário" : "";
+      const signer = m ? signers[Number(m[1])] : caminho.startsWith("signer.") ? signers[0] : undefined;
+      const nome = m || signer ? signer?.nome || `Signatário ${m ? Number(m[1]) + 1 : ""}`.trim() : "";
       const ultimo = caminho.split(".").pop() || caminho;
       const campo = CAMPOS[ultimo] || caminho;
+      const valor = !signer ? "" : ultimo === "phone" ? signer.telefone : ultimo === "email" ? signer.email : ultimo === "cpf" ? signer.cpf : "";
       const motivo = (Array.isArray(motivos) ? motivos : [motivos]).map((x) => {
         const t = String(x);
-        if (/valid_phone/.test(t)) return "número inválido (confira o DDD e o nono dígito)";
-        if (/valid_email/.test(t)) return "endereço inválido";
-        if (/valid_cpf/.test(t)) return "número inválido";
+        if (/valid_phone/.test(t)) return "número não é válido — corrija com DDD e o 9 na frente, ex.: (94) 99999-9999, ou informe um e-mail";
+        if (/valid_email/.test(t)) return "endereço não é válido — corrija o e-mail";
+        if (/valid_cpf/.test(t)) return "número não é válido — corrija o CPF do representante legal no contrato";
         if (/^is_required/.test(t)) return "precisa ser preenchido";
         return t;
       }).join(", ");
-      partes.push(`${nome ? nome + " — " : ""}${campo}: ${motivo}`);
+      partes.push(`${nome ? nome + " — " : ""}${campo}${valor ? ` "${valor}"` : ""}: ${motivo}`);
     }
   }
   return partes.join("; ");
 }
 
-async function chamarApi(token: string, body: FormData | string, extraHeaders: Record<string, string> = {}, nomes: (string | undefined)[] = []) {
+async function chamarApi(token: string, body: FormData | string, extraHeaders: Record<string, string> = {}, signers: AutentiqueSigner[] = []) {
   const resp = await fetch(ENDPOINT, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, ...extraHeaders },
@@ -57,7 +61,7 @@ async function chamarApi(token: string, body: FormData | string, extraHeaders: R
   });
   const json: any = await resp.json().catch(() => null);
   if (!resp.ok || !json) throw new Error(`Autentique respondeu ${resp.status}${json ? "" : " (resposta não é JSON)"}`);
-  if (json.errors?.length) throw new Error(explicarErros(json.errors, nomes));
+  if (json.errors?.length) throw new Error(explicarErros(json.errors, signers));
   return json.data;
 }
 
@@ -86,7 +90,7 @@ export async function criarDocumento(opts: {
   form.append("operations", JSON.stringify({ query, variables }));
   form.append("map", JSON.stringify({ file: ["variables.file"] }));
   form.append("file", new Blob([new Uint8Array(opts.pdf)], { type: "application/pdf" }), "contrato.pdf");
-  const data = await chamarApi(opts.token, form, {}, opts.signers.map((s) => s.nome));
+  const data = await chamarApi(opts.token, form, {}, opts.signers);
   return data.createDocument;
 }
 
@@ -133,7 +137,7 @@ export async function consultarDocumento(token: string, id: string): Promise<{
   });
   const json: any = await resp.json().catch(() => null);
   if (!resp.ok || !json) throw new Error(`Autentique respondeu ${resp.status}`);
-  if (json.errors?.length) throw new Error(json.errors.map((e: any) => e.message).join("; "));
+  if (json.errors?.length) throw new Error(explicarErros(json.errors));
   const doc = json.data.document;
   const signatarios: AutentiqueStatusSignatario[] = (doc.signatures || []).map((s: any) => ({
     publicId: s.public_id || null,
@@ -212,7 +216,7 @@ export async function adicionarSignatario(token: string, documentId: string, sig
     token,
     JSON.stringify({ query, variables: { documentId, signer: signerPayload(signer) } }),
     { "Content-Type": "application/json" },
-    [signer.nome]
+    [signer]
   );
   const s = data.createSigner;
   return {

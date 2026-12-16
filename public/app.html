@@ -1212,7 +1212,9 @@ function toast(msg, kind){
   el.className='toast'+(kind==='err'?' err':kind==='ok'?' ok':'');
   el.textContent=msg;
   document.getElementById('toastWrap').appendChild(el);
-  setTimeout(()=>el.remove(),4200);
+  // Erro com explicação longa fica mais tempo na tela (e some no clique).
+  el.addEventListener('click', ()=>el.remove());
+  setTimeout(()=>el.remove(), kind==='err' ? Math.min(20000, Math.max(4200, String(msg||'').length*90)) : 4200);
 }
 
 // ===================== tema do sistema (paletas "Liquid Glass") =====================
@@ -21474,6 +21476,8 @@ function assinaturaFormularioEnvioHtml(c, dados){
 }
 function ligarEnvioAssinatura(c, botaoId){
   document.getElementById(botaoId).addEventListener('click', async ()=>{
+    const botao = document.getElementById(botaoId);
+    document.getElementById('asEnvErro')?.remove();
     try{
       const chk = id=>{ const el = document.getElementById(id); return !!(el && el.checked); };
       const sociosSomenteLink = [...document.querySelectorAll('[id^="asSocioLink"]')].map(el=>el.checked);
@@ -21493,7 +21497,11 @@ function ligarEnvioAssinatura(c, botaoId){
       try{ await api('/contratos/'+c.id+'/status-assinatura'); }catch(e){}
       const atualizado = await api('/contratos/'+c.id);
       renderAssinaturaCard(atualizado);
-    }catch(e){ toast(e.message,'err'); }
+    }catch(e){
+      // Fica fixo embaixo do botão até a próxima tentativa: diz de quem é o dado recusado e o que corrigir.
+      if(botao && botao.isConnected) botao.insertAdjacentHTML('afterend', `<div id="asEnvErro" role="alert" style="margin-top:12px; padding:10px 14px; border:1px solid var(--danger,#c0392b); border-radius:10px; color:var(--danger,#c0392b); font-size:13px; line-height:1.5;"><b>Não foi enviado.</b> ${esc(e.message)}</div>`);
+      toast(e.message,'err');
+    }
   });
 }
 // Coluna "Envio" do card de assinatura: mostra o que a Autentique fez com o pedido de cada pessoa —
