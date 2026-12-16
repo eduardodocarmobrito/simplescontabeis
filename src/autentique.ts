@@ -21,7 +21,34 @@ export interface AutentiqueSigner {
   somenteLink?: boolean;
 }
 
-async function chamarApi(token: string, body: FormData | string, extraHeaders: Record<string, string> = {}) {
+// A Autentique responde só "validation" na mensagem; o motivo de verdade vem em extensions.validation,
+// por campo (ex.: {"signers.2.phone": ["must_be_a_valid_phone_number"]}). Traduz dizendo de quem é.
+export function explicarErros(errors: any[], nomes: (string | undefined)[] = []): string {
+  const CAMPOS: Record<string, string> = { phone: "telefone/WhatsApp", email: "e-mail", name: "nome", cpf: "CPF" };
+  const partes: string[] = [];
+  for (const e of errors) {
+    const validacao = e?.extensions?.validation;
+    if (!validacao || typeof validacao !== "object") { partes.push(String(e?.message || "erro sem descrição")); continue; }
+    for (const [caminho, motivos] of Object.entries(validacao)) {
+      const m = caminho.match(/^signers\.(\d+)\./);
+      const nome = m ? nomes[Number(m[1])] || `signatário ${Number(m[1]) + 1}` : caminho.startsWith("signer.") ? nomes[0] || "signatário" : "";
+      const ultimo = caminho.split(".").pop() || caminho;
+      const campo = CAMPOS[ultimo] || caminho;
+      const motivo = (Array.isArray(motivos) ? motivos : [motivos]).map((x) => {
+        const t = String(x);
+        if (/valid_phone/.test(t)) return "número inválido (confira o DDD e o nono dígito)";
+        if (/valid_email/.test(t)) return "endereço inválido";
+        if (/valid_cpf/.test(t)) return "número inválido";
+        if (/^is_required/.test(t)) return "precisa ser preenchido";
+        return t;
+      }).join(", ");
+      partes.push(`${nome ? nome + " — " : ""}${campo}: ${motivo}`);
+    }
+  }
+  return partes.join("; ");
+}
+
+async function chamarApi(token: string, body: FormData | string, extraHeaders: Record<string, string> = {}, nomes: (string | undefined)[] = []) {
   const resp = await fetch(ENDPOINT, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, ...extraHeaders },
@@ -30,7 +57,7 @@ async function chamarApi(token: string, body: FormData | string, extraHeaders: R
   });
   const json: any = await resp.json().catch(() => null);
   if (!resp.ok || !json) throw new Error(`Autentique respondeu ${resp.status}${json ? "" : " (resposta não é JSON)"}`);
-  if (json.errors?.length) throw new Error(json.errors.map((e: any) => e.message).join("; "));
+  if (json.errors?.length) throw new Error(explicarErros(json.errors, nomes));
   return json.data;
 }
 
@@ -59,7 +86,7 @@ export async function criarDocumento(opts: {
   form.append("operations", JSON.stringify({ query, variables }));
   form.append("map", JSON.stringify({ file: ["variables.file"] }));
   form.append("file", new Blob([new Uint8Array(opts.pdf)], { type: "application/pdf" }), "contrato.pdf");
-  const data = await chamarApi(opts.token, form);
+  const data = await chamarApi(opts.token, form, {}, opts.signers.map((s) => s.nome));
   return data.createDocument;
 }
 
@@ -184,7 +211,8 @@ export async function adicionarSignatario(token: string, documentId: string, sig
   const data = await chamarApi(
     token,
     JSON.stringify({ query, variables: { documentId, signer: signerPayload(signer) } }),
-    { "Content-Type": "application/json" }
+    { "Content-Type": "application/json" },
+    [signer.nome]
   );
   const s = data.createSigner;
   return {
@@ -209,13 +237,19 @@ export async function criarLinkParaSignatario(token: string, publicId: string): 
 }
 
 // Telefones no cadastro de empresas/testemunhas vêm sem DDI (ex.: "94999999999" ou com máscara
-// "(94) 99999-9999") — a Autentique exige E.164 (+55...) pra entrega por WhatsApp.
+// "(94) 99999-9999") — a Autentique exige E.164 (+55...) pra entrega por WhatsApp. Celular antigo
+// cadastrado sem o nono dígito ("94 9152-3804") é recusado por ela: entra o 9 depois do DDD. Só em
+// celular (começa com 6 a 9); fixo (2 a 5) tem 8 dígitos mesmo.
+function comNonoDigito(dddNumero: string): string {
+  return /^[1-9]\d[6-9]\d{7}$/.test(dddNumero) ? dddNumero.slice(0, 2) + "9" + dddNumero.slice(2) : dddNumero;
+}
 export function normalizarTelefoneBR(telefone: string | null | undefined): string | undefined {
   if (!telefone) return undefined;
   const digitos = telefone.replace(/\D/g, "");
   if (!digitos) return undefined;
+  if (digitos.length === 12 && digitos.startsWith("55")) return "+55" + comNonoDigito(digitos.slice(2));
   if (telefone.trim().startsWith("+")) return "+" + digitos;
-  if (digitos.length <= 11) return "+55" + digitos; // DDD + número, sem DDI
+  if (digitos.length <= 11) return "+55" + comNonoDigito(digitos); // DDD + número, sem DDI
   return "+" + digitos; // já vem com DDI (ex.: 55...)
 }
 
