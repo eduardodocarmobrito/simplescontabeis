@@ -32138,6 +32138,7 @@ app.get("/api/contratos/:id", blockCliente, requirePermissao("contratos", "visua
     criadoEm: row.criado_em,
     updatedAt: row.updated_at,
     autentiqueDocumentId: row.autentique_document_id,
+    assinaturaWhatsapp: (() => { try { return JSON.parse(row.assinatura_whatsapp_json || "{}"); } catch { return {}; } })(),
     statusAssinatura: row.status_assinatura,
     assinatarios: row.assinatura_detalhe_json ? JSON.parse(row.assinatura_detalhe_json) : null,
     acessoCliente: propostaAcessoDoContrato(row.id),
@@ -32687,11 +32688,57 @@ app.post("/api/contratos/:id/enviar-assinatura", blockCliente, requirePermissao(
     sqlite
       .prepare(`UPDATE contratos SET autentique_document_id = ?, status_assinatura = 'enviado', assinatura_detalhe_json = NULL WHERE id = ?`)
       .run(doc.id, row.id);
-    res.json({ ok: true, documentoId: doc.id, sandbox: !!cfg.sandbox });
+    // Sócio marcado como "só gerar o link" não recebe nada automático, nem por WhatsApp.
+    const whatsappSocios = await assinaturaAvisarSociosWhatsapp(
+      row.id, row.titulo, user.escritorioId, token, socios.filter((_, i) => !sociosSomenteLink[i]),
+      (doc.signatures || []).filter((s: any) => s.action).map((s: any) => ({ publicId: s.public_id, nome: s.name, email: s.email, link: s.link?.short_link })), true
+    ).catch((e: any) => { console.error("[Assinatura] WhatsApp dos sócios:", e.message); return []; });
+    res.json({ ok: true, documentoId: doc.id, sandbox: !!cfg.sandbox, whatsappSocios });
   } catch (e: any) {
     res.status(502).json({ error: `Falha ao enviar para a Autentique: ${e.message}` });
   }
 });
+// A Autentique só aceita UM canal por signatário (e-mail OU WhatsApp). Os sócios continuam recebendo o
+// e-mail dela, e o site manda o link de assinatura também no WhatsApp de cada um (telefone da config de
+// sócios), pela conversa do escritório no CRM. Nunca derruba o envio: o resultado fica gravado por nome
+// em contratos.assinatura_whatsapp_json e aparece na coluna "Envio" do card.
+if (!(sqlite.prepare(`PRAGMA table_info(contratos)`).all() as any[]).some((c) => c.name === "assinatura_whatsapp_json")) {
+  sqlite.exec(`ALTER TABLE contratos ADD COLUMN assinatura_whatsapp_json TEXT`);
+}
+async function assinaturaAvisarSociosWhatsapp(
+  contratoId: number, titulo: string, escritorioId: number, token: string,
+  socios: { nome: string; email: string; telefone: string }[],
+  signatarios: { publicId: string | null; nome: string | null; email: string | null; link?: string | null }[],
+  recomecar: boolean
+): Promise<{ nome: string; ok: boolean; erro?: string }[]> {
+  // Só o escritório principal tem o WhatsApp do CRM: outro escritório nunca pode mandar pelo número dele.
+  if (escritorioId !== DESKCOMM_ESCRITORIO_ID) return [];
+  const igual = (a?: string | null, b?: string | null) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+  const gravado = sqlite.prepare(`SELECT assinatura_whatsapp_json j FROM contratos WHERE id = ?`).get(contratoId) as any;
+  let registro: Record<string, { em: string; erro?: string }> = {};
+  if (!recomecar) { try { registro = JSON.parse(gravado?.j || "{}"); } catch {} }
+  const resultado: { nome: string; ok: boolean; erro?: string }[] = [];
+  for (const socio of socios) {
+    const sig = signatarios.find((s) => s.publicId && (s.nome ? igual(s.nome, socio.nome) : igual(s.email, socio.email)));
+    if (!sig) continue;
+    const em = new Date().toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" });
+    try {
+      const telefone = autentique.normalizarTelefoneBR(socio.telefone);
+      if (!telefone) throw new Error("sócio sem telefone cadastrado na configuração da assinatura");
+      const link = sig.link || (await autentique.criarLinkParaSignatario(token, sig.publicId!));
+      if (!link) throw new Error("a Autentique não devolveu o link de assinatura");
+      await deskcommRoboEnviarTexto(telefone, socio.nome, `Olá, ${socio.nome.split(" ")[0]}!\n\nHá um contrato aguardando a sua assinatura:\n*${titulo}*\n\nPara assinar, acesse:\n${link}`);
+      registro[socio.nome] = { em };
+      resultado.push({ nome: socio.nome, ok: true });
+    } catch (e: any) {
+      registro[socio.nome] = { em, erro: e.message };
+      resultado.push({ nome: socio.nome, ok: false, erro: e.message });
+      console.error(`[Assinatura] contrato ${contratoId}: WhatsApp do sócio ${socio.nome} não saiu:`, e.message);
+    }
+  }
+  sqlite.prepare(`UPDATE contratos SET assinatura_whatsapp_json = ? WHERE id = ?`).run(JSON.stringify(registro), contratoId);
+  return resultado;
+}
 // Reenvia o pedido de assinatura só pra quem o usuário escolheu (no mesmo documento). Consulta o
 // status atual antes, pra nunca reenviar pra quem já assinou/rejeitou nem pra um id de outro documento.
 app.post("/api/contratos/:id/reenviar-assinatura", blockCliente, requirePermissao("contratos", "postar"), async (req, res) => {
@@ -32708,7 +32755,11 @@ app.post("/api/contratos/:id/reenviar-assinatura", blockCliente, requirePermissa
     const escolhidos = pendentes.filter((s) => pedidos.includes(s.publicId!));
     if (!escolhidos.length) return res.status(400).json({ error: "Nenhum dos selecionados está pendente (quem já assinou não recebe reenvio)." });
     await autentique.reenviarAssinaturas(token, escolhidos.map((s) => s.publicId!));
-    res.json({ ok: true, reenviados: escolhidos.map((s) => s.email || s.nome), ignorados: pedidos.length - escolhidos.length });
+    const escritorioId = (req as any).user.escritorioId;
+    const cfg = sqlite.prepare(`SELECT * FROM contratos_assinatura_config WHERE escritorio_id = ?`).get(escritorioId) as any;
+    const whatsappSocios = await assinaturaAvisarSociosWhatsapp(row.id, row.titulo, escritorioId, token, assinaturaSociosDeConfig(cfg), escolhidos, false)
+      .catch((e: any) => { console.error("[Assinatura] WhatsApp dos sócios:", e.message); return []; });
+    res.json({ ok: true, reenviados: escolhidos.map((s) => s.email || s.nome), ignorados: pedidos.length - escolhidos.length, whatsappSocios });
   } catch (e: any) {
     res.status(502).json({ error: `Falha ao reenviar pela Autentique: ${e.message}` });
   }

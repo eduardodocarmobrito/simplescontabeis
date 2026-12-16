@@ -21494,6 +21494,7 @@ function ligarEnvioAssinatura(c, botaoId){
         sociosSomenteLink,
       }});
       toast(r.sandbox?'Enviado em modo teste (sandbox) — não vale como assinatura real.':'Enviado para assinatura.','ok');
+      asAvisarFalhaWhatsapp(r);
       try{ await api('/contratos/'+c.id+'/status-assinatura'); }catch(e){}
       const atualizado = await api('/contratos/'+c.id);
       renderAssinaturaCard(atualizado);
@@ -21506,6 +21507,19 @@ function ligarEnvioAssinatura(c, botaoId){
 }
 // Coluna "Envio" do card de assinatura: mostra o que a Autentique fez com o pedido de cada pessoa —
 // só link (ela não manda e-mail), e-mail enviado/entregue/aberto ou recusado pelo provedor.
+// Aviso que o próprio site manda no WhatsApp dos sócios (a Autentique só usa um canal por pessoa).
+function asWhatsappSocioHtml(w){
+  if(!w) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(w.em||''));
+  const quando = m ? `${m[3]}/${m[2]} ${m[4]}:${m[5]}` : '';
+  return w.erro
+    ? `<div style="margin-top:6px;"><span class="tag bad">WhatsApp não saiu</span><div style="font-size:11.5px; color:var(--debit); margin-top:3px;">${quando} — ${esc(w.erro)}</div></div>`
+    : `<div style="margin-top:6px;"><span class="tag ok">WhatsApp enviado</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${quando}</div></div>`;
+}
+function asAvisarFalhaWhatsapp(r){
+  const f = (r.whatsappSocios||[]).filter(w=>!w.ok);
+  if(f.length) toast('O WhatsApp não saiu para '+f.map(w=>w.nome+' ('+w.erro+')').join('; ')+'.','err');
+}
 function asEnvioCelula(s){
   const h = v=>{ const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(v||'')); return m ? `${m[3]}/${m[2]} ${m[4]}:${m[5]}` : ''; };
   if(s.entrega==='link') return `<span class="tag warn">Só link</span><div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">A Autentique não manda e-mail pra esta pessoa — copie o link e envie você.</div>`;
@@ -21527,7 +21541,7 @@ async function renderAssinaturaCard(c){
     let socios = [];
     try{ socios = (await api('/contratos/assinatura-config')).socios || []; }catch(e){ console.error('Config de sócios da assinatura:', e); }
     const sociosHtml = socios.length
-      ? socios.map((s,i)=>`<div style="margin:4px 0 8px;"><div>✉️ <b>${esc(s.nome)}</b> — ${esc(s.email||'sem e-mail')}${s.telefone?' · '+esc(s.telefone):''} <span style="color:var(--ink-soft);">· recebe o contrato por e-mail</span></div><label class="checkbox-row" style="margin:2px 0 0 22px; font-size:12px; color:var(--ink-soft);"><input type="checkbox" id="asSocioLink${i}"><span>Não enviar e-mail para este sócio — só gerar o link, para copiar e mandar manualmente</span></label></div>`).join('')
+      ? socios.map((s,i)=>`<div style="margin:4px 0 8px;"><div>✉️ <b>${esc(s.nome)}</b> — ${esc(s.email||'sem e-mail')}${s.telefone?' · '+esc(s.telefone):''} <span style="color:var(--ink-soft);">· recebe por e-mail${s.telefone?' e no WhatsApp':''}</span></div><label class="checkbox-row" style="margin:2px 0 0 22px; font-size:12px; color:var(--ink-soft);"><input type="checkbox" id="asSocioLink${i}"><span>Não enviar e-mail nem WhatsApp para este sócio — só gerar o link, para copiar e mandar manualmente</span></label></div>`).join('')
       : '<div style="color:var(--debit);">Nenhum sócio configurado — configure em Contratos › Configurações antes de enviar.</div>';
     box.innerHTML = `
       <div style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;">Assinatura digital</div>
@@ -21561,7 +21575,7 @@ async function renderAssinaturaCard(c){
             const editarEmail = (s.publicId && pendente)
               ? ` <button class="btn small asCorrigirEmailBtn" data-public-id="${esc(s.publicId)}" title="E-mail errado? Corrija aqui — a Autentique trava a assinatura no e-mail cadastrado, mesmo pelo link direto.">✎ corrigir</button>`
               : '';
-            return `<tr><td>${esc(s.nome||'')}</td><td>${esc(s.email||'')}${editarEmail}</td><td style="max-width:230px;">${asEnvioCelula(s)}</td><td>${s.assinadoEm?'Assinado':s.rejeitadoEm?'Rejeitado':s.visualizadoEm?'Visualizou':'Pendente'}</td><td>${acaoLink}</td></tr>`;
+            return `<tr><td>${esc(s.nome||'')}</td><td>${esc(s.email||'')}${editarEmail}</td><td style="max-width:230px;">${asEnvioCelula(s)}${asWhatsappSocioHtml((c.assinaturaWhatsapp||{})[s.nome])}</td><td>${s.assinadoEm?'Assinado':s.rejeitadoEm?'Rejeitado':s.visualizadoEm?'Visualizou':'Pendente'}</td><td>${acaoLink}</td></tr>`;
           }).join('')}
         </tbody>
       </table>
@@ -21624,7 +21638,7 @@ async function renderAssinaturaCard(c){
     const pendente = s=>!s.assinadoEm && !s.rejeitadoEm;
     formBox.style.display='block';
     formBox.innerHTML = `
-      <div style="font-size:12.5px; color:var(--ink-soft); margin-bottom:6px;">Escolha quem recebe o lembrete. Reenvia no MESMO documento — quem já assinou continua assinado e não recebe nada.</div>
+      <div style="font-size:12.5px; color:var(--ink-soft); margin-bottom:6px;">Escolha quem recebe o lembrete. Reenvia no MESMO documento — quem já assinou continua assinado e não recebe nada. Os sócios recebem também no WhatsApp.</div>
       ${lista.map(s=>`<label class="checkbox-row" style="${pendente(s)?'':'opacity:.55;'}">
         <input type="checkbox" class="asReenvChk" value="${esc(s.publicId||'')}" ${pendente(s)&&s.publicId?'checked':'disabled'}>
         <span>${esc(s.nome||'')} — ${esc(s.email||'(WhatsApp)')} <span style="color:var(--ink-soft);">(${s.assinadoEm?'já assinou':s.rejeitadoEm?'rejeitou':s.visualizadoEm?'visualizou':'pendente'})</span></span>
@@ -21647,6 +21661,7 @@ async function renderAssinaturaCard(c){
       try{
         const r = await api('/contratos/'+c.id+'/reenviar-assinatura', { method:'POST', body:{ publicIds: ids } });
         toast('Reenviado para: '+r.reenviados.join(', ')+'.','ok');
+        asAvisarFalhaWhatsapp(r);
         renderAssinaturaCard(await api('/contratos/'+c.id));
       }catch(e){ toast(e.message,'err'); sync(); }
     });
