@@ -32754,12 +32754,25 @@ app.post("/api/contratos/:id/reenviar-assinatura", blockCliente, requirePermissa
     const pendentes = status.signatarios.filter((s) => s.publicId && !s.assinadoEm && !s.rejeitadoEm);
     const escolhidos = pendentes.filter((s) => pedidos.includes(s.publicId!));
     if (!escolhidos.length) return res.status(400).json({ error: "Nenhum dos selecionados está pendente (quem já assinou não recebe reenvio)." });
-    await autentique.reenviarAssinaturas(token, escolhidos.map((s) => s.publicId!));
+    // "too_many_resent_emails": a Autentique recusa repetir o pedido logo depois do anterior (inclusive o
+    // que sai sozinho ao corrigir o e-mail). Não é motivo pra segurar o WhatsApp dos sócios, que é nosso.
+    let limite = "";
+    try { await autentique.reenviarAssinaturas(token, escolhidos.map((s) => s.publicId!)); }
+    catch (e: any) {
+      if (e.codigo !== "too_many_resent_emails") throw e;
+      const quando = (v?: string | null) => { const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/.exec(String(v || "")); return m ? `${m[3]}/${m[2]} às ${m[4]}` : ""; };
+      const ultimos = escolhidos.map((s) => {
+        const env = quando(s.emailEnviadoEm);
+        return `${s.nome || s.email}${s.email ? ` (${s.email})` : ""}${env ? `: último e-mail em ${env}${s.emailAbertoEm ? ", já aberto" : s.emailEntregueEm ? ", entregue" : ""}` : ""}`;
+      }).join("; ");
+      limite = `A Autentique não reenviou: o pedido já foi enviado há pouco e ela não deixa repetir em seguida. ${ultimos}. Aguarde um pouco para reenviar ou use "Gerar link" na linha da pessoa e mande o link você.`;
+    }
     const escritorioId = (req as any).user.escritorioId;
     const cfg = sqlite.prepare(`SELECT * FROM contratos_assinatura_config WHERE escritorio_id = ?`).get(escritorioId) as any;
     const whatsappSocios = await assinaturaAvisarSociosWhatsapp(row.id, row.titulo, escritorioId, token, assinaturaSociosDeConfig(cfg), escolhidos, false)
       .catch((e: any) => { console.error("[Assinatura] WhatsApp dos sócios:", e.message); return []; });
-    res.json({ ok: true, reenviados: escolhidos.map((s) => s.email || s.nome), ignorados: pedidos.length - escolhidos.length, whatsappSocios });
+    if (limite && !whatsappSocios.some((w) => w.ok)) return res.status(429).json({ error: limite });
+    res.json({ ok: true, aviso: limite || undefined, reenviados: limite ? [] : escolhidos.map((s) => s.email || s.nome), ignorados: pedidos.length - escolhidos.length, whatsappSocios });
   } catch (e: any) {
     res.status(502).json({ error: `Falha ao reenviar pela Autentique: ${e.message}` });
   }

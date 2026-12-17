@@ -29,7 +29,8 @@ export function explicarErros(errors: any[], signers: AutentiqueSigner[] = []): 
   for (const e of errors) {
     const validacao = e?.extensions?.validation;
     if (!validacao || typeof validacao !== "object") { const msg = String(e?.message || "");
-      partes.push(/unauthenticated|unauthorized/i.test(msg) ? "o token da Autentique foi recusado — confira o token configurado no servidor" : msg || "erro sem descrição");
+      partes.push(/unauthenticated|unauthorized/i.test(msg) ? "o token da Autentique foi recusado — confira o token configurado no servidor"
+        : /too_many_resent_emails/.test(msg) ? "o pedido já foi enviado há pouco e a Autentique não deixa repetir em seguida — aguarde um pouco antes de reenviar" : msg || "erro sem descrição");
       continue; }
     for (const [caminho, motivos] of Object.entries(validacao)) {
       const m = caminho.match(/^signers\.(\d+)\./);
@@ -61,7 +62,7 @@ async function chamarApi(token: string, body: FormData | string, extraHeaders: R
   });
   const json: any = await resp.json().catch(() => null);
   if (!resp.ok || !json) throw new Error(`Autentique respondeu ${resp.status}${json ? "" : " (resposta não é JSON)"}`);
-  if (json.errors?.length) throw new Error(explicarErros(json.errors, signers));
+  if (json.errors?.length) throw Object.assign(new Error(explicarErros(json.errors, signers)), { codigo: String(json.errors[0]?.message || "") });
   return json.data;
 }
 

@@ -21615,7 +21615,9 @@ async function renderAssinaturaCard(c){
     try{
       await api('/contratos/'+c.id+'/corrigir-email-assinatura', { method:'POST', body:{ publicId: btn.dataset.publicId, email: v } });
       toast('E-mail corrigido! A Autentique vai mandar a confirmação pro endereço novo.','ok');
-      renderAssinaturaCard(c);
+      // Relê do servidor: o signatário corrigido é OUTRO na Autentique (o link antigo deixa de valer).
+      await api('/contratos/'+c.id+'/status-assinatura').catch(()=>{});
+      renderAssinaturaCard(await api('/contratos/'+c.id));
     }catch(e){ toast(e.message,'err'); btn.disabled = false; }
   }));
   document.getElementById('asAtualizarBtn').addEventListener('click', async ()=>{
@@ -21660,7 +21662,8 @@ async function renderAssinaturaCard(c){
       btnSel.disabled = true;
       try{
         const r = await api('/contratos/'+c.id+'/reenviar-assinatura', { method:'POST', body:{ publicIds: ids } });
-        toast('Reenviado para: '+r.reenviados.join(', ')+'.','ok');
+        if(r.aviso) toast('WhatsApp enviado para '+r.whatsappSocios.filter(w=>w.ok).map(w=>w.nome).join(', ')+'. '+r.aviso,'err');
+        else toast('Reenviado para: '+r.reenviados.join(', ')+'.','ok');
         asAvisarFalhaWhatsapp(r);
         renderAssinaturaCard(await api('/contratos/'+c.id));
       }catch(e){ toast(e.message,'err'); sync(); }
