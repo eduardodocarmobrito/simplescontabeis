@@ -18276,18 +18276,25 @@ function assinaturaModuloCardHtml(item, semTesteGratis){
   // Implantação: cobrança única (ver valorImplantacaoDevida no backend) — enquanto não paga, soma no
   // mesmo checkbox da mensalidade (um clique só, uma cobrança combinada só).
   const implantacaoDevida = Number(item.valorImplantacaoDevida) > 0;
-  const valorCheckbox = Number(item.valorMensal) + (implantacaoDevida ? Number(item.valorImplantacaoDevida) : 0);
+  // Plano anual (contrato com as 12 mensalidades antecipadas): cobra o ano, ou a parcela da vez.
+  const cob = item.cobranca && item.cobranca.anual ? item.cobranca : null;
+  const doGrupo = !!item.pagadorNome;
+  const precoTxt = cob
+    ? `<b>${fmtMoney(cob.valorAnual)}/ano</b> · plano anual${cob.parcelas>1 ? `, parcela ${cob.parcela} de ${cob.parcelas}: ${fmtMoney(cob.valor)}` : ', parcela única'} · equivale a ${fmtMoney(cob.valorAnual/12)}/mês`
+    : `${fmtMoney(item.valorMensal)}/mês`;
+  const valorCheckbox = Number(cob ? cob.valor : item.valorMensal) + (implantacaoDevida ? Number(item.valorImplantacaoDevida) : 0);
   return `
     <div class="card" style="margin-bottom:10px;">
       <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <div>
           <div style="font-weight:600;">${esc(item.nome)}</div>
-          <div style="font-size:12.5px; color:var(--ink-soft);">${item.liberadoPeloEscritorio ? 'Contratado com o seu escritório de contabilidade' : `${item.quantidade!=null?`${item.quantidade} × ${fmtMoney(item.valorUnitario)} = `:''}${fmtMoney(item.valorMensal)}/mês`}</div>
+          <div style="font-size:12.5px; color:var(--ink-soft);">${item.liberadoPeloEscritorio ? 'Contratado com o seu escritório de contabilidade' : `${item.quantidade!=null?`${item.quantidade} × ${fmtMoney(item.valorUnitario)} = `:''}${precoTxt}`}</div>
+          ${doGrupo && !(item.status==='ativo' && semVencimento)?`<div style="font-size:12.5px; color:var(--ink-soft);">Contrato do grupo, em nome de ${esc(item.pagadorNome)}: um único pagamento libera todas as empresas do contrato.${item.podePagarGrupo?'':' O pagamento é feito pelo titular.'}</div>`:''}
           ${implantacaoDevida?`<div style="font-size:12.5px; color:var(--ink-soft);">+ ${fmtMoney(item.valorImplantacaoDevida)} de implantação (cobrança única)</div>`:''}
         </div>
         <div style="display:flex; align-items:center; gap:14px;">
           <span class="tag ${badgeClass}">${esc(badgeText)}</span>
-          ${item.status==='isento' || item.liberadoPeloEscritorio || (item.status==='ativo' && semVencimento) ? '' : `
+          ${item.status==='isento' || item.liberadoPeloEscritorio || (item.status==='ativo' && semVencimento) || (doGrupo && !item.podePagarGrupo) ? '' : `
             ${mostraBotaoTeste?`<button class="btn small" data-acao="testar" data-chave="${item.chave}">Iniciar teste grátis</button>`:''}
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="assinaturaCheck" data-chave="${item.chave}" data-valor="${valorCheckbox}" data-nome="${esc(item.nome)}"> ${rotuloCheckbox}</label>
           `}
@@ -26704,7 +26711,7 @@ function mctMontarTabela(box, lista, { mostrarCliente=true, aoSalvar }={}){
             <td style="white-space:nowrap;">${ate?fmtDate(ate):'—'}</td>
             <td style="text-align:right; white-space:nowrap;">${fmtMoney(i.valorPadrao)}${sufixoUn}</td>
             <td style="width:150px;"><input class="inp mctValor" inputmode="decimal" placeholder="${fmtValorInput(i.valorPadrao)} (padrão)" value="${fmtMoedaCampo(i.valorPersonalizado)}" style="width:100%;${i.valorPersonalizado!=null?' border-color:var(--accent);':''}"></td>
-            <td style="text-align:right; white-space:nowrap;">${fmtMoney(i.valorMensal)}${i.quantidade!=null?`<div style="font-size:11px; color:var(--ink-soft);">${i.quantidade} colaborador(es)</div>`:''}</td>
+            <td style="text-align:right; white-space:nowrap;">${fmtMoney(i.valorMensal)}${i.quantidade!=null?`<div style="font-size:11px; color:var(--ink-soft);">${i.quantidade} colaborador(es)</div>`:''}${i.cobranca&&i.cobranca.anual?`<div style="font-size:11px; color:var(--ink-soft);">Plano anual: ${fmtMoney(i.cobranca.valorAnual)}${i.cobranca.parcelas>1?` em ${i.cobranca.parcelas}×`:''}</div>`:''}${i.pagadorNome?`<div style="font-size:11px; color:var(--ink-soft); white-space:normal;">Pago por ${esc(i.pagadorNome)}</div>`:''}</td>
             <td style="width:140px;"><input class="inp mctImpl" inputmode="decimal" placeholder="${fmtValorInput(i.implantacaoPadrao)} (padrão)" value="${fmtMoedaCampo(i.implantacaoPersonalizada)}" style="width:100%;${i.implantacaoPersonalizada!=null?' border-color:var(--accent);':''}" title="Valor único de implantação deste cliente — vazio = padrão do módulo"></td>
             <td style="white-space:nowrap; width:170px;">
               <button class="btn small primary mctSalvar" disabled>Salvar</button>

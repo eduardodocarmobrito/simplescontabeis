@@ -2367,6 +2367,36 @@ function empresaModuloPrecoLinha(empresaId: number, chave: string): any {
     sqlite.exec(`ALTER TABLE financeiro_licenca_cobranca_itens ADD COLUMN tipo TEXT NOT NULL DEFAULT 'mensal'`);
   }
 }
+// Contrato com várias empresas e plano anual (2026-12-17, caso Getulio/Fabrício):
+//  - grupo_pagador_empresa_id: a mensalidade deste módulo é cobrada em OUTRA empresa do mesmo contrato.
+//    A linha acompanha a da pagadora (trigger abaixo): não pagou lá, não libera aqui. Cortesia dada à mão
+//    nesta empresa (2099) é respeitada.
+//  - plano_anual + anual_*: cobra o ano (12 × mensal − desconto), em 1 a 12 parcelas mensais. Cada parcela
+//    libera 1 mês e a última completa os 12 (à vista = 12 de uma vez). "meses" fica gravado no item.
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(empresa_modulos)`).all() as any[];
+  for (const [col, tipo] of [["grupo_pagador_empresa_id", "INTEGER"], ["plano_anual", "INTEGER NOT NULL DEFAULT 0"], ["anual_desconto_pct", "REAL NOT NULL DEFAULT 0"], ["anual_parcelas", "INTEGER NOT NULL DEFAULT 1"], ["anual_parcelas_pagas", "INTEGER NOT NULL DEFAULT 0"]])
+    if (!cols.some((c) => c.name === col)) sqlite.exec(`ALTER TABLE empresa_modulos ADD COLUMN ${col} ${tipo}`);
+  const itens = sqlite.prepare(`PRAGMA table_info(financeiro_licenca_cobranca_itens)`).all() as any[];
+  if (!itens.some((c) => c.name === "meses")) sqlite.exec(`ALTER TABLE financeiro_licenca_cobranca_itens ADD COLUMN meses INTEGER NOT NULL DEFAULT 1`);
+  sqlite.exec(`CREATE TRIGGER IF NOT EXISTS trg_empresa_modulos_grupo AFTER UPDATE OF assinatura_ativa_ate, trial_fim ON empresa_modulos
+    BEGIN
+      UPDATE empresa_modulos SET assinatura_ativa_ate = NEW.assinatura_ativa_ate, trial_fim = NEW.trial_fim
+       WHERE grupo_pagador_empresa_id = NEW.empresa_id AND modulo_chave = NEW.modulo_chave AND id <> NEW.id
+         AND NOT (COALESCE(assinatura_ativa_ate, '') >= '2099-01-01' AND COALESCE(OLD.assinatura_ativa_ate, '') < '2099-01-01');
+    END`);
+}
+// O que cobrar AGORA por um módulo: a mensalidade, ou o ano / a parcela da vez no plano anual.
+function moduloCobranca(valorCatalogo: any, contratado: any): { valor: number; meses: number; anual: boolean; valorAnual: number; parcelas: number; parcela: number } {
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  const mensal = precoModuloEfetivo(valorCatalogo, contratado);
+  if (!contratado?.plano_anual) return { valor: mensal, meses: 1, anual: false, valorAnual: 0, parcelas: 1, parcela: 1 };
+  const valorAnual = r2(mensal * 12 * (1 - (Number(contratado.anual_desconto_pct) || 0) / 100));
+  const parcelas = Math.min(12, Math.max(1, Number(contratado.anual_parcelas) || 1));
+  const parcela = ((Number(contratado.anual_parcelas_pagas) || 0) % parcelas) + 1;
+  const ultima = parcela === parcelas, cada = r2(valorAnual / parcelas);
+  return { valor: ultima ? r2(valorAnual - cada * (parcelas - 1)) : cada, meses: ultima ? 12 - (parcelas - 1) : 1, anual: true, valorAnual, parcelas, parcela };
+}
 // Marca, no MODELO de contrato, qual módulo do catálogo ele vende (NULL = contrato comum, não mexe
 // em módulo nenhum) — usado por processarContratoModuloVendido ao detectar assinatura completa.
 {
@@ -26939,6 +26969,8 @@ function nfseModulosDaEmpresa(empresaId: number) {
       // paga ainda (implantacao_paga_em) e tiver valor de verdade (isenta = 0 nunca aparece pra cobrar).
       valorImplantacaoDevida: contratado?.implantacao_paga_em ? 0 : precoImplantacaoEfetivo(m.valor_implantacao, precoLinha(m.chave)),
       implantacaoPaga: !!contratado?.implantacao_paga_em,
+      cobranca: moduloCobranca(m.valor_mensal, precoLinha(m.chave)),
+      pagadorId: (contratado?.grupo_pagador_empresa_id as number) || null,
       // Só valem enquanto não há contrato (ver empresa_modulos_preco_previo).
       semTeste: !contratado && !!previos.get(m.chave)?.sem_teste,
       oculto: !contratado && !!previos.get(m.chave)?.oculto,
@@ -26985,10 +27017,37 @@ function licencaCobrancaPendenteDaEmpresa(empresaId: number) {
     itens, modulos: [...new Set(itens.map((i) => i.chave))],
   };
 }
+// Módulo cobrado em outra empresa do mesmo contrato: entrando por QUALQUER uma delas o cliente vê e paga
+// a mesma assinatura (a da pagadora) — desde que o usuário também tenha acesso à pagadora.
+function clienteTemEmpresa(userId: number, empresaId: number): boolean {
+  return !!sqlite.prepare(`SELECT 1 FROM cliente_empresas WHERE user_id = ? AND empresa_id = ?`).get(userId, empresaId);
+}
+function assinaturaItensDoCliente(user: any) {
+  return nfseModulosDaEmpresa(user.empresaId).filter(moduloVisivelProCliente).map((m) => {
+    if (!m.pagadorId) return m;
+    const pagadora = sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(m.pagadorId) as any;
+    const la = nfseModulosDaEmpresa(m.pagadorId).find((x) => x.chave === m.chave);
+    return { ...m, pagadorNome: pagadora?.nome || "", podePagarGrupo: clienteTemEmpresa(user.id, m.pagadorId), ...(la ? { valorMensal: la.valorMensal, valorImplantacaoDevida: la.valorImplantacaoDevida, cobranca: la.cobranca } : {}) };
+  });
+}
+// Empresa em que a cobrança destes módulos é gerada.
+function assinaturaPagadora(user: any, chaves: string[]): { empresaId: number; erro?: string } {
+  const pagadoras = new Set<number>(chaves.map((ch) => {
+    const l = sqlite.prepare(`SELECT grupo_pagador_empresa_id g FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(user.empresaId, ch) as any;
+    return Number(l?.g) || Number(user.empresaId);
+  }));
+  if (pagadoras.size > 1) return { empresaId: user.empresaId, erro: "Os módulos marcados são de assinaturas diferentes (do contrato do grupo e desta empresa) — pague um grupo de cada vez." };
+  const empresaId = pagadoras.size ? [...pagadoras][0] : Number(user.empresaId);
+  if (empresaId !== Number(user.empresaId) && !clienteTemEmpresa(user.id, empresaId)) return { empresaId, erro: "O pagamento deste contrato é feito por outra empresa do grupo, à qual o seu usuário não tem acesso." };
+  return { empresaId };
+}
 app.get("/api/financeiro/minha-empresa/modulos", requireCliente, async (req, res) => {
-  const empresaId = (req as any).user.empresaId;
-  await asaasConferirCobrancasPendentes({ empresaId }).catch(() => 0);
-  res.json({ items: nfseModulosDaEmpresa(empresaId).filter(moduloVisivelProCliente), semTesteGratis: empresaEhClienteDireto(empresaId), cobrancaPendente: licencaCobrancaPendenteDaEmpresa(empresaId) });
+  const user = (req as any).user;
+  const empresaId = user.empresaId;
+  const empresas = [empresaId, ...new Set(assinaturaItensDoCliente(user).filter((m: any) => m.pagadorId && m.podePagarGrupo).map((m) => Number(m.pagadorId)))];
+  for (const id of empresas) await asaasConferirCobrancasPendentes({ empresaId: id }).catch(() => 0);
+  const cobrancaPendente = empresas.map((id) => licencaCobrancaPendenteDaEmpresa(id)).find(Boolean) || null;
+  res.json({ items: assinaturaItensDoCliente(user), semTesteGratis: empresaEhClienteDireto(empresaId), cobrancaPendente });
 });
 app.post("/api/financeiro/minha-empresa/modulos/:chave/iniciar-teste", requireCliente, (req, res) => {
   const empresaId = (req as any).user.empresaId;
@@ -27007,9 +27066,10 @@ app.post("/api/financeiro/minha-empresa/modulos/:chave/iniciar-teste", requireCl
   res.json({ ok: true, items: nfseModulosDaEmpresa(empresaId).filter(moduloVisivelProCliente) });
 });
 app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (req, res) => {
-  const empresaId = (req as any).user.empresaId;
-  const chaves: string[] = Array.isArray(req.body?.modulos) ? req.body.modulos : [];
+  const chaves: string[] = Array.isArray(req.body?.modulos) ? req.body.modulos.map(String) : [];
   if (!chaves.length) return res.status(400).json({ error: "Selecione ao menos um módulo." });
+  const { empresaId, erro: erroPagadora } = assinaturaPagadora((req as any).user, chaves);
+  if (erroPagadora) return res.status(400).json({ error: erroPagadora });
   const ocultos = empresaModulosOcultos(empresaId);
   if (chaves.some((c) => ocultos.includes(c))) return res.status(404).json({ error: "Módulo não encontrado." });
   const catalogo = sqlite
@@ -27019,13 +27079,16 @@ app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (r
   // Preço personalizado desta empresa (se houver) substitui o padrão do catálogo, item a item. A
   // implantação é uma cobrança única — só entra se ainda não foi paga (implantacao_paga_em) e tiver
   // valor de verdade (isenta = 0 nunca vira cobrança, o Asaas rejeita valor zerado).
-  const itens: { chave: string; nome: string; valor: number; tipo: "mensal" | "implantacao" }[] = [];
+  const itens: { chave: string; nome: string; valor: number; tipo: "mensal" | "implantacao"; meses: number }[] = [];
+  let anual = false;
   for (const m of catalogo) {
     const contratado = empresaModuloPrecoLinha(empresaId, m.chave);
-    itens.push({ chave: m.chave, nome: m.nome, valor: precoModuloEfetivo(m.valor_mensal, contratado), tipo: "mensal" });
+    const cob = moduloCobranca(m.valor_mensal, contratado);
+    if (cob.anual) anual = true;
+    itens.push({ chave: m.chave, nome: m.nome, valor: cob.valor, tipo: "mensal", meses: cob.meses });
     if (!contratado?.implantacao_paga_em) {
       const valorImplantacao = precoImplantacaoEfetivo(m.valor_implantacao, contratado);
-      if (valorImplantacao > 0) itens.push({ chave: m.chave, nome: `${m.nome} — implantação`, valor: valorImplantacao, tipo: "implantacao" });
+      if (valorImplantacao > 0) itens.push({ chave: m.chave, nome: `${m.nome} — implantação`, valor: valorImplantacao, tipo: "implantacao", meses: 0 });
     }
   }
   const valorTotal = itens.reduce((soma, i) => soma + Number(i.valor), 0);
@@ -27049,14 +27112,14 @@ app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (r
     }
     if (!cobranca) {
       const vencimento = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-      const descricao = `Assinatura — ${catalogo.map((m) => m.nome).join(", ")}`;
+      const descricao = `Assinatura${anual ? " (plano anual)" : ""} — ${catalogo.map((m) => m.nome).join(", ")}`;
       const gerada = await asaas.criarCobranca({ customerId, valor: valorTotal, vencimento, descricao });
       const info = sqlite
         .prepare(`INSERT INTO financeiro_licenca_cobrancas (empresa_id, valor_total, vencimento, status, asaas_payment_id, invoice_url) VALUES (?, ?, ?, 'pendente', ?, ?)`)
         .run(empresaId, valorTotal, vencimento, gerada.id, gerada.invoiceUrl);
       const cobrancaId = Number(info.lastInsertRowid);
       for (const i of itens) {
-        sqlite.prepare(`INSERT INTO financeiro_licenca_cobranca_itens (cobranca_id, modulo_chave, valor, tipo) VALUES (?, ?, ?, ?)`).run(cobrancaId, i.chave, i.valor, i.tipo);
+        sqlite.prepare(`INSERT INTO financeiro_licenca_cobranca_itens (cobranca_id, modulo_chave, valor, tipo, meses) VALUES (?, ?, ?, ?, ?)`).run(cobrancaId, i.chave, i.valor, i.tipo, i.meses);
       }
       cobranca = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE id = ?`).get(cobrancaId);
     }
@@ -27081,8 +27144,9 @@ app.post("/api/financeiro/minha-empresa/modulos/pagar", requireCliente, async (r
 });
 // Boleto da cobrança pendente (gerada pelo /pagar): devolve a URL do PDF + a linha digitável.
 app.post("/api/financeiro/minha-empresa/modulos/boleto", requireCliente, async (req, res) => {
-  const empresaId = (req as any).user.empresaId;
-  const chaves: string[] = Array.isArray(req.body?.modulos) ? req.body.modulos : [];
+  const chaves: string[] = Array.isArray(req.body?.modulos) ? req.body.modulos.map(String) : [];
+  const { empresaId, erro: erroPagadora } = assinaturaPagadora((req as any).user, chaves);
+  if (erroPagadora) return res.status(400).json({ error: erroPagadora });
   const pendentes = sqlite.prepare(`SELECT * FROM financeiro_licenca_cobrancas WHERE empresa_id = ? AND status = 'pendente' ORDER BY id DESC`).all(empresaId) as any[];
   let cobranca = chaves.length
     ? pendentes.find((c) => {
@@ -27173,7 +27237,8 @@ app.get("/api/super/modulos-contratos", requireSuperAdmin, (req, res) => {
   });
   const emp = sqlite
     .prepare(
-      `SELECT em.*, c.nome as modulo_nome, c.valor_mensal as valor_padrao, c.valor_implantacao as implantacao_padrao, e.nome as cliente_nome, e.isento_assinatura, o.nome as escritorio_nome
+      `SELECT em.*, c.nome as modulo_nome, c.valor_mensal as valor_padrao, c.valor_implantacao as implantacao_padrao, e.nome as cliente_nome, e.isento_assinatura, o.nome as escritorio_nome,
+              (SELECT pg.nome FROM empresas pg WHERE pg.id = em.grupo_pagador_empresa_id) as pagador_nome
          FROM empresa_modulos em
          JOIN modulos_catalogo c ON c.chave = em.modulo_chave
          JOIN empresas e ON e.id = em.empresa_id
@@ -27199,6 +27264,8 @@ app.get("/api/super/modulos-contratos", requireSuperAdmin, (req, res) => {
       implantacaoPersonalizada: r.valor_implantacao_custom != null ? Number(r.valor_implantacao_custom) : null,
       quantidade: null,
       valorMensal: precoModuloEfetivo(r.valor_padrao, r),
+      cobranca: moduloCobranca(r.valor_padrao, r),
+      pagadorNome: r.pagador_nome || null,
     };
   });
   // Módulos que a empresa AINDA NÃO contratou também entram ("Não contratado"), pra poder combinar o
@@ -27357,6 +27424,11 @@ app.put("/api/super/modulos-contratos/:tipo/:id/cortesia", requireSuperAdmin, (r
   if (!sqlite.prepare(`SELECT 1 FROM ${tabela} WHERE id = ?`).get(id)) return res.status(404).json({ error: "Contrato não encontrado." });
   if (ativo) sqlite.prepare(`UPDATE ${tabela} SET assinatura_ativa_ate = ? WHERE id = ?`).run(CORTESIA, id);
   else sqlite.prepare(`UPDATE ${tabela} SET assinatura_ativa_ate = datetime('now') WHERE id = ? AND assinatura_ativa_ate >= '2099-01-01'`).run(id);
+  // Empresa de um contrato em grupo: sem a cortesia, volta a seguir a situação da empresa que paga.
+  if (!ativo && tabela === "empresa_modulos")
+    sqlite
+      .prepare(`UPDATE empresa_modulos SET assinatura_ativa_ate = (SELECT p.assinatura_ativa_ate FROM empresa_modulos p WHERE p.empresa_id = empresa_modulos.grupo_pagador_empresa_id AND p.modulo_chave = empresa_modulos.modulo_chave) WHERE id = ? AND grupo_pagador_empresa_id IS NOT NULL`)
+      .run(id);
   res.json({ ok: true });
 });
 function moduloStatusParaEscritorio(catalogo: any, contratado: any) {
@@ -27886,8 +27958,10 @@ function asaasAplicarEvento(event: string, paymentId: string): void {
         if (atual) {
           const base = atual.assinatura_ativa_ate && atual.assinatura_ativa_ate > agora ? atual.assinatura_ativa_ate : agora;
           sqlite
-            .prepare(`UPDATE ${tabelaModulos} SET assinatura_ativa_ate = datetime(?, '+1 month') WHERE ${colDono} = ? AND modulo_chave = ?`)
-            .run(base, cobranca[colDono], item.modulo_chave);
+            .prepare(`UPDATE ${tabelaModulos} SET assinatura_ativa_ate = datetime(?, ?) WHERE ${colDono} = ? AND modulo_chave = ?`)
+            .run(base, `+${Number(item.meses) || 1} months`, cobranca[colDono], item.modulo_chave);
+          if (tabelaModulos === "empresa_modulos")
+            sqlite.prepare(`UPDATE empresa_modulos SET anual_parcelas_pagas = (anual_parcelas_pagas + 1) % MAX(1, anual_parcelas) WHERE empresa_id = ? AND modulo_chave = ? AND plano_anual = 1`).run(cobranca[colDono], item.modulo_chave);
         } else {
           sqlite
             .prepare(
@@ -31629,7 +31703,7 @@ app.post("/api/propostas/:id/aprovar", blockCliente, requirePermissao("contratos
       + (r.config.nfseIncluido ? `, mais R$ ${r.config.nfseIsento ? "0,00 (isento)" : brlC(r.valores.nfseFinal)} por mês do Módulo NFS-e (emissão de nota fiscal de serviço)` : ""),
     desconto_texto: (r.valores.descontoValor ? `, já aplicados os descontos e isenções do Anexo II (economia de R$ ${brlC(r.valores.descontoValor)} por mês sobre o valor de tabela de R$ ${brlC(r.valores.mensalBruto)})` : "")
       // Proposta no valor ANUAL: a mensalidade fica como referência e o pagamento é do ano (único ou parcelado).
-      + (r.config.cobrancaAnual ? `. Por opção da LICENCIADA pelo plano ANUAL, as 12 (doze) mensalidades de cada período de 12 (doze) meses são pagas antecipadamente pelo valor anual de <b>R$ ${brlC(r.valores.anual)}</b> (${contratos.valorPorExtenso(r.valores.anual)})${r.valores.anualDesconto ? `, já com o desconto de ${String(r.config.anualDescontoPct).replace(".", ",")}% do plano anual` : ""}, ${r.config.anualParcelas > 1 ? `em ${propostas.parcelasTexto(r.valores.anual, r.config.anualParcelas)}, mensais e sucessivas` : "em parcela única a cada período de 12 (doze) meses"}` : ""),
+      + (r.config.cobrancaAnual ? `. Por opção da LICENCIADA pelo plano ANUAL, as 12 (doze) mensalidades de cada período de 12 (doze) meses são pagas antecipadamente pelo valor anual de R$ ${brlC(r.valores.anual)} (${contratos.valorPorExtenso(r.valores.anual)})${r.valores.anualDesconto ? `, já com o desconto de ${String(r.config.anualDescontoPct).replace(".", ",")}% do plano anual` : ""}, ${r.config.anualParcelas > 1 ? `em ${propostas.parcelasTexto(r.valores.anual, r.config.anualParcelas)}, mensais e sucessivas` : "em parcela única a cada período de 12 (doze) meses"}` : ""),
     desconto_anexo: r.valores.descontoValor ? [r.valores.descontoGeral ? `Desconto geral de ${String(r.config.descontoPct).replace(".", ",")}% (− R$ ${brlC(r.valores.descontoGeral)}/mês)` : "", `Economia total de R$ ${brlC(r.valores.descontoValor)} por mês`, r.config.implantacaoIsenta ? "Implantação isenta" : r.valores.implantacaoFinal < r.config.implantacao ? `Implantação com ${String(r.config.implantacaoDescontoPct).replace(".", ",")}% de desconto (tabela R$ ${brlC(r.config.implantacao)})` : ""].filter(Boolean).join(" · ") : (r.config.implantacaoIsenta ? "Implantação isenta" : "Sem desconto"),
     qtd_estabelecimentos: String(estabelecimentos.length), n_proposta: r.numero,
   };
@@ -32403,8 +32477,9 @@ async function atualizarStatusAssinaturaContrato(row: any, token: string) {
 //  1. Módulos "reforma" e "nfe-busca" CONTRATADOS pra todos os CNPJs da proposta, mas SEM ACESSO até
 //     o pagamento (decisão do Eduardo, 2026-12-08): o cliente entra, cai direto em Assinatura (é a única
 //     página dele enquanto não paga — ver boot() no front) e paga ali, na empresa principal, com o
-//     preço da proposta. Item isento e os demais CNPJs do grupo entram
-//     como cortesia (até 2099), porque a mensalidade do grupo já é cobrada na principal.
+//     preço da proposta (mensal ou ANUAL, como no contrato). Os demais CNPJs do grupo não têm cobrança
+//     própria, mas seguem a principal (grupo_pagador_empresa_id): só liberam quando ela paga. Cortesia
+//     (até 2099) só pra item isento na proposta.
 //  2. Usuário Cliente com a senha padrão. E-mail = o que o representante usou pra assinar na Autentique
 //     (quem assinou de fato); sem isso, o e-mail do contrato. Nunca reaproveita e-mail de quem é da
 //     equipe (cadastro de empresa com o e-mail do próprio escritório) — nesse caso grava o erro.
@@ -32456,8 +32531,9 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
     for (const empresaId of empresasIds) {
       for (const it of itens) {
         const ehPrincipal = empresaId === principal;
-        const cortesia = it.isento || !ehPrincipal;
-        const mensal = cortesia ? 0 : Math.round(it.mensal * 100) / 100;
+        const cortesia = it.isento;
+        const doGrupo = !ehPrincipal && !cortesia;
+        const mensal = cortesia || doGrupo ? 0 : Math.round(it.mensal * 100) / 100;
         const implantacao = ehPrincipal && it.chave === "reforma" ? Math.round(r.valores.implantacaoFinal * 100) / 100 : 0;
         const ja = sqlite.prepare(`SELECT id, assinatura_ativa_ate FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(empresaId, it.chave) as any;
         if (!ja) {
@@ -32468,6 +32544,15 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
           // Já tinha o módulo (teste/assinatura): só passa a valer o preço do contrato. Cortesia existente fica como está.
           sqlite.prepare(`UPDATE empresa_modulos SET valor_mensal_custom = ?, valor_implantacao_custom = ?${cortesia ? `, assinatura_ativa_ate = '2099-12-31 23:59:59'` : ""} WHERE id = ?`).run(mensal, implantacao, ja.id);
         }
+        if (ehPrincipal && r.config.cobrancaAnual)
+          sqlite
+            .prepare(`UPDATE empresa_modulos SET plano_anual = 1, anual_desconto_pct = ?, anual_parcelas = ?, anual_parcelas_pagas = 0 WHERE empresa_id = ? AND modulo_chave = ?`)
+            .run(Number(r.config.anualDescontoPct) || 0, Number(r.config.anualParcelas) || 1, empresaId, it.chave);
+        // A principal é sempre a 1ª da lista: a linha dela já existe aqui. Assinatura própria ainda em dia fica como está.
+        if (doGrupo)
+          sqlite
+            .prepare(`UPDATE empresa_modulos SET grupo_pagador_empresa_id = ?, assinatura_ativa_ate = CASE WHEN assinatura_ativa_ate > datetime('now') THEN assinatura_ativa_ate ELSE (SELECT p.assinatura_ativa_ate FROM empresa_modulos p WHERE p.empresa_id = ? AND p.modulo_chave = ?) END WHERE empresa_id = ? AND modulo_chave = ?`)
+            .run(principal, principal, it.chave, empresaId, it.chave);
         sqlite.prepare(`DELETE FROM empresa_modulos_preco_previo WHERE empresa_id = ? AND modulo_chave = ?`).run(empresaId, it.chave);
       }
     }
@@ -32501,9 +32586,9 @@ async function propostaProcessarContratoAssinado(contratoId: number): Promise<vo
   const modulosTxt = r.config.nfseIncluido ? "Reforma Tributária (IBS/CBS), Notas de Entradas/Saídas (XML) e NFS-e" : "Reforma Tributária (IBS/CBS) e Notas de Entradas/Saídas (XML)";
   try {
     const corpo = contaNova
-      ? `Olá, ${nomeCliente}!\n\nO contrato foi assinado e o seu acesso ao Simples Contábeis já está liberado, com os módulos ${modulosTxt}.\n\nAcesse: ${SITE_URL_PADRAO}\nUsuário (e-mail): ${email}\nSenha temporária: ${SENHA_PADRAO_NOVO_CLIENTE}\n\nPor segurança, troque a senha assim que entrar pela primeira vez.\n\nQualquer dúvida, é só chamar a gente.`
-      : `Olá, ${nomeCliente}!\n\nO contrato foi assinado e os módulos ${modulosTxt} já estão liberados no Simples Contábeis.\n\nAcesse: ${SITE_URL_PADRAO}\nUse seu e-mail (${email}) e a sua senha de sempre pra entrar.\n\nQualquer dúvida, é só chamar a gente.`;
-    await enviarEmail(p.escritorio_id, { to: [email], subject: "Seu acesso ao Simples Contábeis está liberado", text: corpo });
+      ? `Olá, ${nomeCliente}!\n\nO contrato foi assinado e o seu acesso ao Simples Contábeis já foi criado.\n\nAo entrar, você cai na página Assinatura. Assim que o pagamento for confirmado, os módulos ${modulosTxt} são liberados automaticamente.\n\nAcesse: ${SITE_URL_PADRAO}\nUsuário (e-mail): ${email}\nSenha temporária: ${SENHA_PADRAO_NOVO_CLIENTE}\n\nPor segurança, troque a senha assim que entrar pela primeira vez.\n\nQualquer dúvida, é só chamar a gente.`
+      : `Olá, ${nomeCliente}!\n\nO contrato foi assinado. Os módulos ${modulosTxt} são liberados automaticamente assim que o pagamento for confirmado, na página Assinatura do Simples Contábeis.\n\nAcesse: ${SITE_URL_PADRAO}\nUse seu e-mail (${email}) e a sua senha de sempre pra entrar.\n\nQualquer dúvida, é só chamar a gente.`;
+    await enviarEmail(p.escritorio_id, { to: [email], subject: "Seu acesso ao Simples Contábeis foi criado", text: corpo });
   } catch (e: any) {
     console.error(`[proposta-cliente] proposta #${p.id}: acesso criado, mas falhou o e-mail:`, e.message);
     falha(`Acesso criado (${email}, senha padrão), mas o e-mail de aviso não foi enviado: ${e.message}`);
@@ -32530,6 +32615,26 @@ if (sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acess
 }
 if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_acesso_liberado_20261208'`).get()) {
   sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_acesso_liberado_20261208'), ('proposta_acesso_aguarda_pagamento_20261208')`);
+}
+// Acessos criados antes de 2026-12-17: empresas do grupo tinham entrado como cortesia (liberadas sem
+// pagamento) e o plano anual do contrato não chegava na Assinatura. Só mexe no que a própria rotina criou.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'proposta_grupo_e_anual_20261217'`).get()) {
+  for (const p of sqlite.prepare(`SELECT * FROM propostas WHERE acesso_criado_em IS NOT NULL`).all() as any[]) {
+    let cfg: any = {}, ids: number[] = [];
+    try { cfg = JSON.parse(p.config || "{}"); ids = JSON.parse(p.empresas_ids || "[]").map(Number); } catch { continue; }
+    const chaves = [["nfe-busca", cfg.buscaIsento], ["reforma", cfg.reformaIsento], ["nfse", !cfg.nfseIncluido || cfg.nfseIsento]].filter(([, fora]) => !fora).map(([c]) => String(c));
+    for (const ch of chaves) {
+      if (cfg.cobrancaAnual)
+        sqlite.prepare(`UPDATE empresa_modulos SET plano_anual = 1, anual_desconto_pct = ?, anual_parcelas = ? WHERE empresa_id = ? AND modulo_chave = ?`).run(Number(cfg.anualDescontoPct) || 0, Number(cfg.anualParcelas) || 1, p.empresa_id, ch);
+      for (const id of ids.filter((i) => i !== Number(p.empresa_id))) {
+        const u = sqlite
+          .prepare(`UPDATE empresa_modulos SET grupo_pagador_empresa_id = ?, assinatura_ativa_ate = (SELECT x.assinatura_ativa_ate FROM empresa_modulos x WHERE x.empresa_id = ? AND x.modulo_chave = ?) WHERE empresa_id = ? AND modulo_chave = ? AND assinatura_ativa_ate >= '2099-01-01' AND valor_mensal_custom = 0 AND criado_em >= datetime(?, '-1 minute') AND criado_em <= ?`)
+          .run(p.empresa_id, p.empresa_id, ch, id, ch, p.acesso_criado_em, p.acesso_criado_em);
+        if (u.changes) console.log(`[migração] proposta #${p.id}: ${ch} da empresa ${id} passa a seguir o pagamento da empresa ${p.empresa_id}.`);
+      }
+    }
+  }
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('proposta_grupo_e_anual_20261217')`);
 }
 // Situação do acesso do cliente de um contrato vindo de proposta (pra tela mostrar o que aconteceu).
 function propostaAcessoDoContrato(contratoId: number): { email: string | null; criadoEm: string | null; erro: string | null } | null {
@@ -35136,7 +35241,7 @@ async function reajustarModulosPorIpca(): Promise<void> {
   const linhas = sqlite
     .prepare(
       `SELECT m.*, c.valor_mensal AS valor_catalogo FROM empresa_modulos m JOIN modulos_catalogo c ON c.chave = m.modulo_chave
-       WHERE m.modulo_chave IN (${REAJUSTE_MODULOS.map(() => "?").join(",")}) AND m.assinatura_ativa_ate IS NOT NULL AND m.assinatura_ativa_ate < '2099-01-01'`
+       WHERE m.modulo_chave IN (${REAJUSTE_MODULOS.map(() => "?").join(",")}) AND m.assinatura_ativa_ate IS NOT NULL AND m.assinatura_ativa_ate < '2099-01-01' AND m.grupo_pagador_empresa_id IS NULL`
     )
     .all(...REAJUSTE_MODULOS) as any[];
   for (const m of linhas) {
