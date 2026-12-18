@@ -21185,7 +21185,38 @@ app.post("/api/integracontador/empresas/:id/consultar-declaracao", blockCliente,
       const esperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
       if (periodo >= esperada) sqlite.prepare(`UPDATE integracontador_empresa_config SET alerta_declaracao = NULL WHERE empresa_id = ?`).run(empId);
     }
+    // DAS do mês consultado, na mesma hora (pedido 2026-12-18): a busca só gera o da competência mais
+    // recente, então mês anterior (ex.: outubro declarado junto com novembro) ficava sem guia. Mesmas
+    // travas da busca: não gera se já pago, em parcelamento ou se já há DAS desta mesma declaração.
+    let dasInfo: { gerado: boolean; motivo?: string; vencimento?: string | null; total?: number | null } | null = null;
+    const ultimaDecl = decls[decls.length - 1];
+    if (ultimaDecl) {
+      const dasAnt = sqlite.prepare(`SELECT detalhes_json FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'das' AND periodo_apuracao = ? ORDER BY criado_em DESC LIMIT 1`).get(empId, periodo) as any;
+      let origemAnt: string | null = null;
+      try { origemAnt = JSON.parse(dasAnt?.detalhes_json || "{}").numeroDeclaracaoOrigem || null; } catch {}
+      if (decls.some((d) => d.dasPago)) dasInfo = { gerado: false, motivo: "o DAS deste mês já consta como pago" };
+      else if (competenciasEmParcelamento(empId).has(periodo)) dasInfo = { gerado: false, motivo: "este mês está em parcelamento — a guia é a parcela" };
+      else if (dasAnt && (!origemAnt || origemAnt === ultimaDecl.numeroDeclaracao)) dasInfo = { gerado: false, motivo: "o DAS deste mês já está nos documentos" };
+      else {
+        try {
+          const das = await integracontador.gerarDas(token, cfg.cnpj, empresa.cnpj, periodo);
+          if (!das.pdfBase64) dasInfo = { gerado: false, motivo: "a Receita não devolveu o DAS" };
+          else {
+            const caminho = salvarPdfBase64EmCache(`das_${empId}_${periodo}_${Date.now()}`, das.pdfBase64);
+            sqlite
+              .prepare(`INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, numero_documento, data_vencimento, pdf_path, detalhes_json) VALUES (?, ?, 'das', ?, ?, ?, ?, ?)`)
+              .run(empId, empConfig.escritorio_id, das.periodoApuracao || periodo, das.numeroDocumento, das.dataVencimento, caminho, JSON.stringify({ ...(das.valores || {}), numeroDeclaracaoOrigem: ultimaDecl.numeroDeclaracao }));
+            integraContadorAnexarDasEmEnvio(empConfig.escritorio_id, empId, das, das.periodoApuracao || periodo, "DAS gerado na consulta da declaração pelo Integra Contador.");
+            dasInfo = { gerado: true, vencimento: das.dataVencimento || null, total: (das.valores as any)?.total ?? null };
+          }
+        } catch (e: any) {
+          console.error(`[Integra Contador] DAS ${periodo} da empresa ${empId} (consulta da declaração) falhou:`, e.message);
+          dasInfo = { gerado: false, motivo: e.message };
+        }
+      }
+    }
     res.json({
+      das: dasInfo,
       periodo,
       encontrada: decls.length > 0,
       novos,

@@ -7776,7 +7776,7 @@ function icConsultarDeclaracaoMesModal(empresaId, empresaNome, onDone){
   const padrao = `${ant.getFullYear()}-${String(ant.getMonth()+1).padStart(2,'0')}`;
   openModal(`
     <h3>Consultar Declaração do Simples</h3>
-    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">${esc(empresaNome)} — consulta na Receita só a declaração (PGDAS-D) do mês escolhido. É uma chamada paga ao SERPRO; a busca completa da empresa não é feita.</p>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">${esc(empresaNome)} — consulta na Receita a declaração (PGDAS-D) do mês escolhido e, se houver DAS a pagar, já gera a guia. São chamadas pagas ao SERPRO; a busca completa da empresa não é feita.</p>
     <div class="field" style="max-width:220px;"><label for="icDeclMes">Mês da competência</label><input type="month" id="icDeclMes" value="${padrao}" max="${padrao}" min="2018-01"></div>
     <div id="icDeclMesRes" style="margin-top:8px; font-size:13px;"></div>
     <div class="modal-actions">
@@ -7797,7 +7797,10 @@ function icConsultarDeclaracaoMesModal(empresaId, empresaNome, onDone){
         res.innerHTML = `<span style="color:#d08a1b;">⚠ Nenhuma declaração de ${rot} transmitida na Receita.</span>`;
       } else {
         res.innerHTML = r.declaracoes.map(d=>`✔ Declaração de ${rot}: nº <b>${esc(d.numero||'—')}</b>${d.dataTransmissao?` · transmitida em ${esc(fmtDataReceita(String(d.dataTransmissao).slice(0,8)))}`:''}${d.dasPago===true?' · DAS pago':d.dasPago===false?' · DAS ainda não pago':''}`).join('<br>')
-          + `<div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">${r.novos?`${r.novos} declaração(ões) nova(s) adicionada(s) aos documentos.`:'Já estava nos documentos.'}</div>`;
+          + `<div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">${r.novos?`${r.novos} declaração(ões) nova(s) adicionada(s) aos documentos.`:'Já estava nos documentos.'}</div>`
+          + (r.das ? (r.das.gerado
+              ? `<div style="margin-top:6px;">✔ DAS de ${rot} gerado${r.das.total!=null?` — <b>${fmtMoney(r.das.total)}</b>`:''}${r.das.vencimento?` · vencimento ${esc(fmtDataReceita(String(r.das.vencimento).slice(0,8)))}`:''}. Está nos documentos.</div>`
+              : `<div style="margin-top:6px; color:#d08a1b;">DAS de ${rot} não gerado: ${esc(r.das.motivo||'')}.</div>`) : '');
         if(onDone) onDone();
       }
       btnFechar.textContent = 'Fechar';
