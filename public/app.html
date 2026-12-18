@@ -19238,7 +19238,7 @@ async function renderAsaasPagamentos(){
   document.getElementById('pgAtualizar').addEventListener('click', async ev=>{ const b = ev.currentTarget; b.disabled = true; try{ await api('/financeiro/asaas-pagamentos/atualizar', { method:'POST' }); recarregar(); }catch(e){ toast(e.message,'err'); b.disabled = false; } });
   if(podeEditar){
     document.getElementById('pgFavNovo').addEventListener('click', ()=>pgFavorecidoModal(null, recarregar));
-    document.getElementById('pgNovo').addEventListener('click', ()=>{ if(!favs.length) return toast('Cadastre primeiro um favorecido.','err'); pgPagamentoModal(favs, null, recarregar); });
+    document.getElementById('pgNovo').addEventListener('click', ()=>pgPagamentoModal(favs, null, recarregar));
     document.getElementById('pgFolha').addEventListener('click', ()=>pgFolhaModal(mesAtual, recarregar));
     document.getElementById('pgCodigo').addEventListener('click', ()=>{ if(!d.conectada) return toast('Conecte primeiro a conta Asaas do escritório.','err'); pgCodigoModal(recarregar); });
     document.querySelectorAll('[data-fav-act]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -19457,7 +19457,20 @@ function pgCodigoModal(aoSalvar){
 function pgPagamentoModal(favs, p, aoSalvar, favInicial){
   openModal(`
     <h3>${p?'Editar pagamento':'Novo pagamento'}</h3>
-    ${p?`<div class="field"><label>Favorecido</label><input value="${esc(p.nome)}" disabled></div>`:`<div class="field"><label>Favorecido</label>${comboSelectHtml('pgpFav','Buscar favorecido…')}</div>`}
+    ${p?`<div class="field"><label>Favorecido</label><input value="${esc(p.nome)}" disabled></div>`:`
+    <div class="field"><label>Para quem</label><select id="pgpModo"><option value="fav">Buscar nos favorecidos</option><option value="novo">Digitar a chave Pix agora</option></select></div>
+    <div id="pgpBlocoFav" class="field"><label>Favorecido</label>${comboSelectHtml('pgpFav','Buscar favorecido…')}</div>
+    <div id="pgpBlocoNovo" style="display:none;">
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:2;"><label>Nome de quem recebe</label><input id="pgpNome" maxlength="120"></div>
+        <div class="field" style="flex:1;"><label>Tipo</label><select id="pgpTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${k==='fornecedor'?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
+      </div>
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:1;"><label>Tipo da chave Pix</label><select id="pgpPixTipo">${['CPF','CNPJ','EMAIL','PHONE','EVP'].map(k=>`<option value="${k}">${PG_PIX[k]}</option>`).join('')}</select></div>
+        <div class="field" style="flex:2;"><label>Chave Pix</label><input id="pgpPixChave" maxlength="120" autocomplete="off"></div>
+      </div>
+      <label class="checkbox-row" style="margin-bottom:12px;"><input type="checkbox" id="pgpSalvarFav"> Salvar também nos favorecidos</label>
+    </div>`}
     <div class="row" style="gap:12px;">
       <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="pgpValor" inputmode="decimal" value="${p?fmtMoedaCampo(p.valor):''}"></div>
       <div class="field" style="flex:2;"><label>Descrição</label><input id="pgpDesc" maxlength="120" value="${p&&p.descricao?esc(p.descricao):''}"></div>
@@ -19474,11 +19487,18 @@ function pgPagamentoModal(favs, p, aoSalvar, favInicial){
   const preencher = f=>{ if(!f) return; if(f.valor_padrao>0 && !elValor.value){ elValor.value = fmtMoedaCampo(f.valor_padrao); elValor.dispatchEvent(new Event('input')); } if(f.descricao_padrao && !elDesc.value) elDesc.value = f.descricao_padrao; };
   if(!p){
     setupComboSelect('pgpFav', favs.map(f=>({ id:f.id, label:`${f.nome} — ${PG_TIPOS[f.tipo]}` })), id=>preencher(favs.find(f=>f.id===Number(id))));
+    const elModo = document.getElementById('pgpModo');
+    const trocarModo = ()=>{ const novo = elModo.value==='novo'; document.getElementById('pgpBlocoFav').style.display = novo?'none':''; document.getElementById('pgpBlocoNovo').style.display = novo?'':'none'; if(novo) document.getElementById('pgpNome').focus(); };
+    elModo.addEventListener('change', trocarModo);
+    if(!favs.length && !favInicial){ elModo.value = 'novo'; trocarModo(); }
     if(favInicial){ document.querySelector('#pgpFav .combo-value').value = favInicial.id; document.querySelector('#pgpFav .combo-input').value = `${favInicial.nome} — ${PG_TIPOS[favInicial.tipo]}`; preencher(favInicial); }
   }
   document.getElementById('pgpSalvar').addEventListener('click', async ev=>{
     const body = { valor:moedaInputParaNumero(elValor), descricao:elDesc.value.trim(), vencimento:document.getElementById('pgpVenc').value };
-    if(!p) body.favorecidoId = Number(document.querySelector('#pgpFav .combo-value').value)||null;
+    if(!p){
+      if(document.getElementById('pgpModo').value==='novo') body.avulso = { nome:document.getElementById('pgpNome').value.trim(), tipo:document.getElementById('pgpTipo').value, pixTipo:document.getElementById('pgpPixTipo').value, pixChave:document.getElementById('pgpPixChave').value.trim(), salvar:document.getElementById('pgpSalvarFav').checked };
+      else body.favorecidoId = Number(document.querySelector('#pgpFav .combo-value').value)||null;
+    }
     const btn = ev.currentTarget; btn.disabled = true;
     try{ await api('/financeiro/asaas-pagamentos'+(p?'/'+p.id:''), { method:p?'PUT':'POST', body }); closeModal(); toast('Pagamento salvo como "A enviar".','ok'); aoSalvar(); }
     catch(e){ toast(e.message,'err'); btn.disabled = false; }

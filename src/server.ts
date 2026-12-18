@@ -29162,9 +29162,24 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
 });
 app.post("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const user = (req as any).user;
-  const f = sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE id = ? AND escritorio_id = ? AND ativo = 1`).get(Number(req.body?.favorecidoId), user.escritorioId) as any;
-  if (!f) return res.status(400).json({ error: "Escolha o favorecido." });
   const valor = asaasValor(req.body?.valor);
+  let f: any;
+  const av = req.body?.avulso;
+  if (av && !req.body?.favorecidoId) {
+    // Chave Pix digitada na hora, sem passar pelo cadastro de favorecidos (pedido de 2026-12-18). Mesma validação
+    // do cadastro; o pagamento guarda nome e chave, como qualquer outro. "salvar" também cadastra o favorecido.
+    const nome = String(av.nome || "").trim();
+    if (!nome) return res.status(400).json({ error: "Informe o nome de quem vai receber." });
+    if (!ASAAS_PG_TIPOS.includes(av.tipo)) return res.status(400).json({ error: "Escolha o tipo: funcionário, fornecedor ou sócio." });
+    const pix = asaasPixNormalizar(String(av.pixTipo || ""), String(av.pixChave || ""));
+    if (pix.error) return res.status(400).json({ error: pix.error });
+    if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
+    f = { id: null, tipo: av.tipo, nome, pix_tipo: String(av.pixTipo), pix_chave: pix.chave, descricao_padrao: null };
+    if (av.salvar) f.id = Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave) VALUES (?, ?, ?, ?, ?)`).run(user.escritorioId, f.tipo, f.nome, f.pix_tipo, f.pix_chave).lastInsertRowid);
+  } else {
+    f = sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE id = ? AND escritorio_id = ? AND ativo = 1`).get(Number(req.body?.favorecidoId), user.escritorioId) as any;
+    if (!f) return res.status(400).json({ error: "Escolha o favorecido." });
+  }
   if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
   const competencia = /^\d{4}-\d{2}$/.test(String(req.body?.competencia || "")) ? String(req.body.competencia) : null;
   const vencimento = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.vencimento || "")) ? String(req.body.vencimento) : null;
