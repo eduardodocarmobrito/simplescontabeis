@@ -20570,6 +20570,30 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS integracontador_pausas (
   if (!cols.includes("caixapostal_consultada_em")) sqlite.exec(`ALTER TABLE integracontador_empresa_config ADD COLUMN caixapostal_consultada_em TEXT`);
 }
 const IC_PAUSA_PROCURACAO_DIAS = 7;
+// Declaração do Simples: UMA consulta automática por empresa e competência, a partir do dia 21 do mês
+// seguinte (o PGDAS-D vence dia 20) — pedido de 2026-12-18. Sem isso o aviso "não localizada" ficava
+// congelado e o DAS não era gerado. Aqui fica o registro de que a competência já foi consultada (pelo
+// automático ou pelo botão), pra chamada paga não se repetir.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS integracontador_declaracao_consultas (
+  empresa_id INTEGER NOT NULL,
+  periodo TEXT NOT NULL,
+  encontrada INTEGER NOT NULL DEFAULT 0,
+  origem TEXT,
+  consultada_em TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (empresa_id, periodo)
+)`);
+function icDeclaracaoConsultaRegistrar(empresaId: number, periodo: string, encontrada: boolean, origem: string): void {
+  sqlite
+    .prepare(`INSERT INTO integracontador_declaracao_consultas (empresa_id, periodo, encontrada, origem) VALUES (?, ?, ?, ?)
+              ON CONFLICT(empresa_id, periodo) DO UPDATE SET encontrada = excluded.encontrada, origem = excluded.origem, consultada_em = datetime('now')`)
+    .run(empresaId, periodo, encontrada ? 1 : 0, origem);
+}
+function icAvisoDeclaracaoNaoTransmitida(periodo: string, consultadaEm?: string | null): string {
+  // consultada_em é UTC; o dia mostrado é o de Brasília.
+  const d = new Date((consultadaEm ? new Date(String(consultadaEm).replace(" ", "T") + "Z").getTime() : Date.now()) - 3 * 3600_000);
+  const dia = `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+  return `Declaração do Simples de ${periodo.slice(4, 6)}/${periodo.slice(0, 4)} não constava na Receita em ${dia} (consulta automática do mês). Depois de transmitir, use "Consultar declaração agora".`;
+}
 const IC_PARCELAMENTO_ENCERRADO = /encerrad|rescindid|liquidad|conclu[ií]d|cancelad|exclu[ií]d|extint/i;
 function icEhAcessoNegado(msg: any): boolean {
   return /AcessoNegado|procura[çc][ãa]o autorizada/i.test(String(msg || ""));
@@ -20603,6 +20627,13 @@ function icDespausar(empresaId: number, servico: string): void {
 function icPausarPorFalha(empresaId: number, servico: string, msg: any, chave: string, diasSemChave?: number): void {
   if (icEhAcessoNegado(msg)) icPausar(empresaId, servico, msg, { dias: IC_PAUSA_PROCURACAO_DIAS });
   else if (!icEhTransitorio(msg)) icPausar(empresaId, servico, msg, diasSemChave ? { chave, dias: diasSemChave } : { chave });
+}
+// Avisos "ainda não localizada" congelados desde 02/12/2026 (a consulta tinha saído da busca): ninguém
+// conferiu na Receita, então saem. Voltam, com a data, se a consulta do dia 21 não achar a declaração.
+if (!sqlite.prepare(`SELECT 1 FROM migracoes_unicas WHERE chave = 'alerta_declaracao_congelado_20261218'`).get()) {
+  const r = sqlite.prepare(`UPDATE integracontador_empresa_config SET alerta_declaracao = NULL WHERE alerta_declaracao LIKE '%ainda não localizada%'`).run();
+  sqlite.exec(`INSERT INTO migracoes_unicas (chave) VALUES ('alerta_declaracao_congelado_20261218')`);
+  console.log(`[Integra Contador] ${r.changes} aviso(s) de declaração não conferidos na Receita removido(s).`);
 }
 // Declarações gravadas em duplicidade antes do dedup de 01/11/2026 (a busca diária regravava a mesma
 // declaração a cada rodada — até 10 cópias). Fica uma por empresa+competência+número: a que tem PDF, ou
@@ -20693,17 +20724,41 @@ async function integraContadorBuscarEmpresaInterno(
     // "alertaDeclaracao" fica undefined quando não dá pra saber (não sobrescreve o aviso anterior).
     let alertaDeclaracao: string | null | undefined;
     if (!apenasDctfweb && optante) {
-      const hoje = new Date();
-      const mesAnterior = new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1);
+      // Data de Brasília (o servidor roda em UTC): competência esperada e a regra do dia 21.
+      const hoje = new Date(Date.now() - 3 * 3600_000);
+      const mesAnterior = new Date(Date.UTC(hoje.getUTCFullYear(), hoje.getUTCMonth() - 1, 1));
       let ultimoPeriodoDeclarado: string | null = null;
       let ultimoDasPago = false;
       let numeroDeclaracaoAtual: string | null = null; // nº da declaração da última competência — detecta retificação pra regerar o DAS
       // Competência que já devia estar declarada (PGDAS-D do mês anterior vence dia 20 do mês seguinte).
-      const competenciaEsperada = `${mesAnterior.getFullYear()}${String(mesAnterior.getMonth() + 1).padStart(2, "0")}`;
+      const competenciaEsperada = `${mesAnterior.getUTCFullYear()}${String(mesAnterior.getUTCMonth() + 1).padStart(2, "0")}`;
+      // Consulta automática ÚNICA da competência esperada (ver integracontador_declaracao_consultas): só na
+      // busca automática, do dia 21 em diante, se ainda não está arquivada nem foi consultada. Falha
+      // passageira não conta como consultada (tenta na próxima rodada); recusa da Receita pausa.
+      const temEsperada = () => !!sqlite.prepare(`SELECT 1 FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' AND periodo_apuracao = ?`).get(empresaId, competenciaEsperada);
+      const consultaDoMes = () => sqlite.prepare(`SELECT * FROM integracontador_declaracao_consultas WHERE empresa_id = ? AND periodo = ?`).get(empresaId, competenciaEsperada) as any;
+      if (automatica && hoje.getUTCDate() >= 21 && !temEsperada() && !consultaDoMes() && !icPausa(empresaId, "declaracao", competenciaEsperada)) {
+        try {
+          const decls = (await integracontador.consultarDeclaracaoDoPeriodo(token, cnpjEscritorio, empresaCnpj, competenciaEsperada)).filter((d) => d.periodoApuracao === competenciaEsperada);
+          const existeDecl = sqlite.prepare(`SELECT 1 FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' AND periodo_apuracao = ? AND numero_documento = ?`);
+          for (const d of decls) {
+            if (existeDecl.get(empresaId, d.periodoApuracao, d.numeroDeclaracao)) continue;
+            sqlite.prepare(`INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, numero_documento, detalhes_json) VALUES (?, ?, 'declaracao', ?, ?, ?)`).run(empresaId, empConfig.escritorio_id, d.periodoApuracao, d.numeroDeclaracao, JSON.stringify(d));
+            novos++;
+          }
+          if (decls.length) dasSituacaoGravar(empresaId, empConfig.escritorio_id, decls);
+          icDeclaracaoConsultaRegistrar(empresaId, competenciaEsperada, decls.length > 0, "automatica");
+          icDespausar(empresaId, "declaracao");
+        } catch (e: any) {
+          console.error(`[Integra Contador] declaração ${competenciaEsperada} da empresa ${empresaId} falhou:`, e.message);
+          falhas.push(`Declaração: ${e.message}`);
+          icPausarPorFalha(empresaId, "declaracao", e.message, competenciaEsperada);
+        }
+      }
       try {
-        // SEM CONSULTA (pedido do usuário 2026-12-02): a Declaração do Simples não é mais consultada na
-        // busca — nem na automática nem no "Buscar agora". Só pelo botão "Consultar declaração agora" da
-        // tela da empresa, um mês por vez. Aqui só se usa o que já está arquivado, para gerar o DAS da
+        // Fora a consulta única acima, a busca (automática ou "Buscar agora") NÃO consulta a Declaração
+        // (pedido do usuário 2026-12-02) — o resto é pelo botão "Consultar declaração agora", um mês por
+        // vez. Aqui só se usa o que já está arquivado, para gerar o DAS da
         // competência mais recente já declarada (e detectar retificação pelo nº da declaração).
         const arquivadas = sqlite
           .prepare(`SELECT periodo_apuracao as periodo, numero_documento as numero, detalhes_json as dj FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' ORDER BY id`)
@@ -20718,9 +20773,10 @@ async function integraContadorBuscarEmpresaInterno(
           ? (sqlite.prepare(`SELECT pago FROM integracontador_das_situacao WHERE empresa_id = ? AND periodo_apuracao = ?`).get(empresaId, ultimoPeriodoDeclarado) as any)
           : null;
         if (sit && sit.pago !== null) ultimoDasPago = sit.pago === 1;
-        // Sem consulta não dá pra saber se a competência esperada foi transmitida: se já está arquivada o
-        // aviso some; senão o aviso fica como estava (undefined = não mexe).
-        if (arquivadas.some((a) => a.periodo === competenciaEsperada)) alertaDeclaracao = null;
+        // O aviso só afirma o que foi conferido na Receita: arquivada → some; consultada e não achada →
+        // diz o dia da consulta; ainda não consultada (antes do dia 21, ou falhou) → sem aviso.
+        const consulta = consultaDoMes();
+        alertaDeclaracao = arquivadas.some((a) => a.periodo === competenciaEsperada) || !consulta || consulta.encontrada ? null : icAvisoDeclaracaoNaoTransmitida(competenciaEsperada, consulta.consultada_em);
       } catch (e: any) {
         console.error(`[Integra Contador] declarações arquivadas da empresa ${empresaId}:`, e.message);
       }
@@ -21115,6 +21171,7 @@ app.post("/api/integracontador/empresas/:id/consultar-declaracao", blockCliente,
     const existe = sqlite.prepare(`SELECT 1 FROM integracontador_documentos WHERE empresa_id = ? AND tipo = 'declaracao' AND periodo_apuracao = ? AND numero_documento = ?`);
     const inserir = sqlite.prepare(`INSERT INTO integracontador_documentos (empresa_id, escritorio_id, tipo, periodo_apuracao, numero_documento, detalhes_json) VALUES (?, ?, 'declaracao', ?, ?, ?)`);
     let novos = 0;
+    icDeclaracaoConsultaRegistrar(empId, periodo, decls.length > 0, "manual");
     for (const d of decls) {
       if (existe.get(empId, d.periodoApuracao, d.numeroDeclaracao)) continue;
       inserir.run(empId, empConfig.escritorio_id, d.periodoApuracao, d.numeroDeclaracao, JSON.stringify(d));
