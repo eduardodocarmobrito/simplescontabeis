@@ -140,6 +140,10 @@
   /* Editar/Excluir das listas viram só o ícone (lápis/lixeira) — ver iconizarBotoes() */
   .btn.small.btn-icone{padding:6px 9px; line-height:0; vertical-align:middle;}
   .btn.small.btn-icone svg{width:15px; height:15px; display:block; pointer-events:none;} /* clique cai no botão, não no desenho */
+  /* Ações do documento enviado: só ícones, todos do mesmo tamanho, dentro da própria caixa do arquivo. */
+  .doc-acoes{display:flex; gap:5px; flex-wrap:wrap; justify-content:flex-end; flex:0 0 auto;}
+  .doc-acoes .btn.small.btn-icone{width:32px; height:30px; padding:0; display:inline-flex; align-items:center; justify-content:center; background:var(--paper,#fff);}
+  .doc-acoes .btn.small.btn-icone.feito{color:var(--accent-deep); border-color:var(--accent-deep);}
   .btn:disabled{opacity:.45; cursor:not-allowed;}
 
   .shell{display:flex; min-height:100vh;}
@@ -1682,6 +1686,11 @@ new MutationObserver(muts=>{
 // entra na página; o nome continua no title (aparece ao passar o mouse) e no aria-label. Se o código da tela
 // trocar o texto depois ("Excluindo…"), o botão volta a ser de texto até o nome original reaparecer.
 const BTN_ICONES = {
+  baixar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
+  calendario: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M8 3v4"/><path d="M16 3v4"/></svg>',
+  email: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>',
+  conversa: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-12.7 7.4L3 21l1.6-5.3A8.5 8.5 0 1 1 21 12Z"/></svg>',
+  celular: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>',
   editar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   excluir: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>',
 };
@@ -8267,22 +8276,24 @@ function envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencime
   const vencHtml = !mostrarVencimento ? '' : d.vencimento
     ? `<div><span class="tag warn" style="font-weight:700;">Vencimento ${esc(fmtDateIso(d.vencimento))}</span>${d.vencimentoOrigem==='automatico'?' <span style="font-size:10.5px; color:var(--ink-soft);">(identificado automaticamente)</span>':''}</div>`
     : `<div><span class="tag muted">${esc(competenciaLabel||'Vencimento não identificado')}</span></div>`;
-  return `<div class="slot" style="flex-direction:row; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-bottom:8px; margin-bottom:2px; border-bottom:1px dashed var(--rule);">
-    <div style="flex:1; min-width:220px; display:flex; flex-direction:column; gap:6px;">
-      <div class="slot-locked" style="background:var(--paper);"><span class="fname">${esc(d.fileName)}</span>Enviado em ${fmtDateHora(d.enviadoEm)}</div>
+  // Ações só com ícone, dentro da caixa do arquivo (pedido de 2026-12-18: os botões com texto ficavam esticados
+  // e desproporcionais). O nome da ação fica na dica (title) e no aria-label; verde = já foi enviado por ali.
+  const ic = (act, icone, titulo, extra, classe) => `<button class="btn small btn-icone${classe?' '+classe:''}" data-act="${act}" data-doc="${d.id}" ${extra||''} title="${esc(titulo)}" aria-label="${esc(titulo)}">${BTN_ICONES[icone]}</button>`;
+  const acoes = ic('baixar-envio', 'baixar', 'Baixar')
+    + (podeEditar && mostrarVencimento ? ic('editar-venc', 'calendario', 'Alterar o vencimento', `data-venc="${d.vencimento||''}"`) : '')
+    + (!souCliente && podePostar ? ic('reenviar-email', 'email', d.emailEnviado?'Reenviar por e-mail':'Enviar por e-mail', '', d.emailEnviado?'feito':'')
+        + ic('enviar-whatsapp', 'conversa', (d.whatsappEnviado?'Reenviar':'Enviar')+' por WhatsApp — número de atendimento (conversa com o cliente)', 'data-canal="conversa"', d.whatsappEnviado?'feito':'')
+        + ic('enviar-whatsapp', 'celular', (d.whatsappEnviado?'Reenviar':'Enviar')+' por WhatsApp (Meta) — número separado da API oficial', 'data-canal="meta"', d.whatsappEnviado?'feito':'') : '')
+    + (podeEditar ? ic('excluir-doc', 'excluir', 'Excluir', '', 'danger') : '');
+  return `<div class="slot" style="flex-direction:column; gap:6px; padding-bottom:8px; margin-bottom:2px; border-bottom:1px dashed var(--rule);">
+      <div class="slot-locked" style="background:var(--paper); display:flex; align-items:center; gap:10px;">
+        <div style="flex:1; min-width:0;"><span class="fname">${esc(d.fileName)}</span>Enviado em ${fmtDateHora(d.enviadoEm)}</div>
+        <div class="doc-acoes">${acoes}</div>
+      </div>
       ${!souCliente && d.observacao? `<div class="slot-reopen-note" style="background:var(--accent-pale); color:var(--accent-deep);">${esc(d.observacao)}</div>`:''}
       ${vencHtml}
       ${!souCliente ? `<div style="font-size:11px; color:var(--ink-soft);">${d.emailEnviado? `✓ Enviado por e-mail ao cliente${d.emailEnviadoEm?' em '+fmtDateHora(d.emailEnviadoEm):''}` : (d.emailErro? '⚠ E-mail não enviado: '+esc(d.emailErro) : '')}</div>` : ''}
       ${!souCliente ? `<div style="font-size:11px; color:var(--ink-soft);">${d.whatsappEnviado? whatsappStatusTexto(d) : (d.whatsappErro? '⚠ WhatsApp não enviado: '+esc(d.whatsappErro) : '')}</div>` : ''}
-    </div>
-    <div style="display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:6px; align-items:start; white-space:nowrap;">
-      <button class="btn small" style="text-align:center;" data-act="baixar-envio" data-doc="${d.id}">Baixar</button>
-      ${podeEditar && mostrarVencimento? `<button class="btn small" style="text-align:center;" data-act="editar-venc" data-doc="${d.id}" data-venc="${d.vencimento||''}">Vencimento</button>`:''}
-      ${!souCliente && podePostar? `<button class="btn small" style="text-align:center;" data-act="reenviar-email" data-doc="${d.id}">${d.emailEnviado?'Reenviar e-mail':'Enviar e-mail'}</button>`:''}
-      ${!souCliente && podePostar? `<button class="btn small" style="text-align:center;" data-act="enviar-whatsapp" data-canal="conversa" data-doc="${d.id}" title="Pelo número de atendimento (conversa com o cliente)">💬 ${d.whatsappEnviado?'Reenviar':'Enviar'} WhatsApp</button>
-      <button class="btn small" style="text-align:center;" data-act="enviar-whatsapp" data-canal="meta" data-doc="${d.id}" title="Pelo número separado da API oficial (Meta)">📱 ${d.whatsappEnviado?'Reenviar':'Enviar'} WhatsApp (Meta)</button>`:''}
-      ${podeEditar? `<button class="btn small danger" style="text-align:center;" data-act="excluir-doc" data-doc="${d.id}">Excluir</button>`:''}
-    </div>
   </div>`;
 }
 function envioCelulaHtml(p, accept, podePostar, podeEditar, souCliente, mostrarVencimento, ehDas, ehAvulso, periodicidade, ehDarfDctfweb){
