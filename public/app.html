@@ -7777,18 +7777,20 @@ function icConsultarDeclaracaoMesModal(empresaId, empresaNome, onDone){
   openModal(`
     <h3>Consultar Declaração do Simples</h3>
     <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">${esc(empresaNome)} — consulta na Receita a declaração (PGDAS-D) do mês escolhido e, se houver DAS a pagar, já gera a guia. São chamadas pagas ao SERPRO; a busca completa da empresa não é feita.</p>
-    <div class="field" style="max-width:220px;"><label for="icDeclMes">Mês da competência</label><input type="month" id="icDeclMes" value="${padrao}" max="${padrao}" min="2018-01"></div>
+    <div class="field" style="max-width:220px;"><label for="icDeclMes_text">Mês da competência</label>${monthInputHtml('icDeclMes', padrao)}</div>
     <div id="icDeclMesRes" style="margin-top:8px; font-size:13px;"></div>
     <div class="modal-actions">
       <button class="btn" id="icDeclMesFechar">Cancelar</button>
       <button class="btn primary" id="icDeclMesOk">Consultar</button>
     </div>
   `);
+  setupMonthPicker('icDeclMes', 'icDeclMes_text');
   const btnFechar = document.getElementById('icDeclMesFechar'), btnOk = document.getElementById('icDeclMesOk'), res = document.getElementById('icDeclMesRes');
   btnFechar.addEventListener('click', closeModal);
   btnOk.addEventListener('click', async ()=>{
     const v = document.getElementById('icDeclMes').value;
     if(!/^\d{4}-\d{2}$/.test(v)){ res.innerHTML = `<span style="color:var(--debit);">Escolha o mês.</span>`; return; }
+    if(v > padrao){ res.innerHTML = `<span style="color:var(--debit);">A declaração só existe depois que o mês fecha — escolha até ${padrao.slice(5,7)}/${padrao.slice(0,4)}.</span>`; return; }
     const rot = v.slice(5,7)+'/'+v.slice(0,4);
     btnOk.disabled = true; btnOk.textContent = 'Consultando na Receita…'; res.innerHTML = '';
     try{
@@ -19510,12 +19512,13 @@ function pgFolhaModal(mesAtual, aoSalvar){
     <p style="font-size:13px; margin:0 0 10px;">Cria um pagamento "A enviar" para cada favorecido do tipo escolhido que tem valor padrão. Quem já tem pagamento nessa competência não é repetido. Nada é enviado aqui.</p>
     <div class="row" style="gap:12px;">
       <div class="field" style="flex:1;"><label>Tipo</label><select id="pgfoTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}">${PG_TIPOS[k]}</option>`).join('')}</select></div>
-      <div class="field" style="flex:1;"><label>Competência</label><input type="month" id="pgfoComp" value="${mesAtual}"></div>
+      <div class="field" style="flex:1;"><label for="pgfoComp_text">Competência</label>${monthInputHtml('pgfoComp', mesAtual)}</div>
     </div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal()">Cancelar</button>
       <button class="btn primary" id="pgfoOk">Gerar</button>
     </div>`);
+  setupMonthPicker('pgfoComp', 'pgfoComp_text');
   document.getElementById('pgfoOk').addEventListener('click', async ev=>{
     const btn = ev.currentTarget; btn.disabled = true;
     try{
