@@ -33957,6 +33957,15 @@ app.get("/api/branding/logo", (req, res) => {
   if (b.logoPath && fs.existsSync(b.logoPath)) return res.sendFile(b.logoPath);
   res.redirect("/img/logo-escritorio.png");
 });
+// Papel timbrado como imagem de fundo de tela (cartão da Reforma Tributária): o do escritório do usuário, ou o
+// padrão do sistema. Só imagem — timbrado enviado em outro formato cai no padrão.
+app.get("/api/branding/timbrado", (req, res) => {
+  const proprio = brandingConfig((req as any).user?.escritorioId || brandingEscritorioPrincipalId()).timbradoPath;
+  const arquivo = proprio && /\.(jpe?g|png|webp)$/i.test(proprio) && fs.existsSync(proprio) ? proprio : path.join(__dirname, "assets", "timbrado-simplescontabeis.jpeg");
+  if (!fs.existsSync(arquivo)) return res.status(404).end();
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  res.sendFile(arquivo);
+});
 app.get("/api/branding/logo-claro", (req, res) => {
   const b = brandingConfig(brandingEscritorioPrincipalId());
   if (b.logoClaroPath && fs.existsSync(b.logoClaroPath)) return res.sendFile(b.logoClaroPath);
