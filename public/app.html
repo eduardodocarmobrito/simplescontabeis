@@ -25945,6 +25945,11 @@ function setupChecklistFiltro(idPrefix){
 async function usuarioModal(u){
   // Inclui as desativadas (marcadas) pra continuar liberando módulos de um cliente cuja empresa foi inativada.
   const empresas = (await api('/empresas')).items.map(e=>e.ativo ? e : { ...e, nome: e.nome + ' (desativada)' });
+  // Título de grupo de checkboxes com "Marcar todos / Desmarcar todos" à direita (classe = checkboxes do grupo).
+  const usTituloGrupo = (titulo, classe)=>`<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+      <div style="font-size:12px; font-weight:600;">${titulo}</div>
+      <div style="display:flex; gap:6px;"><button type="button" class="btn small" data-marcar="${classe}" data-valor="1">Marcar todos</button><button type="button" class="btn small" data-marcar="${classe}" data-valor="0">Desmarcar todos</button></div>
+    </div>`;
   openModal(`
     <h3>${u?'Editar':'Novo'} usuário</h3>
     <div class="field"><label>Nome</label><input id="usNome" value="${u?esc(u.nome):''}"></div>
@@ -25962,7 +25967,7 @@ async function usuarioModal(u){
       <label>Empresa(s) — pode marcar mais de uma</label>
       ${checklistComFiltroHtml('usCliEmp', empresas, [])}
       ${u? `<div style="margin-top:14px;">
-        <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Abas visíveis pro cliente</div>
+        ${usTituloGrupo('Abas visíveis pro cliente', 'usPaginaCliente')}
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 10px;">O cliente vê só as abas marcadas. Se nenhuma aba estiver marcada, ele vê apenas as abas básicas.</p>
         <div style="font-size:11px; font-weight:700; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.04em; margin:0 0 5px;">Abas básicas</div>
         <div class="checkbox-grid" style="grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); row-gap:2px;">${PAGINAS_CLIENTE_TODAS.filter(p=>!p.optin).map(p=>`<label class="checkbox-row"><input type="checkbox" class="usPaginaCliente" value="${p.id}"> ${esc(p.label)}</label>`).join('')}</div>
@@ -25997,12 +26002,12 @@ async function usuarioModal(u){
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 8px 24px;">${esc(p.ajuda)}</p>`).join('')}
       </div>
       <div id="usConfigAbasWrap" class="hidden" style="margin-top:14px;">
-        <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Abas de Configurações visíveis</div>
+        ${usTituloGrupo('Abas de Configurações visíveis', 'usConfigAba')}
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Nenhuma marcada = vê todas. Marque só as que esse colaborador deve acessar.</p>
         <div class="checkbox-grid">${CFG_ABAS_TODAS.filter(a=>!a.soAdmin).map(a=>`<label class="checkbox-row"><input type="checkbox" class="usConfigAba" value="${a.id}"> ${esc(a.label)}</label>`).join('')}</div>
       </div>
       <div id="usRelAbasWrap" style="margin-top:14px;">
-        <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Abas de Relatórios visíveis</div>
+        ${usTituloGrupo('Abas de Relatórios visíveis', 'usRelAba')}
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Nenhuma marcada = vê todas. Marque só as que esse colaborador deve acessar.</p>
         <div class="checkbox-grid">${TIPOS_REL.map(t=>`<label class="checkbox-row"><input type="checkbox" class="usRelAba" value="${t.v}"> ${esc(t.l)}</label>`).join('')}</div>
       </div>
@@ -26014,6 +26019,12 @@ async function usuarioModal(u){
   `, '880px');
   document.getElementById('usSalvar').disabled = true; // só habilita com alteração (ver usAtualizaSalvar)
   setupChecklistFiltro('usCliEmp');
+  // Marcar/Desmarcar todos dos grupos simples (abas). Avisa o modal (change borbulhando) pro Salvar habilitar.
+  document.querySelectorAll('#modalBody [data-marcar]').forEach(b=>b.addEventListener('click', ()=>{
+    const v = b.dataset.valor==='1';
+    document.querySelectorAll('#modalBody .'+b.dataset.marcar).forEach(c=>{ c.checked = v; });
+    b.dispatchEvent(new Event('change', { bubbles:true }));
+  }));
   setupChecklistFiltro('usColabEmp');
   const perfilSel = document.getElementById('usPerfil');
   function syncPerfilUI(){
@@ -26030,9 +26041,16 @@ async function usuarioModal(u){
   function renderPermGrid(perms){
     perms = perms || [];
     const wrap = document.getElementById('usPermWrap');
-    wrap.innerHTML = `<div style="font-size:12px; font-weight:600; margin-bottom:6px;">Permissões por módulo</div>
+    wrap.innerHTML = `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+        <div style="font-size:12px; font-weight:600;">Permissões por módulo</div>
+        <div style="display:flex; gap:6px;"><button type="button" class="btn small" data-perm-todos="1">Marcar todos</button><button type="button" class="btn small" data-perm-todos="0">Desmarcar todos</button></div>
+      </div>
       <div class="perm-grid">
         <div></div><div class="hdr">Ver</div><div class="hdr">Postar</div><div class="hdr">Editar</div>
+        <div class="modname" style="text-transform:none; font-weight:600; color:var(--ink-soft);">Todos da coluna</div>
+        <div><input type="checkbox" class="pcol" data-col="pv" title="Marcar/desmarcar a coluna Ver inteira"></div>
+        <div><input type="checkbox" class="pcol" data-col="pp" title="Marcar/desmarcar a coluna Postar inteira"></div>
+        <div><input type="checkbox" class="pcol" data-col="pe" title="Marcar/desmarcar a coluna Editar inteira"></div>
         ${MODS.map(([m,l])=>{
           const p = perms.find(x=>x.modulo===m) || {};
           return `<div class="modname">${l}</div>
@@ -26043,8 +26061,27 @@ async function usuarioModal(u){
       </div>`;
     const configAbasWrap = document.getElementById('usConfigAbasWrap');
     const pvConfig = wrap.querySelector('.pv[data-mod="configuracoes"]');
-    const syncConfigAbasVisibilidade = ()=> configAbasWrap.classList.toggle('hidden', !pvConfig.checked);
+    const syncConfigAbasVisibilidade = ()=>{ if(pvConfig) configAbasWrap.classList.toggle('hidden', !pvConfig.checked); };
     if(pvConfig){ pvConfig.addEventListener('change', syncConfigAbasVisibilidade); syncConfigAbasVisibilidade(); }
+    // "Todos da coluna": marcado = coluna inteira marcada; traço (indeterminado) = só parte dela.
+    const atualizaColunas = ()=> ['pv','pp','pe'].forEach(col=>{
+      const boxes = [...wrap.querySelectorAll('.'+col)], marcados = boxes.filter(b=>b.checked).length;
+      const ch = wrap.querySelector(`.pcol[data-col="${col}"]`);
+      ch.checked = boxes.length>0 && marcados===boxes.length;
+      ch.indeterminate = marcados>0 && marcados<boxes.length;
+    });
+    wrap.querySelectorAll('.pcol').forEach(ch=>ch.addEventListener('change', ()=>{
+      wrap.querySelectorAll('.'+ch.dataset.col).forEach(c=>{ c.checked = ch.checked; });
+      syncConfigAbasVisibilidade();
+    }));
+    wrap.querySelectorAll('[data-perm-todos]').forEach(b=>b.addEventListener('click', ()=>{
+      const v = b.dataset.permTodos==='1';
+      wrap.querySelectorAll('.pv, .pp, .pe').forEach(c=>{ c.checked = v; });
+      syncConfigAbasVisibilidade();
+      wrap.dispatchEvent(new Event('change', { bubbles:true })); // atualiza "Todos da coluna" e habilita o Salvar
+    }));
+    wrap.addEventListener('change', atualizaColunas);
+    atualizaColunas();
   }
   renderPermGrid([]);
   // Acesso do colaborador: a lista é sempre editável. "Todas" marca/desmarca a lista inteira; desmarcar
@@ -26109,7 +26146,7 @@ async function usuarioModal(u){
     const perfil = perfilSel ? perfilSel.value : u.perfil;
     const mudouPerfil = !!u && perfil!==u.perfil;
     if(mudouPerfil){
-      if(perfil==='Colaborador' && !document.querySelector('#usPermWrap input:checked')
+      if(perfil==='Colaborador' && !document.querySelector('#usPermWrap .pv:checked, #usPermWrap .pp:checked, #usPermWrap .pe:checked')
          && !confirmar(`Nenhum módulo marcado em "Permissões por módulo" — como Colaborador, ${u.nome} não vai ver nada no sistema. Salvar assim mesmo?`)) return;
       if(!confirmar(`Mudar o perfil de ${u.nome} de ${u.perfil} para ${perfil}?\n\n${perfil==='Administrador'
           ? 'Passa a ter acesso total ao escritório (todos os módulos, empresas e usuários).'
