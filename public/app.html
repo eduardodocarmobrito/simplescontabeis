@@ -7026,7 +7026,7 @@ async function renderAtribuicoes(){
       (!templateId || String(a.template_id)===String(templateId))
     );
     atribBody.innerHTML = visiveis.length? visiveis.map(a=>`
-      <tr data-id="${a.id}">
+      <tr data-id="${a.id}" class="linha-clicavel" style="cursor:pointer;" title="Abrir grade">
         <td>${esc(a.empresaNome)}${matrizFilialHtmlPorId(a.empresa_id)}</td>
         <td>${esc(a.templateNome)}</td>
         <td>${({mensal:'Mensal',anual:'Anual',avulso:'Avulso'})[a.periodicidade]||a.periodicidade}</td>
@@ -7039,6 +7039,12 @@ async function renderAtribuicoes(){
         </td>
       </tr>
     `).join('') : `<tr><td colspan="4"><div class="empty-state">${termo||templateId?'Nenhuma empresa encontrada.':'Nenhuma solicitação atribuída ainda.'}</div></td></tr>`;
+    // Clicar em qualquer ponto da linha abre a grade (igual Envio de Documentos); os botões da
+    // linha (Abrir grade / Excluir) e a etiqueta "Excluir" bloqueada seguem com a ação própria.
+    atribBody.querySelectorAll('tr.linha-clicavel').forEach(tr=>tr.addEventListener('click', e=>{
+      if(e.target.closest('button, .tag')) return;
+      abrirGrade(Number(tr.dataset.id), false);
+    }));
     atribBody.querySelectorAll('[data-act="abrir"]').forEach(b=>b.addEventListener('click', e=>{
       const id=Number(e.target.closest('tr').dataset.id);
       abrirGrade(id, false);
