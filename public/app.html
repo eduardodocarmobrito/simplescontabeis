@@ -8356,6 +8356,28 @@ function envioCelulaHtml(p, accept, podePostar, podeEditar, souCliente, mostrarV
     ? `<label class="checkbox-row" style="margin:4px 0; font-size:12px;"><input type="checkbox" id="${inputId}_parc"> Pago em 3 quotas mensais (cria os 2 meses seguintes automaticamente)</label>` : '';
   const btnSemMovimento = !docs.length
     ? `<button class="btn small" data-act="marcar-sem-movimento" data-periodo="${p.periodoId}">Sem imposto devido</button>` : '';
+  // Período que JÁ tem documento: o botão "Incluir outro documento" abre direto a escolha do arquivo;
+  // só depois de carregado aparecem o nome do arquivo, a observação e os botões Salvar / Descartar.
+  if(docs.length){
+    return `<div class="slot">
+      ${quotaBadge}
+      ${pedidoPendente}
+      ${blocos}
+      <input type="file" id="${inputId}" data-incluir-doc="1" ${accept?`accept="${accept}"`:''} style="display:none;">
+      <div id="${inputId}_pend" style="display:none; flex-direction:column; gap:6px; margin-top:4px;">
+        <div style="font-size:12.5px; color:var(--ink-soft);">Arquivo carregado: <b id="${inputId}_nome" style="color:var(--ink); word-break:break-all;"></b></div>
+        <input type="text" id="${obsId}" placeholder="Observação (ex.: guia recalculada — cliente não pagou no prazo)" style="font-size:12.5px; border:1px solid var(--rule); border-radius:8px; padding:7px 9px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <button class="btn small primary" data-act="enviar-doc" data-periodo="${p.periodoId}" data-input="${inputId}" data-obs="${obsId}">Salvar</button>
+          <button class="btn small" data-act="descartar-doc" data-input="${inputId}">Descartar</button>
+        </div>
+      </div>
+      <div id="${inputId}_acoes" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <button class="btn small primary" data-act="escolher-doc" data-input="${inputId}">Incluir outro documento</button>
+        ${btnExcluirPeriodo}
+      </div>
+    </div>`;
+  }
   return `<div class="slot">
     ${quotaBadge}
     ${pedidoPendente}
@@ -8378,10 +8400,31 @@ function wireEnvioGradeEvents(container, atribuicaoId, souCliente){
     lista.style.display = aberto ? 'none' : '';
     arrow.style.transform = aberto ? '' : 'rotate(90deg)';
   }));
+  // "Incluir outro documento": abre a escolha do arquivo; carregou → mostra Salvar / Descartar.
+  const incluirDocEstado = (inputId)=>{
+    const input = document.getElementById(inputId), pend = document.getElementById(inputId+'_pend');
+    const acoes = document.getElementById(inputId+'_acoes'), nome = document.getElementById(inputId+'_nome');
+    const file = input && input.files[0];
+    if(nome) nome.textContent = file ? file.name : '';
+    if(pend) pend.style.display = file ? 'flex' : 'none';
+    if(acoes) acoes.style.display = file ? 'none' : 'flex';
+  };
+  container.querySelectorAll('[data-act="escolher-doc"]').forEach(b=>b.addEventListener('click', ()=>{
+    const input = document.getElementById(b.dataset.input); if(input) input.click();
+  }));
+  container.querySelectorAll('input[type="file"][data-incluir-doc]').forEach(inp=>inp.addEventListener('change', ()=>incluirDocEstado(inp.id)));
+  container.querySelectorAll('[data-act="descartar-doc"]').forEach(b=>b.addEventListener('click', ()=>{
+    const input = document.getElementById(b.dataset.input), obs = document.getElementById(b.dataset.input+'_obs');
+    if(input) input.value = '';
+    if(obs) obs.value = '';
+    incluirDocEstado(b.dataset.input);
+  }));
   container.querySelectorAll('[data-act="enviar-doc"]').forEach(b=>b.addEventListener('click', async ()=>{
     const input = document.getElementById(b.dataset.input);
     const file = input.files[0];
     if(!file){ toast('Selecione um arquivo.','err'); return; }
+    if(b.disabled) return;
+    b.disabled = true; // evita salvar o mesmo arquivo duas vezes no duplo clique
     const fd = new FormData(); fd.append('arquivo', file);
     if(b.dataset.obs){
       const obsEl = document.getElementById(b.dataset.obs);
@@ -8396,7 +8439,7 @@ function wireEnvioGradeEvents(container, atribuicaoId, souCliente){
       const msg = r.emailEnviado ? 'Documento enviado e e-mail disparado ao cliente.' : 'Documento salvo, mas o e-mail não foi enviado'+(r.emailErro?': '+r.emailErro:'')+'.';
       toast(msg + (r.parcelasGeradas? ` Criados os próximos ${r.parcelasGeradas} mês(es) pra 2ª/3ª quota.`:''), r.emailEnviado?'ok':'err');
       abrirEnvioGrade(atribuicaoId, souCliente);
-    }catch(e){ toast(e.message,'err'); }
+    }catch(e){ b.disabled = false; toast(e.message,'err'); }
   }));
   container.querySelectorAll('[data-act="marcar-sem-movimento"]').forEach(b=>b.addEventListener('click', async ()=>{
     const observacao = prompt('Observação (opcional) — ex.: "Prejuízo fiscal no trimestre":') || '';
