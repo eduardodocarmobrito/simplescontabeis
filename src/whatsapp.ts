@@ -176,6 +176,74 @@ export async function enviarTexto(params: EnvioTextoParams): Promise<{ wamid: st
   return { wamid, numeroNormalizado: numero };
 }
 
+export interface EnvioTemplateParams {
+  phoneNumberId: string;
+  accessToken: string;
+  templateName: string;
+  templateIdioma: string;
+  paraNumero: string;
+  variaveisCorpo: { nome: string; valor: string }[];
+  // Payload de cada botão de RESPOSTA RÁPIDA do modelo, na ordem dos botões — volta no webhook quando a pessoa
+  // toca (m.button.payload). O texto do botão é igual em todas as mensagens; o payload é o que diz QUAL pedido.
+  botoesPayload?: string[];
+}
+// Template só de texto, com botões de resposta rápida opcionais — usado no pedido de aprovação de pagamento
+// (Financeiro › Pagamentos (Asaas)): mensagem proativa pro aprovador, fora da janela de 24h.
+export async function enviarTemplate(params: EnvioTemplateParams): Promise<{ wamid: string | null; numeroNormalizado: string }> {
+  const digitos = params.paraNumero.replace(/\D/g, "");
+  if (digitos.length < 10) throw new Error("Número de WhatsApp inválido — informe DDD + número.");
+  const numero = digitos.length <= 11 ? `55${digitos}` : digitos;
+  const components: any[] = [];
+  if (params.variaveisCorpo.length) {
+    components.push({ type: "body", parameters: params.variaveisCorpo.map((v) => ({ type: "text", parameter_name: v.nome, text: v.valor })) });
+  }
+  (params.botoesPayload || []).forEach((payload, i) =>
+    components.push({ type: "button", sub_type: "quick_reply", index: String(i), parameters: [{ type: "payload", payload }] })
+  );
+  const r = await chamarGraph(`/${params.phoneNumberId}/messages`, params.accessToken, {
+    jsonBody: {
+      messaging_product: "whatsapp",
+      to: numero,
+      type: "template",
+      template: { name: params.templateName, language: { code: params.templateIdioma }, ...(components.length ? { components } : {}) },
+    },
+  });
+  if (!r.ok) throw new Error(`Não consegui enviar a mensagem no WhatsApp: ${mensagemErro(r)}`);
+  return { wamid: r.corpo?.messages?.[0]?.id || null, numeroNormalizado: numero };
+}
+
+// Modelos (templates) da conta do WhatsApp Business: consulta pelo nome e criação. Modelo novo vai pra análise
+// da Meta (costuma sair em minutos) e só pode ser enviado depois de APPROVED.
+export interface ModeloWhatsapp { id: string; nome: string; idioma: string; status: string; motivo: string | null }
+export async function consultarModelos(wabaId: string, accessToken: string, nome: string): Promise<ModeloWhatsapp[]> {
+  const r = await chamarGraph(`/${wabaId}/message_templates?name=${encodeURIComponent(nome)}&fields=id,name,language,status,rejected_reason&limit=50`, accessToken, { metodo: "GET" });
+  if (!r.ok) throw new Error(mensagemErro(r));
+  return (Array.isArray(r.corpo?.data) ? r.corpo.data : [])
+    .filter((t: any) => t.name === nome)
+    .map((t: any) => ({ id: String(t.id), nome: String(t.name), idioma: String(t.language || ""), status: String(t.status || ""), motivo: t.rejected_reason && t.rejected_reason !== "NONE" ? String(t.rejected_reason) : null }));
+}
+export async function criarModelo(wabaId: string, accessToken: string, definicao: object): Promise<{ id: string; status: string }> {
+  const r = await chamarGraph(`/${wabaId}/message_templates`, accessToken, { jsonBody: definicao });
+  if (!r.ok) throw new Error(mensagemErro(r));
+  return { id: String(r.corpo?.id || ""), status: String(r.corpo?.status || "PENDING") };
+}
+// Para onde a Meta manda os avisos deste número (mensagens recebidas e status de entrega): o endereço do app, ou
+// o "override" da conta (WABA) ou do próprio número, que valem por cima do endereço do app.
+export async function consultarWebhook(phoneNumberId: string, accessToken: string): Promise<{ efetivo: string | null; aplicativo: string | null; conta: string | null; numero: string | null }> {
+  const r = await chamarGraph(`/${phoneNumberId}?fields=webhook_configuration`, accessToken, { metodo: "GET" });
+  if (!r.ok) throw new Error(mensagemErro(r));
+  const w = r.corpo?.webhook_configuration || {};
+  const numero = w.phone_number || null, conta = w.whatsapp_business_account || null, aplicativo = w.application || null;
+  return { efetivo: numero || conta || aplicativo, aplicativo, conta, numero };
+}
+// Aponta os avisos da conta (WABA) pra outro endereço sem mexer no app da Meta (override por conta). A Meta confere
+// o endereço na hora (GET com hub.challenge + verify_token), então o token precisa ser o que o servidor aceita em
+// GET /api/whatsapp/webhook.
+export async function apontarWebhookDaConta(wabaId: string, accessToken: string, url: string, verifyToken: string): Promise<void> {
+  const r = await chamarGraph(`/${wabaId}/subscribed_apps`, accessToken, { jsonBody: { override_callback_uri: url, verify_token: verifyToken } });
+  if (!r.ok || r.corpo?.success === false) throw new Error(mensagemErro(r));
+}
+
 // Testa a conexão/credenciais sem gastar um envio de template real — só confere se o número
 // configurado (phone_number_id) responde e o token é válido.
 export async function testarConexao(phoneNumberId: string, accessToken: string): Promise<{ numeroExibicao: string | null }> {

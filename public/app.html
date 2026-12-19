@@ -19213,7 +19213,7 @@ async function renderHonorariosAvulsas(){
 const PG_TIPOS = { funcionario:'Funcionário', fornecedor:'Fornecedor', socio:'Sócio' };
 const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória', CONTA:'Conta bancária', QR:'Pix copia e cola', BOLETO:'Boleto' };
 const PG_FAV_FORMAS = ['CPF','CNPJ','EMAIL','PHONE','EVP','CONTA']; // o que um favorecido pode ter; QR e boleto são sempre avulsos
-const PG_STATUS = { rascunho:['A enviar','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
+const PG_STATUS = { rascunho:['A enviar','warn'], aprovacao:['Aguardando aprovação','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
 let PG_FILTRO = 'todos';
 async function renderAsaasPagamentos(){
   const podeEditar = can('financeiro','editar');
@@ -19228,11 +19228,18 @@ async function renderAsaasPagamentos(){
   const mesAtual = new Date().toISOString().slice(0,7);
   const chaveFmt = x=>`${PG_PIX[x.pix_tipo]||x.pix_tipo}: ${esc(x.pix_chave)}`;
   const dataBr = s=>s?String(s).slice(0,10).split('-').reverse().join('/'):'';
+  const dataHora = s=>{ if(!s) return ''; const dt = new Date(String(s).replace(' ','T')+'Z'); return isNaN(dt)?'':dt.toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}); };
+  // Aprovação por WhatsApp: com ela ligada, quem não é o aprovador manda os pagamentos PARA APROVAÇÃO (não paga direto).
+  const ap = d.aprovacao || { ativa:false, pendentes:[] };
+  const podePagar = !!(d.podePagarDireto || ap.podeSolicitar);
+  const viaAprovacao = !d.podePagarDireto && !!ap.podeSolicitar;
+  const emAprovacao = pgs.filter(p=>p.status==='aprovacao');
   box.innerHTML = `
     ${d.conectada?'':`<div class="card" style="border-left:4px solid #d64545; margin-bottom:12px;">A conta Asaas do escritório ainda não está conectada (Financeiro › Configuração envio de boletos). Dá pra cadastrar e preparar os pagamentos, mas não enviar.</div>`}
     <div class="row" style="margin-bottom:12px; align-items:center; gap:14px; flex-wrap:wrap;">
       <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">Saldo no Asaas</div><div style="font-size:19px; font-weight:700;">${d.saldo==null?'—':fmtMoney(d.saldo)}</div></div>
       <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">A enviar (${rascunhos.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(rascunhos.reduce((s,p)=>s+p.valor,0))}</div></div>
+      ${emAprovacao.length?`<div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">Aguardando aprovação (${emAprovacao.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(emAprovacao.reduce((s,p)=>s+p.valor,0))}</div></div>`:''}
       <div style="flex:1;"></div>
       ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn" id="pgCodigo" title="Pix copia e cola (código do QR Code) ou linha digitável de boleto">Pagar por código</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
     </div>
@@ -19241,18 +19248,30 @@ async function renderAsaasPagamentos(){
         <div style="color:var(--ink-soft); margin-top:2px;">${d.protecao&&d.protecao.ultima?`Última consulta do Asaas: ${dataBr(d.protecao.ultima.em)} — ${d.protecao.ultima.decisao}${d.protecao.ultima.valor?' ('+fmtMoney(d.protecao.ultima.valor)+')':''}${d.protecao.ultima.decisao==='recusado'&&d.protecao.ultima.motivo?': '+esc(d.protecao.ultima.motivo):''}`:'O Asaas ainda não consultou o site. Habilite em Asaas › Integrações › Segurança › Validação de saque via Webhook.'}</div></div>
       <button class="btn small" id="pgProtecao">Endereço e token para o Asaas</button>
     </div>`:''}
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem da conta Asaas do escritório de quatro formas: Pix por chave, transferência para agência e conta (cadastradas no favorecido), Pix copia e cola e boleto (botão "Pagar por código"). Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma. Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o pagamento sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
+    ${d.podeEnviar?`<div class="card" style="padding:10px 14px; margin:0 0 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <div style="flex:1; min-width:260px; font-size:12.5px;"><b>Aprovação por WhatsApp</b> — ${ap.ativa?`ligada: pagamento mandado por outro usuário só sai depois que <b>${esc(ap.aprovadorNome||'')}</b> aprovar pelo WhatsApp.`:'desligada: só o Administrador manda pagar, direto, sem aprovação.'}
+        <div style="color:var(--ink-soft); margin-top:2px;">${ap.ativa?(ap.souAprovador?'Você é o aprovador: o que você mandar pagar sai direto.':'O que você mandar pagar fica "Aguardando aprovação" até a resposta.'):'Ligada, quem tem acesso de edição ao Financeiro também pode mandar pagar — e cada envio pede a aprovação no WhatsApp do aprovador.'}</div></div>
+      <button class="btn small" id="pgAprovCfg">Configurar aprovação</button>
+    </div>`:''}
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem da conta Asaas do escritório de quatro formas: Pix por chave, transferência para agência e conta (cadastradas no favorecido), Pix copia e cola e boleto (botão "Pagar por código"). Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma.${ap.ativa?` Com a aprovação por WhatsApp ligada, o que outro usuário mandar pagar só sai depois que ${esc(ap.aprovadorNome||'o aprovador')} aprovar.`:''} Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o pagamento sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
+    ${(ap.pendentes||[]).map(a=>`<div class="card" data-aprov="${a.id}" style="padding:10px 14px; margin:0 0 10px; border-left:4px solid #e0a100; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <div style="flex:1; min-width:260px; font-size:13px;"><b>Pedido nº ${a.id} aguardando aprovação</b> — ${a.quantidade} título(s) · <b style="white-space:nowrap;">${fmtMoney(a.total)}</b>
+        <div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">Pedido por ${esc(a.solicitante_nome||'')} em ${dataHora(a.criado_em)} · aprovação de ${esc(ap.aprovadorNome||'aprovador')} pelo WhatsApp</div>
+        ${a.whatsapp_erro?`<div style="font-size:11.5px; color:#d64545; margin-top:2px;">WhatsApp: ${esc(a.whatsapp_erro)}${ap.souAprovador?' — dá para decidir por aqui.':''}</div>`:''}</div>
+      ${ap.souAprovador?`<button class="btn small primary" data-aprov-act="aprovar">Aprovar</button><button class="btn small danger" data-aprov-act="recusar">Recusar</button>`
+        :(a.solicitante_user_id===STATE.user.id||STATE.user.perfil==='Administrador')?`<button class="btn small" data-aprov-act="cancelar">Cancelar pedido</button>`:''}
+    </div>`).join('')}
     <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
       <h3 style="margin:0;">Pagamentos</h3>
       <div class="field" style="margin:0; min-width:170px;"><label>Situação</label><select id="pgFiltro">
-        <option value="todos">Todas</option><option value="rascunho">A enviar</option><option value="andamento">Enviados / no banco</option><option value="pago">Pagos</option><option value="problema">Com problema</option></select></div>
+        <option value="todos">Todas</option><option value="rascunho">A enviar</option><option value="aprovacao">Aguardando aprovação</option><option value="andamento">Enviados / no banco</option><option value="pago">Pagos</option><option value="problema">Com problema</option></select></div>
       <div style="flex:1;"></div>
       <button class="btn small" id="pgAtualizar">🔄 Atualizar situação</button>
-      ${d.podeEnviar?`<button class="btn primary" id="pgEnviar" disabled>Pagar selecionados</button>`:''}
+      ${podePagar?`<button class="btn primary" id="pgEnviar" disabled>${viaAprovacao?'Enviar para aprovação':'Pagar selecionados'}</button>`:''}
     </div>
     <div class="card" style="padding:0; overflow-x:auto; margin-bottom:22px;">
       <table class="data-table" id="pgTabela">
-        <thead><tr><th style="width:28px;">${d.podeEnviar?'<input type="checkbox" id="pgTodos" title="Marcar todos os que estão a enviar">':''}</th><th>Favorecido</th><th>Descrição</th><th>Forma / chave</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
+        <thead><tr><th style="width:28px;">${podePagar?'<input type="checkbox" id="pgTodos" title="Marcar todos os que estão a enviar">':''}</th><th>Favorecido</th><th>Descrição</th><th>Forma / chave</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
         <tbody id="pgBody"></tbody>
       </table>
     </div>
@@ -19274,21 +19293,22 @@ async function renderAsaasPagamentos(){
       </table>
     </div>`;
   const filtroSel = document.getElementById('pgFiltro'); filtroSel.value = PG_FILTRO;
-  const noFiltro = p => PG_FILTRO==='todos' || (PG_FILTRO==='rascunho'&&p.status==='rascunho') || (PG_FILTRO==='andamento'&&['enviando','enviado','processando'].includes(p.status)) || (PG_FILTRO==='pago'&&p.status==='pago') || (PG_FILTRO==='problema'&&['falhou','verificar','cancelado'].includes(p.status));
+  const noFiltro = p => PG_FILTRO==='todos' || (PG_FILTRO==='rascunho'&&p.status==='rascunho') || (PG_FILTRO==='aprovacao'&&p.status==='aprovacao') || (PG_FILTRO==='andamento'&&['enviando','enviado','processando'].includes(p.status)) || (PG_FILTRO==='pago'&&p.status==='pago') || (PG_FILTRO==='problema'&&['falhou','verificar','cancelado'].includes(p.status));
   const btnEnviar = document.getElementById('pgEnviar');
   const marcados = ()=>[...document.querySelectorAll('.pgChk:checked')].map(c=>pgs.find(p=>p.id===Number(c.value))).filter(Boolean);
-  const atualizarBotao = ()=>{ if(!btnEnviar) return; const m = marcados(); btnEnviar.disabled = !m.length || !d.conectada; btnEnviar.textContent = m.length?`Pagar selecionados (${m.length}) — ${fmtMoney(m.reduce((s,p)=>s+p.valor,0))}`:'Pagar selecionados'; };
+  const rotuloEnviar = viaAprovacao?'Enviar para aprovação':'Pagar selecionados';
+  const atualizarBotao = ()=>{ if(!btnEnviar) return; const m = marcados(); btnEnviar.disabled = !m.length || !d.conectada; btnEnviar.textContent = m.length?`${rotuloEnviar} (${m.length}) — ${fmtMoney(m.reduce((s,p)=>s+p.valor,0))}`:rotuloEnviar; };
   function desenhar(){
     const lista = pgs.filter(noFiltro);
     const body = document.getElementById('pgBody');
     body.innerHTML = lista.length?lista.map(p=>{ const st = PG_STATUS[p.status]||[p.status,'muted']; return `
       <tr data-pg="${p.id}">
-        <td>${d.podeEnviar&&p.status==='rascunho'?`<input type="checkbox" class="pgChk" value="${p.id}">`:''}</td>
+        <td>${podePagar&&p.status==='rascunho'?`<input type="checkbox" class="pgChk" value="${p.id}">`:''}</td>
         <td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${PG_TIPOS[p.tipo]||''}${p.competencia?' · '+p.competencia.split('-').reverse().join('/'):''}${p.vencimento&&p.status==='rascunho'?' · vence '+dataBr(p.vencimento):''}</div></td>
         <td style="white-space:normal; min-width:180px;">${esc(p.descricao||'')}</td>
         <td style="font-size:12px;">${chaveFmt(p)}</td>
         <td style="white-space:nowrap; font-weight:600;">${fmtMoney(p.valor)}</td>
-        <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
+        <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.status==='aprovacao'&&p.aprovacao_id?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">pedido nº ${p.aprovacao_id}</div>`:''}${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
         <td><div style="display:flex; gap:4px; justify-content:flex-end; flex-wrap:nowrap; white-space:nowrap;">
           ${p.comprovante_url||(p.status==='pago'&&p.asaas_transfer_id)?`<a class="btn small" href="/api/financeiro/asaas-pagamentos/${p.id}/comprovante" target="_blank" rel="noopener" title="Comprovante da transferência" aria-label="Comprovante da transferência" style="padding:4px 8px;">📎</a>`:''}
           ${p.status==='verificar'&&d.podeEnviar?`<button class="btn small" data-pg-act="saiu">Saiu no Asaas</button><button class="btn small" data-pg-act="naosaiu">Não saiu</button>`:''}
@@ -19316,6 +19336,22 @@ async function renderAsaasPagamentos(){
   if(todos) todos.addEventListener('change', ()=>{ document.querySelectorAll('.pgChk').forEach(c=>{ c.checked = todos.checked; }); atualizarBotao(); });
   document.getElementById('pgFavBusca').addEventListener('input', ev=>{ const q = normalizaTxt(ev.target.value); document.querySelectorAll('#pgFavBody tr[data-busca]').forEach(tr=>{ tr.style.display = buscaPadraoCasa(tr.dataset.busca, q) ? '' : 'none'; }); });
   document.getElementById('pgAtualizar').addEventListener('click', async ev=>{ const b = ev.currentTarget; b.disabled = true; try{ await api('/financeiro/asaas-pagamentos/atualizar', { method:'POST' }); recarregar(); }catch(e){ toast(e.message,'err'); b.disabled = false; } });
+  // Pedido aguardando aprovação: o aprovador aprova/recusa por aqui também; quem pediu (ou um Administrador) cancela.
+  document.querySelectorAll('[data-aprov-act]').forEach(b=>b.addEventListener('click', async ()=>{
+    const a = (ap.pendentes||[]).find(x=>x.id===Number(b.closest('[data-aprov]').dataset.aprov)); if(!a) return;
+    const act = b.dataset.aprovAct;
+    if(act==='aprovar' && !confirmar(`Aprovar o pedido nº ${a.id}? ${a.quantidade} título(s), total ${fmtMoney(a.total)}: o dinheiro sai agora da conta Asaas do escritório e não tem como desfazer.`)) return;
+    if(act==='recusar' && !confirmar(`Recusar o pedido nº ${a.id}? Os ${a.quantidade} título(s) voltam para "A enviar".`)) return;
+    if(act==='cancelar' && !confirmar(`Cancelar o pedido nº ${a.id}? Os ${a.quantidade} título(s) voltam para "A enviar" e o aprovador não consegue mais aprovar este pedido.`)) return;
+    document.querySelectorAll(`[data-aprov="${a.id}"] button`).forEach(x=>{ x.disabled = true; });
+    try{
+      if(act==='cancelar'){ await api(`/financeiro/asaas-pagamentos/aprovacoes/${a.id}/cancelar`, { method:'POST', body:{} }); toast('Pedido cancelado. Os títulos voltaram para "A enviar".','ok'); }
+      else { const r = await api(`/financeiro/asaas-pagamentos/aprovacoes/${a.id}/decidir`, { method:'POST', body:{ decisao:act } }); const msg = String(r.mensagem||''); toast(msg.replace(/\n/g,' '), msg.includes('⚠️')?'err':'ok'); }
+    }catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  const btnAprCfg = document.getElementById('pgAprovCfg');
+  if(btnAprCfg) btnAprCfg.addEventListener('click', ()=>pgAprovacaoModal(recarregar));
   if(podeEditar){
     document.getElementById('pgFavNovo').addEventListener('click', ()=>pgFavorecidoModal(null, recarregar));
     document.getElementById('pgNovo').addEventListener('click', ()=>pgPagamentoModal(favs, null, recarregar));
@@ -19346,8 +19382,10 @@ async function renderAsaasPagamentos(){
     const total = Math.round(m.reduce((s,p)=>s+p.valor,0)*100)/100;
     const falta = d.saldo!=null && d.saldo < total;
     openModal(`
-      <h3>Confirmar pagamentos pelo Asaas</h3>
-      <p style="font-size:13px; margin:0 0 10px;">Confira nome, forma e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>não tem como desfazer</b>.</p>
+      <h3>${viaAprovacao?'Enviar para aprovação':'Confirmar pagamentos pelo Asaas'}</h3>
+      <p style="font-size:13px; margin:0 0 10px;">${viaAprovacao
+        ? `Confira nome, forma e valor de cada um. Ao enviar, <b>${esc(ap.aprovadorNome||'o aprovador')}</b> recebe a lista no WhatsApp e responde <b>SIM</b> para pagar ou <b>NÃO</b> para recusar. Até lá os títulos ficam "Aguardando aprovação" (sem editar nem excluir): nada sai da conta antes da aprovação.`
+        : 'Confira nome, forma e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>não tem como desfazer</b>.'}</p>
       <div style="max-height:320px; overflow:auto; border:1px solid var(--line,#e3e6ea); border-radius:8px;">
         <table class="data-table"><thead><tr><th>Favorecido</th><th>Forma / chave</th><th style="text-align:right;">Valor</th></tr></thead>
         <tbody>${m.map(p=>`<tr><td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${esc(p.descricao||'')}</div></td><td style="font-size:12px;">${chaveFmt(p)}</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(p.valor)}</td></tr>`).join('')}</tbody></table>
@@ -19357,7 +19395,7 @@ async function renderAsaasPagamentos(){
       <label class="checkbox-row" style="margin-top:12px;"><input type="checkbox" id="pgConfChk"> Conferi os favorecidos, as formas de pagamento e os valores.</label>
       <div class="modal-actions">
         <button class="btn" onclick="closeModal()">Cancelar</button>
-        <button class="btn primary" id="pgConfOk" disabled>Pagar ${fmtMoney(total)}</button>
+        <button class="btn primary" id="pgConfOk" disabled>${viaAprovacao?`Enviar para aprovação — ${fmtMoney(total)}`:`Pagar ${fmtMoney(total)}`}</button>
       </div>`, 640);
     const ok = document.getElementById('pgConfOk');
     document.getElementById('pgConfChk').addEventListener('change', ev=>{ ok.disabled = !ev.target.checked; });
@@ -19366,12 +19404,86 @@ async function renderAsaasPagamentos(){
       try{
         const r = await api('/financeiro/asaas-pagamentos/enviar', { method:'POST', body:{ ids:m.map(p=>p.id), totalConfirmado:total } });
         closeModal();
-        const partes = [`${r.enviados} enviado(s)`]; if(r.recusados) partes.push(`${r.recusados} recusado(s) pelo Asaas`); if(r.verificar) partes.push(`${r.verificar} para conferir no Asaas`);
-        toast(partes.join(' · ')+'.', r.recusados||r.verificar?'err':'ok');
+        if(r.aprovacao){
+          if(r.aprovacao.whatsappErro) toast(`Pedido nº ${r.aprovacao.id} criado, mas o WhatsApp falhou: ${r.aprovacao.whatsappErro} ${r.aprovacao.aprovador} pode decidir pela tela.`, 'err');
+          else toast(`Pedido nº ${r.aprovacao.id} enviado para aprovação de ${r.aprovacao.aprovador} pelo WhatsApp.`, 'ok');
+        } else {
+          const partes = [`${r.enviados} enviado(s)`]; if(r.recusados) partes.push(`${r.recusados} recusado(s) pelo Asaas`); if(r.verificar) partes.push(`${r.verificar} para conferir no Asaas`);
+          toast(partes.join(' · ')+'.', r.recusados||r.verificar?'err':'ok');
+        }
       }catch(e){ closeModal(); toast(e.message,'err'); }
       recarregar();
     });
   });
+}
+// Financeiro › Pagamentos (Asaas) › Configurar aprovação. Quem liga vira o aprovador (é o WhatsApp dele que recebe os
+// pedidos); ligada, só ele altera. Salvar e Cancelar só habilitam com alteração; Cancelar volta ao que está salvo.
+async function pgAprovacaoModal(aoMudar){
+  let c; try{ c = await api('/financeiro/asaas-pagamentos/aprovacao-config'); }catch(e){ return toast(e.message,'err'); }
+  const quem = c.ativo && c.aprovador ? `${c.aprovador.nome}${c.souAprovador?' (você)':''}` : `${STATE.user.nome||'Você'} (você: quem liga a aprovação vira o aprovador)`;
+  openModal(`
+    <h3>Aprovação de pagamentos por WhatsApp</h3>
+    <p style="font-size:13px; margin:0 0 10px;">Ligada, só o aprovador manda pagar direto. Quando outro usuário (colaborador com acesso de edição ao Financeiro ou outro Administrador) manda pagar, os títulos ficam "Aguardando aprovação" e o aprovador recebe, pelo número da Meta, a lista com favorecidos, títulos e total. Tocar em <b>Aprovar</b> (ou responder <b>SIM</b>) manda o pagamento para o Asaas; <b>Recusar</b> (ou <b>NÃO</b>) devolve os títulos para "A enviar". Sem resposta em 7 dias, o pedido expira.</p>
+    ${c.podeAlterar?'':`<div class="card" style="padding:8px 12px; margin:0 0 10px; border-left:4px solid #e0a100; font-size:12.5px;">Só ${esc(c.aprovador?c.aprovador.nome:'o aprovador')} pode alterar esta configuração.</div>`}
+    <label class="checkbox-row"><input type="checkbox" id="pgAprAtivo" ${c.ativo?'checked':''} ${c.podeAlterar?'':'disabled'}> Ligar aprovação por WhatsApp</label>
+    <div class="field"><label>Aprovador</label><input value="${esc(quem)}" disabled></div>
+    <div class="field"><label>WhatsApp do aprovador</label><input id="pgAprTel" data-mask="tel" value="${esc(formatarTelefoneBR(c.telefone||''))}" placeholder="DDD + número" ${c.podeAlterar?'':'disabled'}></div>
+    <div style="font-size:12.5px; font-weight:600; margin:12px 0 6px;">Situação no WhatsApp (Meta)</div>
+    <div id="pgAprDiag" style="font-size:12.5px;">Conferindo…</div>
+    <div class="modal-actions" style="flex-wrap:wrap;">
+      ${c.souAprovador&&c.ativa?'<button class="btn" id="pgAprTeste" title="Manda uma mensagem de teste para o seu WhatsApp. Nenhum pagamento é feito.">Enviar teste</button>':''}
+      <div style="flex:1;"></div>
+      <button class="btn" id="pgAprFechar">Fechar</button>
+      ${c.podeAlterar?'<button class="btn" id="pgAprCancel" disabled>Cancelar</button><button class="btn primary" id="pgAprSalvar" disabled>Salvar</button>':''}
+    </div>`, 640);
+  document.getElementById('pgAprFechar').addEventListener('click', ()=>closeModal());
+  const elAtivo = document.getElementById('pgAprAtivo'), elTel = document.getElementById('pgAprTel');
+  const btnSalvar = document.getElementById('pgAprSalvar'), btnCancel = document.getElementById('pgAprCancel');
+  const salvo = { ativo:!!c.ativo, tel:formatarTelefoneBR(c.telefone||'') };
+  const estado = ()=>JSON.stringify([elAtivo.checked, elTel.value.replace(/\D/g,'')]);
+  const base = estado();
+  const sync = ()=>{ if(!btnSalvar) return; const mudou = estado()!==base; btnSalvar.disabled = !mudou; btnCancel.disabled = !mudou; elTel.style.borderColor = ''; };
+  elAtivo.addEventListener('change', sync);
+  elTel.addEventListener('input', sync);
+  if(btnCancel) btnCancel.addEventListener('click', ()=>{ elAtivo.checked = salvo.ativo; elTel.value = salvo.tel; sync(); });
+  if(btnSalvar) btnSalvar.addEventListener('click', async ()=>{
+    const ativo = elAtivo.checked, tel = elTel.value.replace(/\D/g,'');
+    if(ativo && tel.length!==10 && tel.length!==11){ elTel.style.borderColor = '#d64545'; elTel.focus(); return toast('Informe o WhatsApp do aprovador com DDD.','err'); }
+    if(!ativo && salvo.ativo && !confirmar('Desligar a aprovação por WhatsApp? Pedidos que ainda aguardam resposta são cancelados (os títulos voltam para "A enviar") e só o Administrador volta a mandar pagar, direto.')) return;
+    btnSalvar.disabled = true; btnCancel.disabled = true;
+    try{
+      const r = await api('/financeiro/asaas-pagamentos/aprovacao-config', { method:'PUT', body:{ ativo, telefone:tel } });
+      toast(ativo?'Aprovação por WhatsApp ligada. Use "Enviar teste" para conferir no seu WhatsApp.':`Aprovação por WhatsApp desligada.${r.cancelados?` ${r.cancelados} pedido(s) cancelado(s).`:''}`,'ok');
+      aoMudar();
+      pgAprovacaoModal(aoMudar);
+    }catch(e){ toast(e.message,'err'); sync(); }
+  });
+  const bt = document.getElementById('pgAprTeste');
+  if(bt) bt.addEventListener('click', async ()=>{
+    bt.disabled = true;
+    try{ const r = await api('/financeiro/asaas-pagamentos/aprovacao-teste', { method:'POST', body:{} }); toast(`Teste (pedido nº ${r.id}) enviado ao seu WhatsApp. Toque em Aprovar ou responda SIM: a confirmação chega lá mesmo.`,'ok'); }
+    catch(e){ toast(e.message,'err'); }
+    bt.disabled = false;
+  });
+  const diag = document.getElementById('pgAprDiag');
+  const linhaDiag = (ok, texto, botao)=>`<div style="display:flex; gap:8px; align-items:flex-start; margin:0 0 6px;"><span>${ok?'✅':'⚠️'}</span><div style="flex:1;">${texto}</div>${botao||''}</div>`;
+  const STATUS_MODELO = { APPROVED:'aprovado', PENDING:'em análise na Meta (costuma sair em minutos)', IN_APPEAL:'em recurso na Meta', REJECTED:'recusado pela Meta', PAUSED:'pausado pela Meta', DISABLED:'desativado pela Meta', NAO_EXISTE:'ainda não criado', SEM_WABA:'falta o ID da conta do WhatsApp Business em Configurações › WhatsApp', ERRO:'não consegui consultar' };
+  async function carregarDiag(){
+    diag.innerHTML = 'Conferindo…';
+    let g; try{ g = await api('/financeiro/asaas-pagamentos/aprovacao-diagnostico'); }catch(e){ if(diag.isConnected) diag.innerHTML = linhaDiag(false, esc(e.message)); return; }
+    if(!diag.isConnected) return;
+    if(g.erro){ diag.innerHTML = linhaDiag(false, esc(g.erro)); return; }
+    const mo = g.modelo || { status:'ERRO' }, wh = g.webhook || {};
+    diag.innerHTML =
+      linhaDiag(mo.status==='APPROVED', `Modelo da mensagem: <b>${esc(STATUS_MODELO[mo.status]||mo.status)}</b>${mo.motivo?` (${esc(mo.motivo)})`:''}`, mo.status==='NAO_EXISTE'?'<button class="btn small" id="pgAprModelo">Criar modelo</button>':'')
+      + linhaDiag(!!wh.ok, wh.ok?'As respostas do WhatsApp chegam a este sistema.':`As respostas do WhatsApp <b>não chegam</b> a este sistema${wh.url?`: a Meta está mandando para ${esc(wh.url)}`:''}${wh.erro?` (${esc(wh.erro)})`:''}.`, wh.ok?'':'<button class="btn small" id="pgAprWebhook">Corrigir</button>')
+      + linhaDiag(!!g.assinatura, g.assinatura?'Assinatura do webhook (App Secret) configurada: a resposta escrita (SIM/NÃO) vale.':'Sem a assinatura do webhook (App Secret em Configurações › WhatsApp): valem só os botões Aprovar/Recusar da mensagem. A resposta escrita (SIM/NÃO) fica bloqueada por segurança.');
+    const bm = document.getElementById('pgAprModelo');
+    if(bm) bm.addEventListener('click', async ()=>{ bm.disabled = true; try{ const r = await api('/financeiro/asaas-pagamentos/aprovacao-modelo', { method:'POST', body:{} }); toast(`Modelo ${r.criado?'criado: ':''}${STATUS_MODELO[r.status]||r.status}.`,'ok'); }catch(e){ toast(e.message,'err'); } carregarDiag(); });
+    const bw = document.getElementById('pgAprWebhook');
+    if(bw) bw.addEventListener('click', async ()=>{ bw.disabled = true; try{ await api('/financeiro/asaas-pagamentos/aprovacao-webhook', { method:'POST', body:{} }); toast('Pronto: a Meta passa a mandar as respostas para este sistema.','ok'); }catch(e){ toast(e.message,'err'); } carregarDiag(); });
+  }
+  if(c.whatsappConfigurado) carregarDiag(); else diag.innerHTML = linhaDiag(false, 'Configure antes o WhatsApp da Meta em Configurações › WhatsApp.');
 }
 function pgFavorecidoModal(f, aoSalvar){
   let cta = {}; try{ cta = f && f.conta_json ? JSON.parse(f.conta_json) : {}; }catch(_){ cta = {}; }
