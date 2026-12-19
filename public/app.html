@@ -19418,6 +19418,7 @@ async function renderAsaasPagamentos(){
 }
 // Financeiro › Pagamentos (Asaas) › Configurar aprovação. Quem liga vira o aprovador (é o WhatsApp dele que recebe os
 // pedidos); ligada, só ele altera. Salvar e Cancelar só habilitam com alteração; Cancelar volta ao que está salvo.
+const pgDataHoraSql = s=>{ if(!s) return ''; const dt = new Date(String(s).replace(' ','T')+'Z'); return isNaN(dt)?'':dt.toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}); };
 async function pgAprovacaoModal(aoMudar){
   let c; try{ c = await api('/financeiro/asaas-pagamentos/aprovacao-config'); }catch(e){ return toast(e.message,'err'); }
   const quem = c.ativo && c.aprovador ? `${c.aprovador.nome}${c.souAprovador?' (você)':''}` : `${STATE.user.nome||'Você'} (você: quem liga a aprovação vira o aprovador)`;
@@ -19477,7 +19478,10 @@ async function pgAprovacaoModal(aoMudar){
     diag.innerHTML =
       linhaDiag(mo.status==='APPROVED', `Modelo da mensagem: <b>${esc(STATUS_MODELO[mo.status]||mo.status)}</b>${mo.motivo?` (${esc(mo.motivo)})`:''}`, mo.status==='NAO_EXISTE'?'<button class="btn small" id="pgAprModelo">Criar modelo</button>':'')
       + linhaDiag(!!wh.ok, wh.ok?'As respostas do WhatsApp chegam a este sistema.':`As respostas do WhatsApp <b>não chegam</b> a este sistema${wh.url?`: a Meta está mandando para ${esc(wh.url)}`:''}${wh.erro?` (${esc(wh.erro)})`:''}.`, wh.ok?'':'<button class="btn small" id="pgAprWebhook">Corrigir</button>')
-      + linhaDiag(!!g.assinatura, g.assinatura?'Assinatura do webhook (App Secret) configurada: a resposta escrita (SIM/NÃO) vale.':'Sem a assinatura do webhook (App Secret em Configurações › WhatsApp): valem só os botões Aprovar/Recusar da mensagem. A resposta escrita (SIM/NÃO) fica bloqueada por segurança.');
+      + linhaDiag(!!g.assinatura, g.assinatura?'Assinatura do webhook (App Secret) configurada: a resposta escrita (SIM/NÃO) vale.':'Sem a assinatura do webhook (App Secret em Configurações › WhatsApp): valem só os botões Aprovar/Recusar da mensagem. A resposta escrita (SIM/NÃO) fica bloqueada por segurança.')
+      + (g.ultimoAviso
+          ? linhaDiag(g.ultimoAviso.assinatura==='ok' || (!g.assinatura && g.ultimoAviso.assinatura==='sem_secret'), `Último aviso da Meta recebido em ${esc(pgDataHoraSql(g.ultimoAviso.em))}: ${g.ultimoAviso.assinatura==='ok'?'assinatura conferida.':g.ultimoAviso.assinatura==='invalida'?'<b>assinatura INVÁLIDA</b>. O App Secret salvo não confere com o do app na Meta e os avisos estão sendo descartados: cole o App Secret certo em Configurações › WhatsApp.':'sem assinatura (App Secret ainda não configurado).'}`)
+          : linhaDiag(false, 'Nenhum aviso da Meta recebido ainda (chega quando alguém responde ou quando uma mensagem é entregue/lida).'));
     const bm = document.getElementById('pgAprModelo');
     if(bm) bm.addEventListener('click', async ()=>{ bm.disabled = true; try{ const r = await api('/financeiro/asaas-pagamentos/aprovacao-modelo', { method:'POST', body:{} }); toast(`Modelo ${r.criado?'criado: ':''}${STATUS_MODELO[r.status]||r.status}.`,'ok'); }catch(e){ toast(e.message,'err'); } carregarDiag(); });
     const bw = document.getElementById('pgAprWebhook');

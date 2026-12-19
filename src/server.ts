@@ -29256,6 +29256,9 @@ sqlite.exec(`
   CREATE TABLE IF NOT EXISTS asaas_pg_aprovacao_msgs (wamid TEXT PRIMARY KEY, em TEXT NOT NULL DEFAULT (datetime('now')));
 `);
 try { sqlite.exec(`ALTER TABLE asaas_pagamentos ADD COLUMN aprovacao_id INTEGER`); } catch { /* já existe */ }
+// Último aviso que a Meta mandou pro webhook e se a assinatura conferiu — mostra no diagnóstico da aprovação se as
+// respostas estão chegando de verdade e se o App Secret salvo é o certo (errado = tudo descartado em silêncio).
+for (const ddl of [`ALTER TABLE whatsapp_config ADD COLUMN webhook_ultimo_em TEXT`, `ALTER TABLE whatsapp_config ADD COLUMN webhook_ultima_assinatura TEXT`]) { try { sqlite.exec(ddl); } catch { /* já existe */ } }
 // Reinício no meio de uma aprovação: título ainda "Aguardando aprovação" de pedido que não está mais pendente nunca
 // chegou ao Asaas (o envio tira de 'aprovacao' antes de chamar) — volta pra "A enviar".
 sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = 'O sistema reiniciou durante a aprovação. Nada saiu da conta; envie de novo.'
@@ -29591,7 +29594,7 @@ app.get("/api/financeiro/asaas-pagamentos/aprovacao-diagnostico", blockCliente, 
   const user = (req as any).user;
   const wa = getWhatsappConfig(user.escritorioId);
   const esperado = `${HON_APP_URL}/api/whatsapp/webhook`;
-  const out: any = { assinatura: !!wa.app_secret_cifrado, modelo: null, webhook: null };
+  const out: any = { assinatura: !!wa.app_secret_cifrado, modelo: null, webhook: null, ultimoAviso: wa.webhook_ultimo_em ? { em: wa.webhook_ultimo_em, assinatura: wa.webhook_ultima_assinatura || null } : null };
   if (!wa.phone_number_id || !wa.access_token_cifrado) return res.json({ ...out, erro: "WhatsApp da Meta não configurado (Configurações › WhatsApp)." });
   let tok: string;
   try { tok = nfse.decifrarTexto(wa.access_token_cifrado); } catch { return res.json({ ...out, erro: "Não consegui ler o Access Token do WhatsApp salvo — cole de novo em Configurações › WhatsApp." }); }
@@ -34859,11 +34862,13 @@ app.post("/api/whatsapp/webhook", (req, res) => {
           const assinatura = req.headers["x-hub-signature-256"];
           const raw = (req as any).rawBody as Buffer | undefined;
           const valida = typeof assinatura === "string" && raw && conferirAssinaturaWebhookWhatsapp(raw, assinatura, nfse.decifrarTexto(cfg.app_secret_cifrado));
+          sqlite.prepare(`UPDATE whatsapp_config SET webhook_ultimo_em = datetime('now'), webhook_ultima_assinatura = ? WHERE escritorio_id = ?`).run(valida ? "ok" : "invalida", cfg.escritorio_id);
           if (!valida) {
             console.error("[WhatsApp webhook] assinatura inválida — payload descartado.");
             continue;
           }
         } else if (phoneNumberId) {
+          if (cfg) sqlite.prepare(`UPDATE whatsapp_config SET webhook_ultimo_em = datetime('now'), webhook_ultima_assinatura = 'sem_secret' WHERE escritorio_id = ?`).run(cfg.escritorio_id);
           console.warn(`[WhatsApp webhook] app_secret não configurado pro número ${phoneNumberId} — assinatura não conferida.`);
         }
         for (const s of mudanca.value?.statuses || []) {
