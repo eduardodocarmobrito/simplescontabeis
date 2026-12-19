@@ -5584,35 +5584,53 @@ app.put("/api/users/:id", requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   const existing = sqlite.prepare(`SELECT * FROM app_users WHERE id = ?`).get(id) as any;
   if (!existing || existing.escritorio_id !== (req as any).user.escritorioId) return res.status(404).json({ error: "Usuário não encontrado." });
-  const { nome, email, password, ativo, acessoTodasEmpresas, isentoAssinatura, painelTv, painelTvPaginas, telefone } = req.body || {};
+  const { nome, email, password, ativo, acessoTodasEmpresas, isentoAssinatura, painelTv, painelTvPaginas, telefone, perfil } = req.body || {};
   if (ativo === false && ehUltimoAdminAtivo(existing.escritorio_id, id)) {
     return res.status(409).json({ error: "Este é o único Administrador ativo do escritório — não dá pra desativar. Crie outro Administrador antes." });
+  }
+  // Troca de perfil: só entre Administrador e Colaborador (Cliente é outro tipo de conta, amarrada a
+  // empresa — não vira equipe nem o contrário). Ninguém muda o próprio perfil (evita se trancar fora),
+  // e o último Administrador ativo não pode virar Colaborador (o escritório ficaria sem administrador).
+  let novoPerfil: string = existing.perfil;
+  if (perfil !== undefined && perfil !== existing.perfil) {
+    const equipe = ["Administrador", "Colaborador"];
+    if (!equipe.includes(String(perfil)) || !equipe.includes(existing.perfil)) {
+      return res.status(400).json({ error: "O perfil só pode ser trocado entre Administrador e Colaborador." });
+    }
+    if (id === (req as any).user.id) return res.status(409).json({ error: "Você não pode mudar o seu próprio perfil — peça a outro Administrador." });
+    if (existing.perfil === "Administrador" && ehUltimoAdminAtivo(existing.escritorio_id, id)) {
+      return res.status(409).json({ error: "Este é o único Administrador ativo do escritório — não dá pra virar Colaborador. Promova outro usuário a Administrador antes." });
+    }
+    novoPerfil = String(perfil);
   }
   if (password) {
     const pwError = passwordPolicyError(password);
     if (pwError) return res.status(400).json({ error: pwError });
   }
   const newHash = password ? hashPassword(password) : existing.password_hash;
-  // Só faz sentido pra Colaborador — perfil não muda aqui, então basta olhar o que já está gravado.
-  const novoPainelTv = existing.perfil === "Colaborador" && painelTv !== undefined ? (painelTv ? 1 : 0) : existing.painel_tv;
+  // Painel de TV só faz sentido pra Colaborador — virou Administrador, desliga (sessão de TV é de vida
+  // longuíssima e nunca pode carregar poder de administrador).
+  const novoPainelTv = novoPerfil !== "Colaborador" ? 0 : painelTv !== undefined ? (painelTv ? 1 : 0) : existing.painel_tv;
   try {
     sqlite
-      .prepare(`UPDATE app_users SET nome=?, email=?, password_hash=?, ativo=?, acesso_todas_empresas=?, isento_assinatura=?, painel_tv=?, telefone=?, painel_tv_paginas=? WHERE id=?`)
+      .prepare(`UPDATE app_users SET nome=?, email=?, password_hash=?, ativo=?, acesso_todas_empresas=?, isento_assinatura=?, painel_tv=?, telefone=?, painel_tv_paginas=?, perfil=? WHERE id=?`)
       .run(
         nome ?? existing.nome,
         email ? String(email).trim().toLowerCase() : existing.email,
         newHash,
         ativo === undefined ? existing.ativo : ativo ? 1 : 0,
-        acessoTodasEmpresas !== undefined ? (acessoTodasEmpresas ? 1 : 0) : existing.acesso_todas_empresas,
+        novoPerfil === "Administrador" ? 1 : acessoTodasEmpresas !== undefined ? (acessoTodasEmpresas ? 1 : 0) : existing.acesso_todas_empresas,
         isentoAssinatura !== undefined ? (isentoAssinatura ? 1 : 0) : existing.isento_assinatura,
         novoPainelTv,
         telefone !== undefined ? (telefone ? String(telefone).trim() : null) : existing.telefone,
         painelTvPaginas !== undefined ? paginasTvParaTexto(painelTvPaginas) : existing.painel_tv_paginas,
+        novoPerfil,
         id
       );
     // Painel de TV usa sessão de vida longa — se acabou de virar (ou deixar de ser) painel_tv, ou se
     // ficou inativo, derruba a sessão atual pra ela ser recriada com a duração certa no próximo login.
-    if (ativo === false || novoPainelTv !== existing.painel_tv) sqlite.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(id);
+    // Trocou o perfil: também derruba, pra pessoa entrar de novo já com o menu/acessos do perfil novo.
+    if (ativo === false || novoPainelTv !== existing.painel_tv || novoPerfil !== existing.perfil) sqlite.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(id);
     res.json({ ok: true });
   } catch (e: any) {
     if (String(e.message).includes("UNIQUE")) return res.status(409).json({ error: "Já existe um usuário com esse e-mail." });

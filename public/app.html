@@ -25953,7 +25953,11 @@ async function usuarioModal(u){
     <div class="field"><label>WhatsApp</label><input id="usTelefone" value="${u&&u.telefone?esc(u.telefone):''}" placeholder="DDD + número"></div>
     <p style="font-size:11.5px; color:var(--ink-soft); margin:-8px 0 4px;">Usado só pra avisar por WhatsApp quando chegar uma mensagem no chat interno e a pessoa estiver offline.</p>
     ${!u? `<div class="field"><label>Perfil</label><select id="usPerfil"><option value="Colaborador">Colaborador (escritório)</option><option value="Administrador">Administrador</option><option value="Cliente">Cliente</option></select></div>`
-        : `<div class="field"><label>Perfil</label><input value="${esc(u.perfil)}" disabled></div>`}
+        : (u.perfil==='Administrador' || u.perfil==='Colaborador')
+          // Equipe do escritório: dá pra trocar entre Administrador e Colaborador (Cliente continua fixo).
+          ? `<div class="field"><label>Perfil</label><select id="usPerfil" ${u.id===STATE.user.id?'disabled':''}><option value="Colaborador" ${u.perfil==='Colaborador'?'selected':''}>Colaborador (escritório)</option><option value="Administrador" ${u.perfil==='Administrador'?'selected':''}>Administrador</option></select>
+              <div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${u.id===STATE.user.id?'Você não pode mudar o seu próprio perfil — peça a outro Administrador.':'Ao trocar o perfil e salvar, a pessoa é desconectada e entra de novo já com o perfil novo.'}</div></div>`
+          : `<div class="field"><label>Perfil</label><input value="${esc(u.perfil)}" disabled></div>`}
     <div id="usEmpresaWrap" class="field hidden">
       <label>Empresa(s) — pode marcar mais de uma</label>
       ${checklistComFiltroHtml('usCliEmp', empresas, [])}
@@ -26008,11 +26012,12 @@ async function usuarioModal(u){
       <button class="btn primary" id="usSalvar">Salvar</button>
     </div>
   `, '880px');
+  document.getElementById('usSalvar').disabled = true; // só habilita com alteração (ver usAtualizaSalvar)
   setupChecklistFiltro('usCliEmp');
   setupChecklistFiltro('usColabEmp');
   const perfilSel = document.getElementById('usPerfil');
   function syncPerfilUI(){
-    const perfil = u? u.perfil : perfilSel.value;
+    const perfil = perfilSel ? perfilSel.value : u.perfil;
     document.getElementById('usEmpresaWrap').classList.toggle('hidden', perfil!=='Cliente');
     document.getElementById('usColabWrap').classList.toggle('hidden', perfil!=='Colaborador');
     document.getElementById('usAcessoEmpresasWrap').classList.toggle('hidden', perfil!=='Colaborador');
@@ -26054,7 +26059,8 @@ async function usuarioModal(u){
   });
   if(!u) listaColabEmp().forEach(c=>{ c.checked = acessoTodasEl.checked; });
 
-  if(u && u.perfil==='Colaborador'){
+  // Administrador também carrega: se for trocado pra Colaborador aqui, já vem com o que tinha antes.
+  if(u && (u.perfil==='Colaborador' || u.perfil==='Administrador')){
     const [{ items: perms }, { empresaIds }, { abas: configAbas }, { abas: relAbas }, { chaves: permEsp }] = await Promise.all([
       api('/users/'+u.id+'/permissoes'),
       api('/users/'+u.id+'/empresas'),
@@ -26078,13 +26084,37 @@ async function usuarioModal(u){
     document.querySelectorAll('.usPaginaCliente').forEach(c=>{ c.checked = paginasCliente.includes(c.value); });
   }
 
+  // Salvar só habilita quando algo mudou de verdade em relação a como o modal abriu (padrão do site);
+  // voltar o campo ao valor original desabilita de novo. Estado lido só dos campos que são salvos
+  // (as buscas das listas de empresa não contam).
+  const usBtnSalvar = document.getElementById('usSalvar');
+  const usEstado = ()=> JSON.stringify([
+    ...['usNome','usEmail','usSenha','usTelefone','usPerfil'].map(id=>{ const el=document.getElementById(id); return el? el.value : null; }),
+    ...['usAtivo','usIsentoAssinatura','usPainelTv','usAcessoTodas'].map(id=>{ const el=document.getElementById(id); return el? el.checked : null; }),
+    ...[...document.querySelectorAll('#modalBody .usCliEmpCheck, #modalBody .usPaginaCliente, #modalBody .usTvPagina, #modalBody .usColabEmpCheck, #modalBody .pv, #modalBody .pp, #modalBody .pe, #modalBody .usPermEsp, #modalBody .usConfigAba, #modalBody .usRelAba')].map(c=>c.checked?1:0),
+  ]);
+  const usBaseline = usEstado();
+  const usMb = document.getElementById('modalBody'), usAc = new AbortController();
+  const usAtualizaSalvar = ()=>{ if(!usBtnSalvar.isConnected){ usAc.abort(); return; } usBtnSalvar.disabled = usEstado()===usBaseline; };
+  usMb.addEventListener('input', usAtualizaSalvar, { signal: usAc.signal });
+  usMb.addEventListener('change', usAtualizaSalvar, { signal: usAc.signal });
+  usAtualizaSalvar();
+
   document.getElementById('usCancel').addEventListener('click', closeModal);
   document.getElementById('usSalvar').addEventListener('click', async ()=>{
     const nome=document.getElementById('usNome').value.trim();
     const email=document.getElementById('usEmail').value.trim();
     const senha=document.getElementById('usSenha').value;
     if(!nome||!email){ toast('Preencha nome e e-mail.','err'); return; }
-    const perfil = u? u.perfil : perfilSel.value;
+    const perfil = perfilSel ? perfilSel.value : u.perfil;
+    const mudouPerfil = !!u && perfil!==u.perfil;
+    if(mudouPerfil){
+      if(perfil==='Colaborador' && !document.querySelector('#usPermWrap input:checked')
+         && !confirmar(`Nenhum módulo marcado em "Permissões por módulo" — como Colaborador, ${u.nome} não vai ver nada no sistema. Salvar assim mesmo?`)) return;
+      if(!confirmar(`Mudar o perfil de ${u.nome} de ${u.perfil} para ${perfil}?\n\n${perfil==='Administrador'
+          ? 'Passa a ter acesso total ao escritório (todos os módulos, empresas e usuários).'
+          : 'Passa a ver só os módulos e empresas marcados.'}\nA pessoa será desconectada e entra de novo já com o perfil novo.`)) return;
+    }
     if(perfil==='Cliente' && ![...document.querySelectorAll('.usCliEmpCheck')].some(c=>c.checked)){
       toast('Marque ao menos uma empresa para o cliente.','err'); return;
     }
@@ -26094,6 +26124,7 @@ async function usuarioModal(u){
       if(u){
         const body = { nome, email, ativo: document.getElementById('usAtivo').checked, telefone };
         if(senha) body.password = senha;
+        if(mudouPerfil) body.perfil = perfil;
         if(perfil==='Colaborador'){
           body.acessoTodasEmpresas = document.getElementById('usAcessoTodas').checked;
           body.isentoAssinatura = document.getElementById('usIsentoAssinatura').checked;
