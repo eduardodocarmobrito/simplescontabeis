@@ -1688,6 +1688,7 @@ new MutationObserver(muts=>{
 // entra na página; o nome continua no title (aparece ao passar o mouse) e no aria-label. Se o código da tela
 // trocar o texto depois ("Excluindo…"), o botão volta a ser de texto até o nome original reaparecer.
 const BTN_ICONES = {
+  recalcular: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2"/><path d="M3 12A9 9 0 0 1 18.5 5.8"/><path d="M18.5 2v4h-4"/><path d="M5.5 22v-4h4"/></svg>',
   baixar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
   calendario: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M8 3v4"/><path d="M16 3v4"/></svg>',
   email: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>',
@@ -8274,7 +8275,7 @@ function vencimentoModal(docId, atualIso, onSalvo){
     catch(e){ toast(e.message,'err'); }
   });
 }
-function envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencimento, competenciaLabel){
+function envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencimento, competenciaLabel, acaoPeriodoHtml){
   const vencHtml = !mostrarVencimento ? '' : d.vencimento
     ? `<div><span class="tag warn" style="font-weight:700;">Vencimento ${esc(fmtDateIso(d.vencimento))}</span>${d.vencimentoOrigem==='automatico'?' <span style="font-size:10.5px; color:var(--ink-soft);">(identificado automaticamente)</span>':''}</div>`
     : `<div><span class="tag muted">${esc(competenciaLabel||'Vencimento não identificado')}</span></div>`;
@@ -8286,6 +8287,7 @@ function envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencime
     + (!souCliente && podePostar ? ic('reenviar-email', 'email', d.emailEnviado?'Reenviar por e-mail':'Enviar por e-mail', '', d.emailEnviado?'feito':'')
         + ic('enviar-whatsapp', 'conversa', (d.whatsappEnviado?'Reenviar':'Enviar')+' por WhatsApp — número de atendimento (conversa com o cliente)', 'data-canal="conversa"', d.whatsappEnviado?'feito':'')
         + ic('enviar-whatsapp', 'celular', (d.whatsappEnviado?'Reenviar':'Enviar')+' por WhatsApp (Meta) — número separado da API oficial', 'data-canal="meta"', d.whatsappEnviado?'feito':'') : '')
+    + (acaoPeriodoHtml || '') // ação do período (ex.: solicitar recálculo do DAS), junto dos demais ícones
     + (podeEditar ? ic('excluir-doc', 'excluir', 'Excluir', '', 'danger') : '');
   return `<div class="slot" style="flex-direction:column; gap:6px; padding-bottom:8px; margin-bottom:2px; border-bottom:1px dashed var(--rule);">
       <div class="slot-locked" style="background:var(--paper); display:flex; align-items:center; gap:10px;">
@@ -8311,25 +8313,28 @@ function envioCelulaHtml(p, accept, podePostar, podeEditar, souCliente, mostrarV
   const btnExcluirPeriodo = ehAvulso && podeEditar && !docs.length && !p.solicitadoEm
     ? `<button class="btn small danger" data-act="excluir-periodo" data-periodo="${p.periodoId}">Excluir</button>` : '';
   const competenciaLabel = competenciaFallbackLabel(p);
-  const blocosHtml = docs.map(d=>envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencimento, competenciaLabel)).join('');
+  // Antes só o cliente via esse botão — o escritório (Colaborador/Administrador) tinha que abrir o
+  // Integra Contador e usar "Buscar agora" pra conseguir o mesmo resultado. Agora quem pode postar
+  // nessa grade também recalcula direto daqui, sem sair da tela. É um ÍCONE ao lado dos demais (baixar,
+  // vencimento, e-mail…) — antes era um botão com texto solto embaixo do documento.
+  const podeRecalcular = (souCliente || podePostar) && docs.length;
+  const icRecalculo = (act, titulo) => `<button class="btn small btn-icone" data-act="${act}" data-periodo="${p.periodoId}" title="${titulo}" aria-label="${titulo}">${BTN_ICONES.recalcular}</button>`;
+  const btnRecalculo = podeRecalcular && ehDas ? icRecalculo('recalcular-das', 'Solicitar recálculo do DAS')
+    : podeRecalcular && ehDarfDctfweb ? icRecalculo('recalcular-darf-dctfweb', 'Solicitar recálculo do DARF-DCTF-Web') : '';
+  const blocosHtml = docs.map(d=>envioDocBlocoHtml(d, podeEditar, podePostar, souCliente, mostrarVencimento, competenciaLabel, btnRecalculo)).join('');
   // Com 2+ documentos no mesmo período (ex.: guia original + guia recalculada), a lista expandida
   // ocupa muito espaço vertical na grade — fica recolhida atrás de uma setinha por padrão.
   const blocos = docs.length>=2
-    ? `<div class="envio-docs-toggle" data-act="toggle-docs" data-periodo="${p.periodoId}" style="cursor:pointer; display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--ink-soft); margin-bottom:6px; user-select:none;">
-         <span class="envio-docs-arrow" style="display:inline-block; transition:transform .15s;">▶</span><span>${docs.length} documentos anexados — clique para ver</span>
+    ? `<div style="display:flex; align-items:center; gap:10px; margin-bottom:6px;">
+         <div class="envio-docs-toggle" data-act="toggle-docs" data-periodo="${p.periodoId}" style="flex:1; cursor:pointer; display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--ink-soft); user-select:none;">
+           <span class="envio-docs-arrow" style="display:inline-block; transition:transform .15s;">▶</span><span>${docs.length} documentos anexados — clique para ver</span>
+         </div>
+         ${btnRecalculo ? `<div class="doc-acoes">${btnRecalculo}</div>` : ''}
        </div>
        <div class="envio-docs-list" id="envioDocsList_${p.periodoId}" style="display:none;">${blocosHtml}</div>`
     : blocosHtml;
   const pedidoPendente = !souCliente && p.solicitadoEm && !docs.length
     ? `<div class="slot-reopen-note" style="background:var(--accent-pale); color:var(--accent-deep);">Solicitado pelo cliente em ${fmtDateHora(p.solicitadoEm)}</div>` : '';
-  // Antes só o cliente via esse botão — o escritório (Colaborador/Administrador) tinha que abrir o
-  // Integra Contador e usar "Buscar agora" pra conseguir o mesmo resultado. Agora quem pode postar
-  // nessa grade também recalcula direto daqui, sem sair da tela.
-  const podeRecalcular = (souCliente || podePostar) && docs.length;
-  const btnRecalculo = podeRecalcular && ehDas
-    ? `<button class="btn small" data-act="recalcular-das" data-periodo="${p.periodoId}" style="margin-top:6px;">Solicitar recálculo do DAS</button>`
-    : podeRecalcular && ehDarfDctfweb
-    ? `<button class="btn small" data-act="recalcular-darf-dctfweb" data-periodo="${p.periodoId}" style="margin-top:6px;">Solicitar recálculo do DARF-DCTF-Web</button>` : '';
   // "Sem imposto devido" — pra competência (ex.: IRPJ/CSLL trimestral com prejuízo fiscal) em que
   // não existe guia nenhuma pra anexar, mas a pendência do card continuaria acesa pra sempre sem
   // isso. Só faz sentido pra período com mês (mensal/trimestral) e ainda sem documento nenhum.
@@ -8341,7 +8346,7 @@ function envioCelulaHtml(p, accept, podePostar, podeEditar, souCliente, mostrarV
     </div>`;
   }
   if(souCliente || !podePostar){
-    return docs.length? `<div class="slot">${quotaBadge}${blocos}${btnRecalculo}</div>` : `${quotaBadge}<span class="slot-label">Nada enviado ainda</span>`;
+    return docs.length? `<div class="slot">${quotaBadge}${blocos}</div>` : `${quotaBadge}<span class="slot-label">Nada enviado ainda</span>`;
   }
   const obsId = docs.length? inputId+'_obs' : '';
   // "Dividir em quotas" só faz sentido antes de postar a 1ª guia (docs.length===0) de um período que
@@ -8355,7 +8360,6 @@ function envioCelulaHtml(p, accept, podePostar, podeEditar, souCliente, mostrarV
     ${quotaBadge}
     ${pedidoPendente}
     ${blocos}
-    ${btnRecalculo}
     <input type="file" id="${inputId}" ${accept?`accept="${accept}"`:''}>
     ${docs.length? `<input type="text" id="${obsId}" placeholder="Observação (ex.: guia recalculada — cliente não pagou no prazo)" style="font-size:12.5px; border:1px solid var(--rule); border-radius:8px; padding:7px 9px;">`:''}
     ${chkParcelas}
