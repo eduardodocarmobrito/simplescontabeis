@@ -10615,7 +10615,33 @@ app.delete("/api/envio/atribuicoes/:id", blockCliente, requirePermissao("envio",
   if (envioAtribuicaoTemDocumentos(id)) {
     return res.status(409).json({ error: "Já existe documento enviado nesta atribuição — não é possível excluir.", podeArquivar: true });
   }
-  sqlite.prepare(`DELETE FROM envio_atribuicoes WHERE id = ?`).run(id);
+  // Grade de "Parcelamento de DAS" fica vinculada ao parcelamento do Integra Contador
+  // (integracontador_parcelamentos.atribuicao_id, FK sem cascade) — apagar direto dava
+  // "FOREIGN KEY constraint failed" (Erro 500). Parcelamento ainda em andamento: bloqueia com aviso
+  // (sem a grade a guia mensal automática para). Encerrado/rescindido/inativo: desvincula e exclui.
+  const parcs = sqlite
+    .prepare(`SELECT id, numero_parcelamento as numero, situacao, ativo FROM integracontador_parcelamentos WHERE atribuicao_id = ?`)
+    .all(id) as any[];
+  const emAndamento = parcs.filter((x) => Number(x.ativo) === 1 && !IC_PARCELAMENTO_ENCERRADO.test(String(x.situacao || "")));
+  if (emAndamento.length) {
+    return res.status(409).json({
+      error: `Esta grade recebe as guias do parcelamento nº ${emAndamento.map((x) => x.numero).join(", ")} (${emAndamento[0].situacao || "em andamento"}) — desvincule o parcelamento no Integra Contador antes de excluir.`,
+    });
+  }
+  try {
+    sqlite.exec("BEGIN");
+    sqlite.prepare(`UPDATE integracontador_parcelamentos SET atribuicao_id = NULL WHERE atribuicao_id = ?`).run(id);
+    // Quota 2ª/3ª de outra grade apontando pra período desta (não deveria existir, mas não pode travar a exclusão).
+    sqlite
+      .prepare(`UPDATE envio_periodos SET parcela_periodo_id = NULL WHERE parcela_periodo_id IN (SELECT id FROM envio_periodos WHERE atribuicao_id = ?) AND atribuicao_id <> ?`)
+      .run(id, id);
+    sqlite.prepare(`DELETE FROM envio_atribuicoes WHERE id = ?`).run(id);
+    sqlite.exec("COMMIT");
+  } catch (e: any) {
+    try { sqlite.exec("ROLLBACK"); } catch {}
+    console.error(`[envio] excluir atribuição ${id} falhou:`, e.message);
+    return res.status(409).json({ error: "Não foi possível excluir esta grade (há registros vinculados a ela). Use Arquivar.", podeArquivar: true });
+  }
   res.json({ ok: true });
 });
 // Arquiva a atribuição (ativo=0): some da grade mas o histórico de envios é preservado.
