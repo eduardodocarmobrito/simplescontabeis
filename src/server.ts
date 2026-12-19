@@ -3728,6 +3728,36 @@ function requirePermissaoOr(moduloA: Modulo, moduloB: Modulo, acao: "visualizar"
     next();
   };
 }
+// ---- Permissões especiais (fora da matriz Ver/Postar/Editar) ----
+// Ação sensível que nem todo mundo com acesso ao módulo deve fazer — ex.: o ✕ do card "DAS que Falta
+// Entregar", que dispensa a competência (entregue sem movimento) e some com a pendência sem guia
+// nenhuma. Administrador sempre pode; Colaborador só se o admin liberar em Usuários → "Permissões
+// especiais"; Painel de TV e Cliente nunca. Chave nova = entrada aqui + rótulo em
+// PERMISSOES_ESPECIAIS_UI (app.html) + requirePermissaoEspecial na rota.
+const PERMISSOES_ESPECIAIS = ["das_dispensar"] as const;
+type PermissaoEspecial = (typeof PERMISSOES_ESPECIAIS)[number];
+sqlite.exec(`CREATE TABLE IF NOT EXISTS colaborador_permissoes_especiais (
+  user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  chave TEXT NOT NULL,
+  PRIMARY KEY (user_id, chave)
+)`);
+function temPermissaoEspecial(user: any, chave: PermissaoEspecial): boolean {
+  if (!user) return false;
+  if (user.perfil === "Administrador") return true;
+  if (user.perfil !== "Colaborador" || user.painelTv) return false;
+  return !!sqlite.prepare(`SELECT 1 FROM colaborador_permissoes_especiais WHERE user_id = ? AND chave = ?`).get(user.id, chave);
+}
+function permissoesEspeciaisDoUsuario(user: any): string[] {
+  return PERMISSOES_ESPECIAIS.filter((c) => temPermissaoEspecial(user, c));
+}
+function requirePermissaoEspecial(chave: PermissaoEspecial) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!temPermissaoEspecial((req as any).user, chave)) {
+      return res.status(403).json({ error: "Só o Administrador (ou quem ele liberar em Usuários → Permissões especiais) pode fazer isso." });
+    }
+    next();
+  };
+}
 // IDs de empresa que este usuário pode enxergar (null = todas as do próprio escritório)
 function empresasVisiveis(user: any): number[] {
   // SuperAdmin não pertence a nenhum escritório — nunca enxerga empresa de cliente nenhuma,
@@ -4626,7 +4656,8 @@ app.get("/api/auth/me", (req, res) => {
     revendaLiberadas = empresaIdRevenda ? revendaVendidas.filter((f) => clienteAcessoPorRevenda(empresaIdRevenda, f)) : [];
   }
   const userComFlag = user.perfil === "Cliente" && user.empresaId ? { ...user, ehClienteDireto: empresaEhClienteDireto(user.empresaId) } : user;
-  res.json({ user: userComFlag, permissoes, configAbas, paginasCliente, funcionalidades, modulosAtivos, modulosOcultos, revendaVendidas, revendaLiberadas });
+  const permissoesEspeciais = permissoesEspeciaisDoUsuario(user);
+  res.json({ user: userComFlag, permissoes, permissoesEspeciais, configAbas, paginasCliente, funcionalidades, modulosAtivos, modulosOcultos, revendaVendidas, revendaLiberadas });
 });
 app.get("/api/auth/minhas-empresas", requireAuth, (req, res) => {
   const user = (req as any).user;
@@ -5638,6 +5669,21 @@ app.put("/api/users/:id/relatorios-abas", requireAdmin, (req, res) => {
   sqlite.prepare(`DELETE FROM colaborador_relatorios_abas WHERE user_id = ?`).run(userId);
   const stmt = sqlite.prepare(`INSERT INTO colaborador_relatorios_abas (user_id, aba) VALUES (?, ?)`);
   for (const aba of abas) stmt.run(userId, aba);
+  res.json({ ok: true });
+});
+app.get("/api/users/:id/permissoes-especiais", requireAdmin, (req, res) => {
+  if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
+  const rows = sqlite.prepare(`SELECT chave FROM colaborador_permissoes_especiais WHERE user_id = ?`).all(Number(req.params.id)) as any[];
+  res.json({ chaves: rows.map((r) => r.chave) });
+});
+app.put("/api/users/:id/permissoes-especiais", requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
+  const validas: readonly string[] = PERMISSOES_ESPECIAIS;
+  const chaves: string[] = Array.isArray(req.body?.chaves) ? [...new Set<string>(req.body.chaves.filter((c: any) => validas.includes(String(c))).map(String))] : [];
+  sqlite.prepare(`DELETE FROM colaborador_permissoes_especiais WHERE user_id = ?`).run(userId);
+  const stmt = sqlite.prepare(`INSERT INTO colaborador_permissoes_especiais (user_id, chave) VALUES (?, ?)`);
+  for (const c of chaves) stmt.run(userId, c);
   res.json({ ok: true });
 });
 // Abas de Relatórios que o usuário logado pode ver (lista vazia = todas). Só colaborador tem restrição.
@@ -31265,7 +31311,7 @@ function dashDasCompetencia(v: any): string | null {
   m = /^(20\d{2})(0[1-9]|1[0-2])$/.exec(s); // AAAAMM
   return m ? s : null;
 }
-app.post("/api/dashboard/das-dispensa", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+app.post("/api/dashboard/das-dispensa", blockCliente, requirePermissao("dashboard", "visualizar"), requirePermissaoEspecial("das_dispensar"), (req, res) => {
   const user = (req as any).user;
   const empresaId = Number(req.body?.empresaId);
   const competencia = dashDasCompetencia(req.body?.competencia);
@@ -31276,7 +31322,7 @@ app.post("/api/dashboard/das-dispensa", blockCliente, requirePermissao("dashboar
     .run(user.escritorioId, empresaId, competencia, user.id);
   res.json({ ok: true });
 });
-app.delete("/api/dashboard/das-dispensa", blockCliente, requirePermissao("dashboard", "visualizar"), (req, res) => {
+app.delete("/api/dashboard/das-dispensa", blockCliente, requirePermissao("dashboard", "visualizar"), requirePermissaoEspecial("das_dispensar"), (req, res) => {
   const user = (req as any).user;
   const empresaId = Number(req.body?.empresaId);
   const competencia = dashDasCompetencia(req.body?.competencia);

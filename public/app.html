@@ -2607,6 +2607,7 @@ async function atualizarMenuAposPagamento(){
   try{
     const data = await api('/auth/me');
     STATE.permissoes = data.permissoes || {};
+    STATE.permissoesEspeciais = data.permissoesEspeciais || []; // ações sensíveis liberadas (Admin: todas)
     STATE.configAbas = data.configAbas || null;
     STATE.paginasCliente = data.paginasCliente || null;
     STATE.funcionalidades = data.funcionalidades || null;
@@ -2629,6 +2630,7 @@ async function boot(paginaInicial){
     const data = await api('/auth/me');
     STATE.user = data.user;
     STATE.permissoes = data.permissoes || {};
+    STATE.permissoesEspeciais = data.permissoesEspeciais || []; // ações sensíveis liberadas (Admin: todas)
     STATE.configAbas = data.configAbas || null; // null = sem restrição, vê todas as abas de Configurações
     STATE.paginasCliente = data.paginasCliente || null; // null = sem restrição, cliente vê todas as próprias páginas
     STATE.funcionalidades = data.funcionalidades || null; // módulos liberados pro escritório (null = SuperAdmin, sem restrição)
@@ -2710,6 +2712,16 @@ function can(modulo, acao){
   if(STATE.user.perfil==='Administrador') return escritorioTemFuncionalidade(modulo);
   if(STATE.user.perfil==='Cliente') return false;
   return !!(STATE.permissoes[modulo] && STATE.permissoes[modulo][acao]);
+}
+// Permissões especiais (fora da matriz Ver/Postar/Editar): Administrador sempre; Colaborador só se o
+// admin liberar em Usuários → "Permissões especiais"; Painel de TV e Cliente nunca. O servidor trava igual.
+const PERMISSOES_ESPECIAIS_UI = [
+  { chave:'das_dispensar', label:'Dispensar competência no card "DAS que Falta Entregar"', ajuda:'O ✕ ao lado da competência — tira a pendência como entregue sem movimento (sem DAS a pagar).' },
+];
+function canEspecial(chave){
+  if(STATE.user.perfil==='Administrador') return true;
+  if(STATE.user.perfil!=='Colaborador' || STATE.user.painelTv) return false;
+  return (STATE.permissoesEspeciais||[]).includes(chave);
 }
 
 async function render(){
@@ -4541,7 +4553,7 @@ function cardDetalheModal(c){
           }).join('')}
         </tbody></table>`;
       } else if(tipo==='das_atraso'){
-        const podeDispensar = can('dashboard','visualizar');
+        const podeDispensar = can('dashboard','visualizar') && canEspecial('das_dispensar'); // só Admin ou quem ele liberar
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>Competências em aberto</th></tr></thead><tbody>
           ${items.map(i=>`<tr><td>${esc(i.empresaNome)}</td><td>${i.competencias.map(comp=>`<span class="tag" style="margin:2px 6px 2px 0; display:inline-block;">${esc(comp)}${podeDispensar?` <a href="#" class="das-disp" data-emp="${i.empresaId}" data-comp="${esc(comp)}" title="Dispensar — entregue sem movimento (sem DAS a pagar)" style="text-decoration:none; color:var(--debit); font-weight:700; margin-left:4px;">✕</a>`:''}</span>`).join('')}</td></tr>`).join('')}
         </tbody></table>${podeDispensar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Clique no <b>✕</b> de uma competência pra <b>dispensar</b> — use só quando ela foi entregue <b>sem movimento</b> (sem DAS a pagar).</div>':''}`;
@@ -25974,6 +25986,12 @@ async function usuarioModal(u){
         </div>
       </div>
       <div id="usPermWrap"></div>
+      <div id="usPermEspWrap" style="margin-top:14px;">
+        <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Permissões especiais</div>
+        <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Ações sensíveis que só o Administrador faz. Marque pra liberar também pra este colaborador.</p>
+        ${PERMISSOES_ESPECIAIS_UI.map(p=>`<label class="checkbox-row"><input type="checkbox" class="usPermEsp" value="${p.chave}"> ${esc(p.label)}</label>
+        <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 8px 24px;">${esc(p.ajuda)}</p>`).join('')}
+      </div>
       <div id="usConfigAbasWrap" class="hidden" style="margin-top:14px;">
         <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Abas de Configurações visíveis</div>
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Nenhuma marcada = vê todas. Marque só as que esse colaborador deve acessar.</p>
@@ -26037,13 +26055,15 @@ async function usuarioModal(u){
   if(!u) listaColabEmp().forEach(c=>{ c.checked = acessoTodasEl.checked; });
 
   if(u && u.perfil==='Colaborador'){
-    const [{ items: perms }, { empresaIds }, { abas: configAbas }, { abas: relAbas }] = await Promise.all([
+    const [{ items: perms }, { empresaIds }, { abas: configAbas }, { abas: relAbas }, { chaves: permEsp }] = await Promise.all([
       api('/users/'+u.id+'/permissoes'),
       api('/users/'+u.id+'/empresas'),
       api('/users/'+u.id+'/config-abas'),
       api('/users/'+u.id+'/relatorios-abas'),
+      api('/users/'+u.id+'/permissoes-especiais'),
     ]);
     document.querySelectorAll('.usRelAba').forEach(c=>{ c.checked = relAbas.includes(c.value); });
+    document.querySelectorAll('.usPermEsp').forEach(c=>{ c.checked = (permEsp||[]).includes(c.value); });
     renderPermGrid(perms);
     acessoTodasEl.checked = !!u.acessoTodasEmpresas;
     listaColabEmp().forEach(c=>{ c.checked = acessoTodasEl.checked || empresaIds.includes(Number(c.value)); });
@@ -26109,6 +26129,8 @@ async function usuarioModal(u){
         await api('/users/'+userId+'/config-abas', { method:'PUT', body:{ abas: configAbas } });
         const relAbas = [...document.querySelectorAll('.usRelAba:checked')].map(c=>c.value);
         await api('/users/'+userId+'/relatorios-abas', { method:'PUT', body:{ abas: relAbas } });
+        const permEsp = [...document.querySelectorAll('.usPermEsp:checked')].map(c=>c.value);
+        await api('/users/'+userId+'/permissoes-especiais', { method:'PUT', body:{ chaves: permEsp } });
       }
       if(perfil==='Cliente'){
         const empresaIds = [...document.querySelectorAll('.usCliEmpCheck:checked')].map(c=>Number(c.value));
