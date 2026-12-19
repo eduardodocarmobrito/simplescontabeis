@@ -212,6 +212,37 @@ export async function enviarTemplate(params: EnvioTemplateParams): Promise<{ wam
   return { wamid: r.corpo?.messages?.[0]?.id || null, numeroNormalizado: numero };
 }
 
+// Mensagem com botões de resposta (texto livre, não é modelo): só é ENTREGUE se o destinatário escreveu pro número nas
+// últimas 24 h (regra da Meta). Fora da janela a API aceita o envio e a entrega falha depois (status "failed", erro
+// 131047, que chega pelo webhook). O id de cada botão volta no webhook em m.interactive.button_reply.id.
+export async function enviarBotoes(params: {
+  phoneNumberId: string;
+  accessToken: string;
+  paraNumero: string;
+  texto: string;
+  rodape?: string;
+  botoes: { id: string; titulo: string }[];
+}): Promise<{ wamid: string | null; numeroNormalizado: string }> {
+  const digitos = params.paraNumero.replace(/\D/g, "");
+  if (digitos.length < 10) throw new Error("Número de WhatsApp inválido — informe DDD + número.");
+  const numero = digitos.length <= 11 ? `55${digitos}` : digitos;
+  const r = await chamarGraph(`/${params.phoneNumberId}/messages`, params.accessToken, {
+    jsonBody: {
+      messaging_product: "whatsapp",
+      to: numero,
+      type: "interactive",
+      interactive: {
+        type: "button",
+        body: { text: params.texto.slice(0, 1024) },
+        ...(params.rodape ? { footer: { text: params.rodape.slice(0, 60) } } : {}),
+        action: { buttons: params.botoes.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id.slice(0, 256), title: b.titulo.slice(0, 20) } })) },
+      },
+    },
+  });
+  if (!r.ok) throw new Error(`Não consegui enviar a mensagem no WhatsApp: ${mensagemErro(r)}`);
+  return { wamid: r.corpo?.messages?.[0]?.id || null, numeroNormalizado: numero };
+}
+
 // Modelos (templates) da conta do WhatsApp Business: consulta pelo nome e criação. Modelo novo vai pra análise
 // da Meta (costuma sair em minutos) e só pode ser enviado depois de APPROVED.
 export interface ModeloWhatsapp { id: string; nome: string; idioma: string; status: string; motivo: string | null }

@@ -29316,17 +29316,27 @@ function asaasPgAprovEstado(escritorioId: number): { cfg: any; ativa: boolean; a
     : null;
   return { cfg, aprovador, ativa: !!cfg.ativo && !!aprovador && asaasPgTelChave(cfg.telefone).length >= 10 };
 }
-function asaasPgTitulosTexto(linhas: any[]): string {
-  const partes: string[] = [];
+// "1) Favorecido — descrição — R$ 0,00" por título, cortando em ~limite caracteres ("… e mais N título(s)").
+function asaasPgTitulosItens(linhas: any[], limite: number): string[] {
+  const itens: string[] = [];
   let tam = 0;
   for (let i = 0; i < linhas.length; i++) {
     const l = linhas[i], desc = asaasPgTxtLinha(l.descricao);
     const p = `${i + 1}) ${asaasPgTxtLinha(l.nome).slice(0, 60)}${desc ? " — " + desc.slice(0, 70) : ""} — ${asaasPgBRL(l.valor)}`;
-    if (partes.length && tam + p.length > 560) { partes.push(`… e mais ${linhas.length - i} título(s)`); break; }
-    partes.push(p);
+    if (itens.length && tam + p.length > limite) { itens.push(`… e mais ${linhas.length - i} título(s)`); break; }
+    itens.push(p);
     tam += p.length + 2;
   }
-  return partes.join("; ");
+  return itens;
+}
+// Parâmetro de modelo não aceita quebra de linha: no modelo a lista vai numa linha só.
+function asaasPgTitulosTexto(linhas: any[]): string {
+  return asaasPgTitulosItens(linhas, 560).join("; ");
+}
+// Mesmo pedido como texto livre (mensagem com botões, quando o modelo não pode ser usado): aqui cabe um título por linha.
+function asaasPgAprovacaoTextoLivre(a: any, linhas: any[], solicitante: string): string {
+  const titulos = a.teste ? "TESTE (nenhum pagamento será feito)" : asaasPgTitulosItens(linhas, 600).join("\n");
+  return `Pedido de aprovação de pagamento nº ${a.id}, feito por ${solicitante} no Simples Contábeis.\n\nTítulos:\n${titulos}\n\nTotal: ${asaasPgBRL(a.total)}\n\nPara aprovar, toque em Aprovar ou responda SIM. Para recusar, toque em Recusar ou responda NÃO.`;
 }
 // Manda a mensagem do pedido pro WhatsApp do aprovador. Falha não desfaz o pedido: fica anotada (a tela mostra) e o
 // aprovador pode decidir pela tela.
@@ -29338,20 +29348,44 @@ async function asaasPgAprovacaoAvisar(aprovacaoId: number): Promise<void> {
     if (!wa.phone_number_id || !wa.access_token_cifrado) throw new Error("WhatsApp da Meta não configurado (Configurações › WhatsApp).");
     const ids: number[] = JSON.parse(a.ids_json || "[]");
     const linhas = ids.map((id) => sqlite.prepare(`SELECT nome, descricao, valor FROM asaas_pagamentos WHERE id = ?`).get(id) as any).filter(Boolean);
-    const { wamid, numeroNormalizado } = await whatsapp.enviarTemplate({
-      phoneNumberId: wa.phone_number_id,
-      accessToken: nfse.decifrarTexto(wa.access_token_cifrado),
-      templateName: asaasPgAprovCfg(a.escritorio_id).template || ASAAS_PG_APROV_TEMPLATE,
-      templateIdioma: "pt_BR",
-      paraNumero: a.telefone,
-      variaveisCorpo: [
-        { nome: "pedido", valor: String(a.id) },
-        { nome: "solicitante", valor: asaasPgTxtLinha(a.solicitante_nome).slice(0, 40) || "usuário" },
-        { nome: "titulos", valor: a.teste ? "TESTE (nenhum pagamento será feito)" : asaasPgTitulosTexto(linhas) },
-        { nome: "total", valor: asaasPgBRL(a.total) },
-      ],
-      botoesPayload: [`aprovpg:${a.id}:${a.token}:sim`, `aprovpg:${a.id}:${a.token}:nao`],
-    });
+    const accessToken = nfse.decifrarTexto(wa.access_token_cifrado);
+    const solicitante = asaasPgTxtLinha(a.solicitante_nome).slice(0, 40) || "usuário";
+    const payloads = [`aprovpg:${a.id}:${a.token}:sim`, `aprovpg:${a.id}:${a.token}:nao`];
+    let envio: { wamid: string | null; numeroNormalizado: string };
+    try {
+      envio = await whatsapp.enviarTemplate({
+        phoneNumberId: wa.phone_number_id,
+        accessToken,
+        templateName: asaasPgAprovCfg(a.escritorio_id).template || ASAAS_PG_APROV_TEMPLATE,
+        templateIdioma: "pt_BR",
+        paraNumero: a.telefone,
+        variaveisCorpo: [
+          { nome: "pedido", valor: String(a.id) },
+          { nome: "solicitante", valor: solicitante },
+          { nome: "titulos", valor: a.teste ? "TESTE (nenhum pagamento será feito)" : asaasPgTitulosTexto(linhas) },
+          { nome: "total", valor: asaasPgBRL(a.total) },
+        ],
+        botoesPayload: payloads,
+      });
+    } catch (eModelo: any) {
+      // Modelo ainda em análise, pausado ou recusado na Meta: vai o mesmo pedido como mensagem com botões. Ela só é
+      // entregue se o aprovador escreveu pro número nas últimas 24 h; fora disso a entrega falha e a tela mostra
+      // (o status "failed" chega pelo webhook e grava whatsapp_erro) — dá pra decidir pela tela.
+      try {
+        envio = await whatsapp.enviarBotoes({
+          phoneNumberId: wa.phone_number_id,
+          accessToken,
+          paraNumero: a.telefone,
+          texto: asaasPgAprovacaoTextoLivre(a, linhas, solicitante),
+          rodape: "Simples Contábeis",
+          botoes: [{ id: payloads[0], titulo: "Aprovar" }, { id: payloads[1], titulo: "Recusar" }],
+        });
+        console.warn(`[aprovacao-pg] pedido ${a.id}: modelo indisponível (${eModelo?.message || eModelo}) — foi como mensagem com botões`);
+      } catch (eBotoes: any) {
+        throw new Error(`${eModelo?.message || eModelo} — e sem o modelo também não foi: ${eBotoes?.message || eBotoes}`);
+      }
+    }
+    const { wamid, numeroNormalizado } = envio;
     sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET wamid = ?, whatsapp_erro = NULL WHERE id = ?`).run(wamid, a.id);
     if (wamid) sqlite.prepare(`INSERT OR IGNORE INTO whatsapp_mensagens (escritorio_id, wamid, origem_tabela, origem_id, telefone) VALUES (?, ?, 'asaas_pg_aprovacoes', ?, ?)`).run(a.escritorio_id, wamid, a.id, numeroNormalizado);
   } catch (e: any) {

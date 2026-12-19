@@ -19468,7 +19468,7 @@ async function pgAprovacaoModal(aoMudar){
   });
   const diag = document.getElementById('pgAprDiag');
   const linhaDiag = (ok, texto, botao)=>`<div style="display:flex; gap:8px; align-items:flex-start; margin:0 0 6px;"><span>${ok?'✅':'⚠️'}</span><div style="flex:1;">${texto}</div>${botao||''}</div>`;
-  const STATUS_MODELO = { APPROVED:'aprovado', PENDING:'em análise na Meta (costuma sair em minutos)', IN_APPEAL:'em recurso na Meta', REJECTED:'recusado pela Meta', PAUSED:'pausado pela Meta', DISABLED:'desativado pela Meta', NAO_EXISTE:'ainda não criado', SEM_WABA:'falta o ID da conta do WhatsApp Business em Configurações › WhatsApp', ERRO:'não consegui consultar' };
+  const STATUS_MODELO = { APPROVED:'aprovado', PENDING:'em análise na Meta. Enquanto isso o pedido vai como mensagem com botões, que só é entregue se o aprovador escreveu para o número da Meta nas últimas 24 h', IN_APPEAL:'em recurso na Meta', REJECTED:'recusado pela Meta', PAUSED:'pausado pela Meta', DISABLED:'desativado pela Meta', NAO_EXISTE:'ainda não criado', SEM_WABA:'falta o ID da conta do WhatsApp Business em Configurações › WhatsApp', ERRO:'não consegui consultar' };
   async function carregarDiag(){
     diag.innerHTML = 'Conferindo…';
     let g; try{ g = await api('/financeiro/asaas-pagamentos/aprovacao-diagnostico'); }catch(e){ if(diag.isConnected) diag.innerHTML = linhaDiag(false, esc(e.message)); return; }
