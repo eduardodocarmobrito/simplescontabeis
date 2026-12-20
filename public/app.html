@@ -19459,24 +19459,36 @@ async function pgAprovacaoModal(aoMudar){
       pgAprovacaoModal(aoMudar);
     }catch(e){ toast(e.message,'err'); sync(); }
   });
+  let diagAtual = null;
   const bt = document.getElementById('pgAprTeste');
   if(bt) bt.addEventListener('click', async ()=>{
     bt.disabled = true;
-    try{ const r = await api('/financeiro/asaas-pagamentos/aprovacao-teste', { method:'POST', body:{} }); toast(`Teste (pedido nº ${r.id}) enviado ao seu WhatsApp. Toque em Aprovar ou responda SIM: a confirmação chega lá mesmo.`,'ok'); }
+    try{
+      const r = await api('/financeiro/asaas-pagamentos/aprovacao-teste', { method:'POST', body:{} });
+      const semModelo = diagAtual && diagAtual.modelo && diagAtual.modelo.status!=='APPROVED';
+      toast(`Teste (pedido nº ${r.id}) enviado ao seu WhatsApp: toque em Aprovar, a confirmação chega lá mesmo.${semModelo?` Se não chegar em 1 minuto, mande qualquer mensagem para ${diagAtual.numeroMeta||'o número da Meta'}: o teste chega na hora, com os botões.`:''}`,'ok');
+    }
     catch(e){ toast(e.message,'err'); }
     bt.disabled = false;
   });
   const diag = document.getElementById('pgAprDiag');
   const linhaDiag = (ok, texto, botao)=>`<div style="display:flex; gap:8px; align-items:flex-start; margin:0 0 6px;"><span>${ok?'✅':'⚠️'}</span><div style="flex:1;">${texto}</div>${botao||''}</div>`;
-  const STATUS_MODELO = { APPROVED:'aprovado', PENDING:'em análise na Meta. Enquanto isso o pedido vai como mensagem com botões, que só é entregue se o aprovador escreveu para o número da Meta nas últimas 24 h', IN_APPEAL:'em recurso na Meta', REJECTED:'recusado pela Meta', PAUSED:'pausado pela Meta', DISABLED:'desativado pela Meta', NAO_EXISTE:'ainda não criado', SEM_WABA:'falta o ID da conta do WhatsApp Business em Configurações › WhatsApp', ERRO:'não consegui consultar' };
+  const STATUS_MODELO = { APPROVED:'aprovado', PENDING:'em análise na Meta (costuma levar até 24 h)', IN_APPEAL:'em recurso na Meta', REJECTED:'recusado pela Meta', PAUSED:'pausado pela Meta', DISABLED:'desativado pela Meta', NAO_EXISTE:'ainda não criado', SEM_WABA:'falta o ID da conta do WhatsApp Business em Configurações › WhatsApp', ERRO:'não consegui consultar' };
   async function carregarDiag(){
     diag.innerHTML = 'Conferindo…';
     let g; try{ g = await api('/financeiro/asaas-pagamentos/aprovacao-diagnostico'); }catch(e){ if(diag.isConnected) diag.innerHTML = linhaDiag(false, esc(e.message)); return; }
     if(!diag.isConnected) return;
     if(g.erro){ diag.innerHTML = linhaDiag(false, esc(g.erro)); return; }
+    diagAtual = g;
     const mo = g.modelo || { status:'ERRO' }, wh = g.webhook || {};
+    // Sem o modelo aprovado, o pedido vai como mensagem com botões: só chega na janela de 24 h depois que o aprovador escreve.
+    const numMeta = g.numeroMeta ? `<b>${esc(g.numeroMeta)}</b>` : 'o número da Meta';
+    const janela = mo.status==='APPROVED' ? '' : (g.contato && g.contato.aberta
+      ? linhaDiag(true, `Sem o modelo, o pedido vai como mensagem com botões. O aprovador escreveu para ${numMeta} em ${esc(pgDataHoraSql(g.contato.em))}, então os pedidos chegam com os botões até ${esc(pgDataHoraSql(g.contato.ate))}.`)
+      : linhaDiag(false, `Sem o modelo, o pedido vai como mensagem com botões, que só chega se o aprovador tiver escrito para ${numMeta} nas últimas 24 h. Basta ele mandar qualquer mensagem do WhatsApp dele para esse número: os pedidos aguardando chegam na hora, com os botões.`));
     diag.innerHTML =
       linhaDiag(mo.status==='APPROVED', `Modelo da mensagem: <b>${esc(STATUS_MODELO[mo.status]||mo.status)}</b>${mo.motivo?` (${esc(mo.motivo)})`:''}`, mo.status==='NAO_EXISTE'?'<button class="btn small" id="pgAprModelo">Criar modelo</button>':'')
+      + janela
       + linhaDiag(!!wh.ok, wh.ok?'As respostas do WhatsApp chegam a este sistema.':`As respostas do WhatsApp <b>não chegam</b> a este sistema${wh.url?`: a Meta está mandando para ${esc(wh.url)}`:''}${wh.erro?` (${esc(wh.erro)})`:''}.`, wh.ok?'':'<button class="btn small" id="pgAprWebhook">Corrigir</button>')
       + linhaDiag(!!g.assinatura, g.assinatura?'Assinatura do webhook (App Secret) configurada: a resposta escrita (SIM/NÃO) vale.':'Sem a assinatura do webhook (App Secret em Configurações › WhatsApp): valem só os botões Aprovar/Recusar da mensagem. A resposta escrita (SIM/NÃO) fica bloqueada por segurança.')
       + (g.ultimoAviso
