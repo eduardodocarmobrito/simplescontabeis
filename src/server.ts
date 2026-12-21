@@ -22320,36 +22320,285 @@ async function nfseMunicipiosBrasil(): Promise<{ id: string; label: string; uf: 
   const porUf = await Promise.all(NFSE_UFS_BR.map(async (uf) => (await nfseMunicipiosDaUf(uf)).map((m) => ({ id: String(m.id), label: m.nome, uf }))));
   return porUf.flat().sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
 }
-// Busca de CEP (BrasilAPI) já resolvendo o código IBGE do município junto — usado pra
-// pré-preencher o endereço do tomador na emissão de NFS-e mesmo quando ele é pessoa física (CPF
-// não tem consulta pública de CNPJ, então até agora só CNPJ ganhava esse preenchimento automático;
-// sem código de município preenchido, o servidor caía no padrão do prestador, que não bate com o
-// CEP real do tomador quando ele é de outra cidade — rejeição real da Receita, achado ao vivo).
-async function nfseResolverCep(cep: string): Promise<{
+// ---------- CEP do tomador (NFS-e): consulta, sugestão e busca pelo endereço ----------
+// O Sistema Nacional recusa a nota (E0240) quando o CEP do tomador não existe nos Correios ou é de um
+// município diferente do informado. Casos reais: CEP de agência dos Correios (final 970) que não está na
+// base, CEP geral antigo de cidade que passou a ter CEP por rua, e CEP de outra cidade indo com o
+// município do prestador porque a consulta do CEP tinha falhado. Por isso o CEP é conferido em duas
+// bases (ViaCEP: rápida e já com o código IBGE; BrasilAPI: junta os Correios e outras) e a resposta
+// separa "não existe" de "serviço fora do ar". No primeiro caso a tela avisa e oferece o CEP certo;
+// no segundo a emissão segue como sempre.
+interface NfseCepAchado {
+  cep: string;
   logradouro: string | null;
+  complemento: string | null;
   bairro: string | null;
   cidade: string | null;
   uf: string | null;
   codigoMunicipio: string | null;
-}> {
-  const resp = await fetch(`https://brasilapi.com.br/api/cep/v2/${cep}`, { headers: { "User-Agent": "SimplesContabeis/1.0" } });
-  if (resp.status === 404) throw new Error("CEP não encontrado.");
-  if (!resp.ok) throw new Error(`API retornou HTTP ${resp.status}.`);
-  const j = (await resp.json()) as any;
-  const cidade: string | null = j.city || null;
-  const uf: string | null = j.state || null;
-  let codigoMunicipio: string | null = null;
-  if (cidade && uf) {
-    try {
-      const municipios = await nfseMunicipiosDaUf(uf);
-      const alvo = nfseNormalizaCidade(cidade);
-      const achado = municipios.find((m) => nfseNormalizaCidade(m.nome) === alvo);
-      if (achado) codigoMunicipio = String(achado.id);
-    } catch {
-      /* segue sem o código IBGE — quem chama decide se bloqueia a emissão sem ele ou não */
-    }
+}
+type NfseCepConsulta =
+  | ({ situacao: "encontrado" } & NfseCepAchado)
+  | { situacao: "inexistente"; cep: string }
+  | { situacao: "indisponivel"; cep: string; motivo: string };
+// CEP oferecido pra escolha: o geral da cidade (cidade pequena, um CEP só), o de área rural (cidade com
+// CEP por rua) ou o de uma rua achada na busca pelo endereço.
+interface NfseCepSugestao {
+  cep: string;
+  tipo: "geral" | "rural" | "rua";
+  rotulo: string;
+  logradouro: string | null;
+  complemento: string | null;
+  bairro: string | null;
+  cidade: string;
+  uf: string;
+  codigoMunicipio: string;
+}
+interface NfseMunicipio {
+  codigo: string;
+  nome: string;
+  uf: string;
+}
+// Os 2 primeiros dígitos do código IBGE do município são a UF.
+const NFSE_UF_POR_CODIGO_IBGE: Record<string, string> = { "11": "RO", "12": "AC", "13": "AM", "14": "RR", "15": "PA", "16": "AP", "17": "TO", "21": "MA", "22": "PI", "23": "CE", "24": "RN", "25": "PB", "26": "PE", "27": "AL", "28": "SE", "29": "BA", "31": "MG", "32": "ES", "33": "RJ", "35": "SP", "41": "PR", "42": "SC", "43": "RS", "50": "MS", "51": "MT", "52": "GO", "53": "DF" };
+function nfseFmtCep(cep: string): string {
+  return String(cep || "").replace(/\D/g, "").replace(/^(\d{2})(\d{3})(\d{3})$/, "$1.$2-$3");
+}
+function nfseTextoOuNull(v: any): string | null {
+  const s = String(v ?? "").trim();
+  return s || null;
+}
+async function nfseMunicipioPorCodigo(codigo: string): Promise<NfseMunicipio | null> {
+  const c = String(codigo || "").replace(/\D/g, "");
+  const uf = NFSE_UF_POR_CODIGO_IBGE[c.slice(0, 2)];
+  if (c.length !== 7 || !uf) return null;
+  try {
+    const m = (await nfseMunicipiosDaUf(uf)).find((x) => String(x.id) === c);
+    return m ? { codigo: c, nome: m.nome, uf } : null;
+  } catch {
+    return null;
   }
-  return { logradouro: j.street || null, bairro: j.neighborhood || null, cidade, uf, codigoMunicipio };
+}
+async function nfseCodigoMunicipioPorNome(cidade: string | null, uf: string | null): Promise<string | null> {
+  if (!cidade || !uf) return null;
+  try {
+    const alvo = nfseNormalizaCidade(cidade);
+    const achado = (await nfseMunicipiosDaUf(String(uf).toUpperCase())).find((m) => nfseNormalizaCidade(m.nome) === alvo);
+    return achado ? String(achado.id) : null;
+  } catch {
+    return null; // segue sem o código IBGE: quem chama decide o que fazer sem ele
+  }
+}
+async function nfseCepFetch(url: string, timeoutMs: number): Promise<{ status: number; json: any }> {
+  const resp = await fetch(url, { headers: { "User-Agent": "SimplesContabeis/1.0", Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+  let json: any = null;
+  try {
+    json = await resp.json();
+  } catch {
+    /* corpo que não é JSON (página de erro do serviço) */
+  }
+  return { status: resp.status, json };
+}
+function nfseCepMotivoFalha(servico: string, e: any): string {
+  return `${servico}: ${e?.name === "TimeoutError" || e?.name === "AbortError" ? "não respondeu a tempo" : e?.message || "falhou"}`;
+}
+// Guarda o resultado em memória: o CEP digitado na tela é conferido de novo na hora de emitir.
+const nfseCepCache = new Map<string, { ate: number; r: NfseCepConsulta }>();
+async function nfseConsultarCep(cepBruto: string): Promise<NfseCepConsulta> {
+  const cep = String(cepBruto || "").replace(/\D/g, "");
+  if (cep.length !== 8) return { situacao: "inexistente", cep };
+  const guardado = nfseCepCache.get(cep);
+  if (guardado && guardado.ate > Date.now()) return guardado.r;
+  const guardar = (r: NfseCepConsulta, minutos: number): NfseCepConsulta => {
+    if (nfseCepCache.size > 5000) nfseCepCache.clear();
+    nfseCepCache.set(cep, { ate: Date.now() + minutos * 60_000, r });
+    return r;
+  };
+  let naoExiste = false;
+  const falhas: string[] = [];
+  // 1) ViaCEP: base dos Correios, responde rápido e já traz o código IBGE do município.
+  try {
+    const { status, json } = await nfseCepFetch(`https://viacep.com.br/ws/${cep}/json/`, 6000);
+    if (status === 200 && json && !json.erro && nfseTextoOuNull(json.localidade)) {
+      const cidade = nfseTextoOuNull(json.localidade), uf = nfseTextoOuNull(json.uf);
+      const ibge = String(json.ibge || "").replace(/\D/g, "");
+      return guardar({ situacao: "encontrado", cep, logradouro: nfseTextoOuNull(json.logradouro), complemento: nfseTextoOuNull(json.complemento), bairro: nfseTextoOuNull(json.bairro), cidade, uf, codigoMunicipio: ibge.length === 7 ? ibge : await nfseCodigoMunicipioPorNome(cidade, uf) }, 720);
+    }
+    if (status === 200 && json && json.erro) naoExiste = true;
+    else falhas.push(`ViaCEP: HTTP ${status}`);
+  } catch (e: any) {
+    falhas.push(nfseCepMotivoFalha("ViaCEP", e));
+  }
+  // 2) BrasilAPI: confirma o "não existe" (um CEP recém-criado pode ainda não estar no ViaCEP) e cobre
+  //    o ViaCEP fora do ar.
+  try {
+    const { status, json } = await nfseCepFetch(`https://brasilapi.com.br/api/cep/v2/${cep}`, 9000);
+    if (status === 200 && json && nfseTextoOuNull(json.city)) {
+      const cidade = nfseTextoOuNull(json.city), uf = nfseTextoOuNull(json.state);
+      const ibge = String(json.ibge?.city || "").replace(/\D/g, "");
+      return guardar({ situacao: "encontrado", cep, logradouro: nfseTextoOuNull(json.street), complemento: null, bairro: nfseTextoOuNull(json.neighborhood), cidade, uf, codigoMunicipio: ibge.length === 7 ? ibge : await nfseCodigoMunicipioPorNome(cidade, uf) }, 720);
+    }
+    if (status === 404) {
+      // A BrasilAPI responde 404 tanto quando o CEP não existe quanto quando as bases dela falharam:
+      // só conta como "não existe" se alguma base disse isso.
+      const motivos = Array.isArray(json?.errors) ? json.errors.map((x: any) => String(x?.message || "")).join(" | ") : "";
+      if (/n[ãa]o encontrado|inv[áa]lido/i.test(motivos)) naoExiste = true;
+      else falhas.push("BrasilAPI: as bases consultadas não responderam");
+    } else falhas.push(`BrasilAPI: HTTP ${status}`);
+  } catch (e: any) {
+    falhas.push(nfseCepMotivoFalha("BrasilAPI", e));
+  }
+  if (naoExiste) return guardar({ situacao: "inexistente", cep }, 30);
+  return { situacao: "indisponivel", cep, motivo: falhas.join("; ") || "os serviços de CEP não responderam" };
+}
+// Busca de CEP pelo endereço no ViaCEP (UF / cidade / trecho do nome da rua). Vem no máximo 50 linhas.
+async function nfseViaCepBusca(cidade: NfseMunicipio, termo: string): Promise<any[]> {
+  const { status, json } = await nfseCepFetch(`https://viacep.com.br/ws/${cidade.uf}/${encodeURIComponent(cidade.nome)}/${encodeURIComponent(termo)}/json/`, 8000);
+  if (status !== 200 || !Array.isArray(json)) throw new Error(`ViaCEP: HTTP ${status}`);
+  // A busca é pelo NOME da cidade: descarta o que vier de outro município.
+  return json.filter((x) => x && x.cep && (!x.ibge || String(x.ibge) === cidade.codigo));
+}
+// CEPs "da cidade inteira": o geral (cidade pequena, um CEP só) ou o de área rural (cidade com CEP por
+// rua). É o que serve pra fazenda, sítio, estrada ou endereço sem CEP próprio.
+const nfseCepsCidadeCache = new Map<string, { ate: number; ceps: NfseCepSugestao[] }>();
+async function nfseCepsDaCidade(codigoMunicipio: string): Promise<{ cidade: NfseMunicipio | null; ceps: NfseCepSugestao[]; indisponivel?: boolean }> {
+  const cidade = await nfseMunicipioPorCodigo(codigoMunicipio);
+  if (!cidade) return { cidade: null, ceps: [] };
+  const guardado = nfseCepsCidadeCache.get(cidade.codigo);
+  if (guardado && guardado.ate > Date.now()) return { cidade, ceps: guardado.ceps };
+  let itens: any[];
+  try {
+    itens = await nfseViaCepBusca(cidade, "Área Rural");
+  } catch {
+    return { cidade, ceps: [], indisponivel: true };
+  }
+  const ceps: NfseCepSugestao[] = [];
+  for (const x of itens) {
+    const cep = String(x.cep).replace(/\D/g, "");
+    if (cep.length !== 8 || ceps.some((c) => c.cep === cep)) continue;
+    const logradouro = nfseTextoOuNull(x.logradouro), bairro = nfseTextoOuNull(x.bairro);
+    const base = { cep, logradouro, complemento: null, bairro, cidade: cidade.nome, uf: cidade.uf, codigoMunicipio: cidade.codigo };
+    if (!logradouro) ceps.push({ ...base, tipo: "geral", rotulo: `CEP geral de ${cidade.nome} - ${cidade.uf}` });
+    // Área rural com complemento é CEP de um estabelecimento específico (ex.: entrada de uma rodovia): fica de fora.
+    else if (!nfseTextoOuNull(x.complemento) && (nfseNormalizaCidade(logradouro).startsWith("area rural") || nfseNormalizaCidade(bairro || "").startsWith("area rural")))
+      ceps.push({ ...base, tipo: "rural", rotulo: `Área rural de ${cidade.nome} - ${cidade.uf}` });
+  }
+  ceps.sort((a, b) => (a.tipo === b.tipo ? a.cep.localeCompare(b.cep) : a.tipo === "geral" ? -1 : 1));
+  const lista = ceps.slice(0, 3);
+  nfseCepsCidadeCache.set(cidade.codigo, { ate: Date.now() + 24 * 3600_000, ceps: lista });
+  return { cidade, ceps: lista };
+}
+// O que oferecer no lugar de um CEP que não existe: o CEP geral com o mesmo começo (cidade pequena: o
+// CEP da agência dos Correios e o geral da cidade começam igual) e os CEPs da cidade escolhida na tela
+// ou, sem ela, da cidade do prestador.
+async function nfseSugerirCeps(cepBruto: string, codigoMunicipioPreferido: string | null): Promise<NfseCepSugestao[]> {
+  const cep = String(cepBruto || "").replace(/\D/g, "");
+  const lista: NfseCepSugestao[] = [];
+  if (cep.length === 8 && !cep.endsWith("000")) {
+    const g = await nfseConsultarCep(cep.slice(0, 5) + "000");
+    // Só vale se for CEP geral (sem rua): em cidade grande o final 000 é uma rua qualquer.
+    if (g.situacao === "encontrado" && !g.logradouro && g.cidade && g.uf && g.codigoMunicipio)
+      lista.push({ cep: g.cep, tipo: "geral", rotulo: `CEP geral de ${g.cidade} - ${g.uf}`, logradouro: null, complemento: null, bairro: g.bairro, cidade: g.cidade, uf: g.uf, codigoMunicipio: g.codigoMunicipio });
+  }
+  const preferido = String(codigoMunicipioPreferido || "").replace(/\D/g, "");
+  if (preferido.length === 7) for (const s of (await nfseCepsDaCidade(preferido)).ceps) if (s.cep !== cep && !lista.some((x) => x.cep === s.cep)) lista.push(s);
+  return lista.slice(0, 4);
+}
+function nfseMunicipioDoPrestador(empresaId: number): string | null {
+  const r = sqlite
+    .prepare(`SELECT COALESCE(c.codigo_municipio, e.codigo_municipio_ibge) as m FROM empresas e LEFT JOIN nfse_empresa_config c ON c.empresa_id = e.id WHERE e.id = ?`)
+    .get(empresaId) as any;
+  return r?.m ? String(r.m) : null;
+}
+// GET .../cep/:cep — encontrado: 200 com o endereço e o código do município; não existe: 404 com as
+// sugestões; serviço fora do ar: 502. (A tela trata 404 e 502 de formas diferentes.)
+async function nfseCepRota(req: express.Request, res: express.Response, empresaIdPrestador: number | null) {
+  const cep = String(req.params.cep).replace(/\D/g, "");
+  if (cep.length !== 8) return res.status(400).json({ error: "CEP inválido — precisa ter 8 dígitos." });
+  try {
+    const r = await nfseConsultarCep(cep);
+    if (r.situacao === "encontrado") return res.json(r);
+    if (r.situacao === "indisponivel") return res.status(502).json({ error: `Não consegui consultar o CEP agora: ${r.motivo}`, situacao: "indisponivel" });
+    const escolhida = String(req.query.codigoMunicipio || "").replace(/\D/g, "");
+    const preferido = escolhida.length === 7 ? escolhida : empresaIdPrestador ? nfseMunicipioDoPrestador(empresaIdPrestador) : null;
+    res.status(404).json({ error: `O CEP ${nfseFmtCep(cep)} não existe na base dos Correios.`, situacao: "inexistente", cep, sugestoes: await nfseSugerirCeps(cep, preferido) });
+  } catch (e: any) {
+    res.status(502).json({ error: `Não consegui consultar o CEP: ${e.message}`, situacao: "indisponivel" });
+  }
+}
+// GET .../cep-busca?codigoMunicipio=&rua= — "não sei o CEP": os CEPs da cidade (geral / área rural) e,
+// com um trecho do nome da rua, os CEPs das ruas que batem.
+async function nfseCepBuscaRota(req: express.Request, res: express.Response) {
+  const codigo = String(req.query.codigoMunicipio || "").replace(/\D/g, "");
+  const rua = String(req.query.rua || "").trim().slice(0, 80);
+  if (codigo.length !== 7) return res.status(400).json({ error: "Escolha a cidade." });
+  if (rua && rua.length < 3) return res.status(400).json({ error: "Digite pelo menos 3 letras do nome da rua." });
+  try {
+    const { cidade, ceps, indisponivel } = await nfseCepsDaCidade(codigo);
+    if (!cidade) return res.status(404).json({ error: "Cidade não encontrada na tabela do IBGE." });
+    let ruas: NfseCepSugestao[] | null = null;
+    if (rua) {
+      let itens: any[];
+      try {
+        itens = await nfseViaCepBusca(cidade, rua);
+      } catch {
+        return res.status(502).json({ error: "Não consegui consultar os CEPs agora. Tente de novo em instantes." });
+      }
+      ruas = [];
+      for (const x of itens) {
+        const cep = String(x.cep).replace(/\D/g, "");
+        const logradouro = nfseTextoOuNull(x.logradouro);
+        if (cep.length !== 8 || !logradouro || ruas.some((r) => r.cep === cep)) continue; // sem rua = CEP geral, que já vai em "ceps"
+        const complemento = nfseTextoOuNull(x.complemento);
+        ruas.push({ cep, tipo: "rua", rotulo: logradouro + (complemento ? ` (${complemento})` : ""), logradouro, complemento, bairro: nfseTextoOuNull(x.bairro), cidade: cidade.nome, uf: cidade.uf, codigoMunicipio: cidade.codigo });
+      }
+    }
+    res.json({ cidade, ceps, ruas, indisponivel: !!indisponivel });
+  } catch (e: any) {
+    res.status(502).json({ error: `Não consegui consultar os CEPs: ${e.message}` });
+  }
+}
+// Antes de transmitir: confere o CEP do tomador. Devolve o problema (a nota não é enviada) ou null.
+// Sem cidade informada, passa a usar o município do próprio CEP no lugar do padrão do prestador: é o
+// que evita a recusa quando o tomador é de outra cidade e a consulta do CEP falhou na hora de digitar.
+interface NfseCepProblema {
+  tipo: "incompleto" | "inexistente" | "outra_cidade";
+  mensagem: string;
+  cep: string;
+  sugestoes: NfseCepSugestao[];
+  cidadeDoCep?: NfseMunicipio | null;
+}
+async function nfseConferirCepTomador(emissaoId: number, tomador: any, codigoMunicipioPrestador: string): Promise<NfseCepProblema | null> {
+  // O endereço só vai na nota com CEP, logradouro, número e bairro preenchidos (ver montarXmlDps).
+  if (!(tomador?.cep && tomador.logradouro && tomador.numero && tomador.bairro)) return null;
+  const cep = String(tomador.cep).replace(/\D/g, "");
+  if (cep.length !== 8) return { tipo: "incompleto", cep, sugestoes: [], mensagem: "O CEP do tomador precisa ter 8 dígitos. Corrija o CEP e emita de novo." };
+  const r = await nfseConsultarCep(cep);
+  if (r.situacao === "indisponivel") return null; // sem como conferir agora: segue como sempre
+  const informado = String(tomador.codigoMunicipio || "").replace(/\D/g, "");
+  if (r.situacao === "inexistente") {
+    return {
+      tipo: "inexistente",
+      cep,
+      sugestoes: await nfseSugerirCeps(cep, informado || codigoMunicipioPrestador),
+      mensagem: `O CEP ${nfseFmtCep(cep)} do tomador não existe na base dos Correios, e o Sistema Nacional recusa a nota com ele (erro E0240). Corrija o CEP e emita de novo.`,
+    };
+  }
+  if (!r.codigoMunicipio) return null;
+  if (!informado) {
+    tomador.codigoMunicipio = r.codigoMunicipio;
+    sqlite.prepare(`UPDATE nfse_emissoes SET tomador_codigo_municipio = ? WHERE id = ?`).run(r.codigoMunicipio, emissaoId);
+    return null;
+  }
+  if (informado === r.codigoMunicipio) return null;
+  const cidadeInformada = await nfseMunicipioPorCodigo(informado);
+  return {
+    tipo: "outra_cidade",
+    cep,
+    sugestoes: (await nfseCepsDaCidade(informado)).ceps,
+    cidadeDoCep: r.cidade && r.uf ? { codigo: r.codigoMunicipio, nome: r.cidade, uf: r.uf } : null,
+    mensagem: `O CEP ${nfseFmtCep(cep)} é de ${r.cidade} - ${r.uf}, mas a cidade informada para o tomador é ${cidadeInformada ? `${cidadeInformada.nome} - ${cidadeInformada.uf}` : `a de código ${informado}`}. O Sistema Nacional recusa a nota quando o CEP não é da cidade (erro E0240). Corrija o CEP ou a cidade e emita de novo.`,
+  };
 }
 // Lista completa de municípios de uma UF — usado pelo combobox de busca manual (o admin digita
 // pra filtrar, ver setupComboSelect no frontend).
@@ -22455,15 +22704,13 @@ app.get("/api/nfse/cnpj/:cnpj", blockCliente, requirePermissao("nfse", "visualiz
     res.status(502).json({ error: `Não consegui consultar o CNPJ: ${e.message}` });
   }
 });
-app.get("/api/nfse/cep/:cep", blockCliente, requirePermissao("nfse", "visualizar"), async (req, res) => {
-  const cep = String(req.params.cep).replace(/\D/g, "");
-  if (cep.length !== 8) return res.status(400).json({ error: "CEP inválido — precisa ter 8 dígitos." });
-  try {
-    res.json(await nfseResolverCep(cep));
-  } catch (e: any) {
-    res.status(502).json({ error: `Não consegui consultar o CEP: ${e.message}` });
-  }
+// empresaId (o prestador escolhido na tela) só serve pra sugerir o CEP da cidade dele quando o CEP
+// digitado não existe e nenhuma cidade foi escolhida.
+app.get("/api/nfse/cep/:cep", blockCliente, requirePermissao("nfse", "visualizar"), (req, res) => {
+  const empresaId = Number(req.query.empresaId) || 0;
+  return nfseCepRota(req, res, empresaId && podeAcessarEmpresa((req as any).user, empresaId) ? empresaId : null);
 });
+app.get("/api/nfse/cep-busca", blockCliente, requirePermissao("nfse", "visualizar"), (req, res) => nfseCepBuscaRota(req, res));
 // Código do município/inscrição municipal (agora só no cadastro da empresa) e Optante Simples
 // Nacional/regime/% tributos (agora na aba Configurações do cadastro, ver empresaSalvarDadosFiscaisNfse)
 // não são mais escritos por aqui — o upsert parcial preserva o que já estiver salvo nessas colunas.
@@ -23365,7 +23612,7 @@ function nfseInserirEmissao(user: any, empresaId: number, modelo: any, tomador: 
 // Transmite de verdade uma linha já existente (rascunho ou recém-criada) — assina e envia ao ADN,
 // atualizando a linha com o resultado. Usado tanto pela emissão direta quanto por "Emitir" a
 // partir de um rascunho salvo.
-async function nfseTransmitirEmissao(emissaoId: number, empresaId: number, modelo: any, tomador: any, servico: any, res: any, contexto: "escritorio" | "cliente" = "escritorio") {
+async function nfseTransmitirEmissao(emissaoId: number, empresaId: number, modelo: any, tomador: any, servico: any, res: any, contexto: "escritorio" | "cliente" = "escritorio", opcoes: { ignorarCep?: boolean } = {}) {
   // Falhas de validação (antes de tentar transmitir) também marcam a linha como 'erro' — assim ela
   // não fica presa em 'pendente' pra sempre e continua editável/reemitível como um rascunho normal.
   const falhaValidacao = (msg: string) => {
@@ -23388,6 +23635,16 @@ async function nfseTransmitirEmissao(emissaoId: number, empresaId: number, model
   if (config.opcao_simples_nacional && config.percentual_total_tributos_sn == null) {
     const caminho = contexto === "cliente" ? "em NFS-e › Configuração" : "em Empresas › Configurações";
     return falhaValidacao(`Preencha o "% total de tributos (Simples Nacional)" da empresa ${caminho} antes de emitir — obrigatório pra optante ME/EPP.`);
+  }
+  // CEP do tomador: o governo recusa (E0240) CEP que não existe ou que é de outra cidade. Confere antes
+  // de transmitir; "ignorarCep" é o "Emitir mesmo assim" da tela, pra quando as bases de CEP estiverem
+  // atrás da do governo.
+  if (!opcoes.ignorarCep) {
+    const problemaCep = await nfseConferirCepTomador(emissaoId, tomador, String(codigoMunicipioPrestador));
+    if (problemaCep) {
+      sqlite.prepare(`UPDATE nfse_emissoes SET status='erro', erro=? WHERE id=?`).run(problemaCep.mensagem, emissaoId);
+      return res.status(400).json({ error: problemaCep.mensagem, emissaoId, cepProblema: problemaCep });
+    }
   }
 
   let cert: nfse.CertificadoInfo, cnpjPrestador: string;
@@ -23465,7 +23722,7 @@ app.post("/api/nfse/emitir", blockCliente, requirePermissao("nfse", "postar"), a
   const v = nfseValidarEntrada(user, req.body);
   if ("erro" in v) return res.status(v.status || 400).json({ error: v.erro });
   const emissaoId = nfseInserirEmissao(user, v.empresaId, v.modelo, v.tomador, v.servico, "pendente");
-  await nfseTransmitirEmissao(emissaoId, v.empresaId, v.modelo, v.tomador, v.servico, res);
+  await nfseTransmitirEmissao(emissaoId, v.empresaId, v.modelo, v.tomador, v.servico, res, "escritorio", { ignorarCep: req.body?.ignorarCep === true });
 });
 // Rascunhos — salva os dados preenchidos sem transmitir ao governo. O usuário pode continuar
 // depois ("Emitir" a partir do rascunho) ou usar como base pra "Duplicar" outra emissão.
@@ -23531,7 +23788,7 @@ app.post("/api/nfse/rascunhos/:id/emitir", blockCliente, requirePermissao("nfse"
     codigoMunicipio: existente.tomador_codigo_municipio,
   };
   const servico = { descricao: existente.descricao_servico, valor: existente.valor_servico, competencia: existente.competencia };
-  await nfseTransmitirEmissao(existente.id, existente.empresa_id, modelo, tomador, servico, res);
+  await nfseTransmitirEmissao(existente.id, existente.empresa_id, modelo, tomador, servico, res, "escritorio", { ignorarCep: req.body?.ignorarCep === true });
 });
 app.delete("/api/nfse/emissoes/:id", blockCliente, requirePermissao("nfse", "editar"), (req, res) => {
   const user = (req as any).user;
@@ -24709,7 +24966,7 @@ app.post("/api/nfse/minha-empresa/emitir", requireCliente, requireModuloAtivo('n
   const v = nfseValidarEntrada(user, { ...req.body, empresaId: user.empresaId });
   if ("erro" in v) return res.status(v.status || 400).json({ error: v.erro });
   const emissaoId = nfseInserirEmissao(user, v.empresaId, v.modelo, v.tomador, v.servico, "pendente");
-  await nfseTransmitirEmissao(emissaoId, v.empresaId, v.modelo, v.tomador, v.servico, res, "cliente");
+  await nfseTransmitirEmissao(emissaoId, v.empresaId, v.modelo, v.tomador, v.servico, res, "cliente", { ignorarCep: req.body?.ignorarCep === true });
   nfseGerarRecebivelSeEmitida(emissaoId);
 });
 app.post("/api/nfse/minha-empresa/rascunhos", requireCliente, requireModuloAtivo('nfse'), (req, res) => {
@@ -24774,7 +25031,7 @@ app.post("/api/nfse/minha-empresa/rascunhos/:id/emitir", requireCliente, require
     codigoMunicipio: existente.tomador_codigo_municipio,
   };
   const servico = { descricao: existente.descricao_servico, valor: existente.valor_servico, competencia: existente.competencia };
-  await nfseTransmitirEmissao(existente.id, existente.empresa_id, modelo, tomador, servico, res, "cliente");
+  await nfseTransmitirEmissao(existente.id, existente.empresa_id, modelo, tomador, servico, res, "cliente", { ignorarCep: req.body?.ignorarCep === true });
   nfseGerarRecebivelSeEmitida(existente.id);
 });
 app.delete("/api/nfse/minha-empresa/emissoes/:id", requireCliente, requireModuloAtivo('nfse'), (req, res) => {
@@ -24885,15 +25142,8 @@ app.get("/api/nfse/minha-empresa/cnpj/:cnpj", requireCliente, requireModuloAtivo
     res.status(502).json({ error: `Não consegui consultar o CNPJ: ${e.message}` });
   }
 });
-app.get("/api/nfse/minha-empresa/cep/:cep", requireCliente, requireModuloAtivo('nfse'), async (req, res) => {
-  const cep = String(req.params.cep).replace(/\D/g, "");
-  if (cep.length !== 8) return res.status(400).json({ error: "CEP inválido — precisa ter 8 dígitos." });
-  try {
-    res.json(await nfseResolverCep(cep));
-  } catch (e: any) {
-    res.status(502).json({ error: `Não consegui consultar o CEP: ${e.message}` });
-  }
-});
+app.get("/api/nfse/minha-empresa/cep/:cep", requireCliente, requireModuloAtivo('nfse'), (req, res) => nfseCepRota(req, res, (req as any).user.empresaId));
+app.get("/api/nfse/minha-empresa/cep-busca", requireCliente, requireModuloAtivo('nfse'), (req, res) => nfseCepBuscaRota(req, res));
 
 // ---------- Financeiro do próprio negócio da empresa-cliente self-service (perfil Cliente) ----------
 // Contas (banco/caixa) — só organizam/indicam onde cada título foi pago ou recebido, sem nenhuma

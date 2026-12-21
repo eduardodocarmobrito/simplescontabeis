@@ -9402,18 +9402,7 @@ async function renderNfseEmitir(){
         <div class="field grow"><label>E-mail (opcional)</label><input id="nfseEmiEmailTomador" type="email"></div>
         <div class="field grow"><label>Telefone / WhatsApp (opcional)</label><input id="nfseEmiTelTomador" placeholder="DDD + número"></div>
       </div>
-      <div class="row">
-        <div class="field" style="width:130px;"><label>CEP</label><input id="nfseEmiCep"></div>
-        <div class="field grow"><label>Endereço</label><input id="nfseEmiEndereco"></div>
-        <div class="field" style="width:100px;"><label>Número</label><input id="nfseEmiNumero"></div>
-        <div class="field grow"><label>Complemento</label><input id="nfseEmiComplemento"></div>
-      </div>
-      <div class="row">
-        <div class="field grow"><label>Bairro</label><input id="nfseEmiBairro"></div>
-        <div class="field grow"><label>Cidade</label><input id="nfseEmiCidade"></div>
-        <div class="field" style="width:70px;"><label>UF</label><input id="nfseEmiUf" maxlength="2"></div>
-      </div>
-      <input type="hidden" id="nfseEmiCodMun">
+      ${nfseEnderecoTomadorHtml('nfseEmi')}
       <div style="margin:14px 0 8px; font-weight:600; font-size:13px; color:var(--ink-soft); border-top:1px solid var(--rule); padding-top:12px;">Serviço prestado</div>
       <div class="row">
         <div class="field" style="width:140px;"><label>Valor (R$)</label><input id="nfseEmiValor" inputmode="decimal" placeholder="0,00"></div>
@@ -9466,6 +9455,14 @@ async function renderNfseEmitir(){
   }
   ligarMascaraMoeda(document.getElementById('nfseEmiValor'));
   ligarMascaraCep(document.getElementById('nfseEmiCep'));
+  // CEP conferido na hora e cidade pela tabela do IBGE (ver nfseEnderecoTomador). Abrindo um rascunho, mostra
+  // a cidade salva e confere o CEP que veio.
+  const endTomador = nfseEnderecoTomador({
+    prefixo:'nfseEmi', apiBase:'/nfse',
+    empresaId: ()=>NFSE_EMITIR_EMPRESA_ID,
+    cidadePadrao: async ()=>(habilitadas.find(e=>e.id===NFSE_EMITIR_EMPRESA_ID)||{}).codigoMunicipio || null,
+  });
+  endTomador.carregar(prefill ? prefill.tomadorCodigoMunicipio : null);
   ligarTravaDocumento(document.getElementById('nfseEmiDocTomador'), 'ambos');
   document.getElementById('nfseEmiDocTomador').addEventListener('input', async e=>{
     const doc = e.target.value.replace(/[^0-9]/g,'').slice(0,14);
@@ -9482,39 +9479,12 @@ async function renderNfseEmitir(){
       document.getElementById('nfseEmiComplemento').value = r.complemento || '';
       document.getElementById('nfseEmiCep').value = fmtCep(r.cep);
       document.getElementById('nfseEmiBairro').value = r.bairro || '';
-      document.getElementById('nfseEmiCidade').value = r.municipio || '';
-      document.getElementById('nfseEmiUf').value = r.uf || '';
       status.textContent = 'Dados preenchidos a partir do CNPJ.';
-      if(r.municipio && r.uf){
-        try{
-          const m = await api('/nfse/municipio-ibge?cidade='+encodeURIComponent(r.municipio)+'&uf='+encodeURIComponent(r.uf));
-          document.getElementById('nfseEmiCodMun').value = m.codigoMunicipio;
-        }catch(errIbge){ /* segue sem o código IBGE do tomador — o servidor usa o do prestador como padrão */ }
-      }
+      // Cidade do cadastro da Receita; a conferência do CEP confirma (ou troca pela cidade do CEP).
+      await endTomador.definirCidade({ cidade:r.municipio, uf:r.uf });
+      endTomador.conferir();
     }catch(err){
       status.textContent = err.message;
-    }
-  });
-  // Preenchimento automático pelo CEP — funciona pra qualquer tomador (inclusive CPF, que não tem
-  // consulta pública de CNPJ pra puxar o endereço). Sem isso, faltando o código do município do
-  // tomador, o servidor cai no padrão do prestador — rejeição real da Receita quando o CEP digitado
-  // é de outra cidade (achado ao vivo).
-  document.getElementById('nfseEmiCep').addEventListener('input', async e=>{
-    const cep = e.target.value.replace(/[^0-9]/g,'').slice(0,8);
-    if(cep.length!==8) return;
-    e.target.value = fmtCep(cep);
-    const status = document.getElementById('nfseEmiCnpjStatus');
-    status.textContent = 'Consultando CEP…';
-    try{
-      const r = await api('/nfse/cep/'+cep);
-      if(r.logradouro && !document.getElementById('nfseEmiEndereco').value) document.getElementById('nfseEmiEndereco').value = r.logradouro;
-      if(r.bairro && !document.getElementById('nfseEmiBairro').value) document.getElementById('nfseEmiBairro').value = r.bairro;
-      document.getElementById('nfseEmiCidade').value = r.cidade || '';
-      document.getElementById('nfseEmiUf').value = r.uf || '';
-      document.getElementById('nfseEmiCodMun').value = r.codigoMunicipio || '';
-      status.textContent = r.codigoMunicipio ? 'Cidade preenchida a partir do CEP.' : 'CEP encontrado, mas não identifiquei o município — confira Cidade/UF na mão.';
-    }catch(err){
-      status.textContent = 'Não consegui consultar o CEP — confira Cidade/UF na mão.';
     }
   });
   function nfseLerFormulario(){
@@ -9557,18 +9527,30 @@ async function renderNfseEmitir(){
       }
     }catch(e){ toast(e.message,'err'); }
   });
-  document.getElementById('btnEmitirNfse').addEventListener('click', async ()=>{
+  // Uma emissão por vez: clique duplo não pode mandar a mesma nota duas vezes.
+  let emitindoNfse = false;
+  async function emitirNfse(ignorarCep){
+    if(emitindoNfse) return;
     const resultado = document.getElementById('nfseEmiResultado');
-    const body = nfseLerFormulario();
+    let body = nfseLerFormulario();
     if(!body.tomador.documento || !body.tomador.nome){ toast('Preencha o documento e o nome do tomador.','err'); return; }
     if(!travaDocumentoOk(document.getElementById('nfseEmiDocTomador'),'ambos','CPF/CNPJ do tomador')) return;
     if(!body.servico.descricao || !body.servico.valor || !body.servico.competencia){ toast('Preencha a descrição, o valor e a competência.','err'); return; }
-    resultado.innerHTML = `<div class="empty-state">Enviando ao Sistema Nacional NFS-e…</div>`;
+    emitindoNfse = true;
     try{
+      if(!ignorarCep){
+        // CEP que não existe (ou que é de outra cidade) é recusa certa do governo: para aqui e mostra como corrigir.
+        let problema = null;
+        try{ problema = await endTomador.conferirAntesDeEmitir(); }catch(errCep){ /* falha da conferência não trava a emissão */ }
+        if(problema){ nfseCepProblemaMostrar(resultado, problema, ()=>emitirNfse(true)); return; }
+        body = nfseLerFormulario(); // a conferência pode ter marcado a cidade do CEP
+      }
+      if(ignorarCep) body.ignorarCep = true;
+      resultado.innerHTML = `<div class="empty-state">Enviando ao Sistema Nacional NFS-e…</div>`;
       let r;
       if(NFSE_RASCUNHO_ID){
         await api('/nfse/rascunhos/'+NFSE_RASCUNHO_ID, { method:'PUT', body });
-        r = await api('/nfse/rascunhos/'+NFSE_RASCUNHO_ID+'/emitir', { method:'POST' });
+        r = await api('/nfse/rascunhos/'+NFSE_RASCUNHO_ID+'/emitir', { method:'POST', body:{ ignorarCep: !!ignorarCep } });
         NFSE_RASCUNHO_ID = null;
       }else{
         r = await api('/nfse/emitir', { method:'POST', body });
@@ -9586,10 +9568,20 @@ async function renderNfseEmitir(){
       nfseLimparFormularioEmissao('nfseEmi');
       document.getElementById('btnSalvarNfse').textContent = 'Salvar como rascunho';
     }catch(e){
+      if(e.data && e.data.cepProblema){
+        // O servidor conferiu o CEP de novo antes de transmitir e barrou: mesmo aviso, no campo e aqui.
+        endTomador.problemaDoServidor(e.data.cepProblema);
+        nfseCepProblemaMostrar(resultado, e.data.cepProblema.mensagem, ()=>emitirNfse(true));
+        return;
+      }
       resultado.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Rejeitada pelo Sistema Nacional NFS-e</span>${nfseErroHtml(e.message)}</div>`;
+      if(/E0240/.test(e.message)) endTomador.destacar();
       toast(nfseErroCurto(e.message),'err');
+    }finally{
+      emitindoNfse = false;
     }
-  });
+  }
+  document.getElementById('btnEmitirNfse').addEventListener('click', ()=>emitirNfse(false));
 }
 // Limpa só os campos do tomador/serviço depois de emitir com sucesso — mantém empresa e modelo
 // selecionados pra facilitar emitir a próxima nota em seguida (fluxo real observado: mesma empresa,
@@ -9601,6 +9593,7 @@ function nfseLimparFormularioEmissao(prefixo){
   });
   const status = document.getElementById(prefixo+'CnpjStatus');
   if(status) status.textContent = '';
+  if(NFSE_END_TOMADOR[prefixo]) NFSE_END_TOMADOR[prefixo].limpar(); // cidade escolhida e aviso do CEP
   const competencia = document.getElementById(prefixo+'Competencia');
   if(competencia) competencia.value = new Date().toISOString().slice(0,10);
 }
@@ -15706,18 +15699,7 @@ async function renderMinhaNfseEmitir(){
         <div class="field grow"><label>E-mail (opcional)</label><input id="mnfEmiEmailTomador" type="email"></div>
         <div class="field grow"><label>Telefone / WhatsApp (opcional)</label><input id="mnfEmiTelTomador" placeholder="DDD + número"></div>
       </div>
-      <div class="row">
-        <div class="field" style="width:130px;"><label>CEP</label><input id="mnfEmiCep"></div>
-        <div class="field grow"><label>Endereço</label><input id="mnfEmiEndereco"></div>
-        <div class="field" style="width:100px;"><label>Número</label><input id="mnfEmiNumero"></div>
-        <div class="field grow"><label>Complemento</label><input id="mnfEmiComplemento"></div>
-      </div>
-      <div class="row">
-        <div class="field grow"><label>Bairro</label><input id="mnfEmiBairro"></div>
-        <div class="field grow"><label>Cidade</label><input id="mnfEmiCidade"></div>
-        <div class="field" style="width:70px;"><label>UF</label><input id="mnfEmiUf" maxlength="2"></div>
-      </div>
-      <input type="hidden" id="mnfEmiCodMun">
+      ${nfseEnderecoTomadorHtml('mnfEmi')}
       <div style="margin:14px 0 8px; font-weight:600; font-size:13px; color:var(--ink-soft); border-top:1px solid var(--rule); padding-top:12px;">Serviço prestado</div>
       <div class="row">
         <div class="field" style="width:140px;"><label>Valor (R$)</label><input id="mnfEmiValor" inputmode="decimal" placeholder="0,00"></div>
@@ -15756,16 +15738,10 @@ async function renderMinhaNfseEmitir(){
       document.getElementById('mnfEmiEmailTomador').value = c.email || '';
       document.getElementById('mnfEmiTelTomador').value = c.telefone || '';
       document.getElementById('mnfEmiEndereco').value = c.endereco || '';
-      document.getElementById('mnfEmiCidade').value = c.cidade || '';
-      document.getElementById('mnfEmiUf').value = c.uf || '';
-      document.getElementById('mnfEmiCodMun').value = '';
-      if(c.cep){
-        const cepEl = document.getElementById('mnfEmiCep');
-        cepEl.value = fmtCep(c.cep);
-        // Dispara o mesmo fluxo de autopreenchimento do CEP (bairro/cidade/UF/código IBGE) já
-        // ligado abaixo — evita duplicar a consulta aqui.
-        cepEl.dispatchEvent(new Event('input'));
-      }
+      if(c.cep) document.getElementById('mnfEmiCep').value = fmtCep(c.cep);
+      // Cidade do cadastro do cliente; a conferência do CEP confirma (ou troca pela cidade do CEP) e
+      // completa bairro/endereço vazios.
+      endTomador.definirCidade({ cidade:c.cidade, uf:c.uf }).then(()=>endTomador.conferir());
   }
   if(clientesAtivos.length){
     setupComboSelect('mnfEmiClienteCombo', clientesAtivos.map(c=>({id:c.id, label:(c.codigo!=null?c.codigo+' - ':'')+c.nome})), (clienteId)=>{
@@ -15824,6 +15800,12 @@ async function renderMinhaNfseEmitir(){
   }
   ligarMascaraMoeda(document.getElementById('mnfEmiValor'));
   ligarMascaraCep(document.getElementById('mnfEmiCep'));
+  // CEP conferido na hora e cidade pela tabela do IBGE — igual à tela do escritório (ver nfseEnderecoTomador).
+  const endTomador = nfseEnderecoTomador({
+    prefixo:'mnfEmi', apiBase:'/nfse/minha-empresa',
+    cidadePadrao: async ()=>{ try{ return (await api('/nfse/minha-empresa')).codigoMunicipio || null; }catch(e){ return null; } },
+  });
+  endTomador.carregar(prefill ? prefill.tomadorCodigoMunicipio : null);
   ligarTravaDocumento(document.getElementById('mnfEmiDocTomador'), 'ambos');
   document.getElementById('mnfEmiDocTomador').addEventListener('input', async e=>{
     const doc = e.target.value.replace(/[^0-9]/g,'').slice(0,14);
@@ -15841,38 +15823,12 @@ async function renderMinhaNfseEmitir(){
       document.getElementById('mnfEmiComplemento').value = r.complemento || '';
       document.getElementById('mnfEmiCep').value = fmtCep(r.cep);
       document.getElementById('mnfEmiBairro').value = r.bairro || '';
-      document.getElementById('mnfEmiCidade').value = r.municipio || '';
-      document.getElementById('mnfEmiUf').value = r.uf || '';
       status.textContent = 'Dados preenchidos a partir do CNPJ.';
-      if(r.municipio && r.uf){
-        try{
-          const m = await api('/nfse/minha-empresa/municipio-ibge?cidade='+encodeURIComponent(r.municipio)+'&uf='+encodeURIComponent(r.uf));
-          document.getElementById('mnfEmiCodMun').value = m.codigoMunicipio;
-        }catch(errIbge){ /* segue sem o código IBGE do tomador */ }
-      }
+      // Cidade do cadastro da Receita; a conferência do CEP confirma (ou troca pela cidade do CEP).
+      await endTomador.definirCidade({ cidade:r.municipio, uf:r.uf });
+      endTomador.conferir();
     }catch(err){
       status.textContent = err.message;
-    }
-  });
-  // Preenchimento automático pelo CEP — funciona pra qualquer tomador (inclusive CPF, sem consulta
-  // pública de CNPJ). Sem isso, faltando o código do município do tomador, o servidor cai no padrão
-  // do prestador — rejeição real da Receita quando o CEP digitado é de outra cidade.
-  document.getElementById('mnfEmiCep').addEventListener('input', async e=>{
-    const cep = e.target.value.replace(/[^0-9]/g,'').slice(0,8);
-    if(cep.length!==8) return;
-    e.target.value = fmtCep(cep);
-    const status = document.getElementById('mnfEmiCnpjStatus');
-    status.textContent = 'Consultando CEP…';
-    try{
-      const r = await api('/nfse/minha-empresa/cep/'+cep);
-      if(r.logradouro && !document.getElementById('mnfEmiEndereco').value) document.getElementById('mnfEmiEndereco').value = r.logradouro;
-      if(r.bairro && !document.getElementById('mnfEmiBairro').value) document.getElementById('mnfEmiBairro').value = r.bairro;
-      document.getElementById('mnfEmiCidade').value = r.cidade || '';
-      document.getElementById('mnfEmiUf').value = r.uf || '';
-      document.getElementById('mnfEmiCodMun').value = r.codigoMunicipio || '';
-      status.textContent = r.codigoMunicipio ? 'Cidade preenchida a partir do CEP.' : 'CEP encontrado, mas não identifiquei o município — confira Cidade/UF na mão.';
-    }catch(err){
-      status.textContent = 'Não consegui consultar o CEP — confira Cidade/UF na mão.';
     }
   });
   function lerFormulario(){
@@ -15930,18 +15886,30 @@ async function renderMinhaNfseEmitir(){
       }
     }catch(e){ toast(e.message,'err'); }
   });
-  document.getElementById('btnEmitirMinhaNfse').addEventListener('click', async ()=>{
+  // Uma emissão por vez: clique duplo não pode mandar a mesma nota duas vezes.
+  let emitindoNfse = false;
+  async function emitirNfse(ignorarCep){
+    if(emitindoNfse) return;
     const resultado = document.getElementById('mnfEmiResultado');
-    const body = lerFormulario();
+    let body = lerFormulario();
     if(!body.tomador.documento || !body.tomador.nome){ toast('Preencha o documento e o nome do tomador.','err'); return; }
     if(!travaDocumentoOk(document.getElementById('mnfEmiDocTomador'),'ambos','CPF/CNPJ do tomador')) return;
     if(!body.servico.descricao || !body.servico.valor || !body.servico.competencia){ toast('Preencha a descrição, o valor e a competência.','err'); return; }
-    resultado.innerHTML = `<div class="empty-state">Enviando ao Sistema Nacional NFS-e…</div>`;
+    emitindoNfse = true;
     try{
+      if(!ignorarCep){
+        // CEP que não existe (ou que é de outra cidade) é recusa certa do governo: para aqui e mostra como corrigir.
+        let problema = null;
+        try{ problema = await endTomador.conferirAntesDeEmitir(); }catch(errCep){ /* falha da conferência não trava a emissão */ }
+        if(problema){ nfseCepProblemaMostrar(resultado, problema, ()=>emitirNfse(true)); return; }
+        body = lerFormulario(); // a conferência pode ter marcado a cidade do CEP
+      }
+      if(ignorarCep) body.ignorarCep = true;
+      resultado.innerHTML = `<div class="empty-state">Enviando ao Sistema Nacional NFS-e…</div>`;
       let r;
       if(NFSE_RASCUNHO_ID){
         await api('/nfse/minha-empresa/rascunhos/'+NFSE_RASCUNHO_ID, { method:'PUT', body });
-        r = await api('/nfse/minha-empresa/rascunhos/'+NFSE_RASCUNHO_ID+'/emitir', { method:'POST' });
+        r = await api('/nfse/minha-empresa/rascunhos/'+NFSE_RASCUNHO_ID+'/emitir', { method:'POST', body:{ ignorarCep: !!ignorarCep } });
         NFSE_RASCUNHO_ID = null;
       }else{
         r = await api('/nfse/minha-empresa/emitir', { method:'POST', body });
@@ -15956,10 +15924,20 @@ async function renderMinhaNfseEmitir(){
       nfseLimparFormularioEmissao('mnfEmi');
       document.getElementById('btnSalvarMinhaNfse').textContent = 'Salvar como rascunho';
     }catch(e){
+      if(e.data && e.data.cepProblema){
+        // O servidor conferiu o CEP de novo antes de transmitir e barrou: mesmo aviso, no campo e aqui.
+        endTomador.problemaDoServidor(e.data.cepProblema);
+        nfseCepProblemaMostrar(resultado, e.data.cepProblema.mensagem, ()=>emitirNfse(true));
+        return;
+      }
       resultado.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Rejeitada pelo Sistema Nacional NFS-e</span>${nfseErroHtml(e.message)}</div>`;
+      if(/E0240/.test(e.message)) endTomador.destacar();
       toast(nfseErroCurto(e.message),'err');
+    }finally{
+      emitindoNfse = false;
     }
-  });
+  }
+  document.getElementById('btnEmitirMinhaNfse').addEventListener('click', ()=>emitirNfse(false));
 }
 let MINHA_NFSE_SELECIONADAS = new Set();
 let MINHA_NFSE_NOTAS_FILTRO = { dataDe:'', dataAte:'', status:'emitida' };
@@ -25565,11 +25543,338 @@ function obrEcacErroAmigavel(m){
   if(/timeout|ECONN|fetch failed|50\d|indispon/i.test(m)) return { titulo:'Receita fora do ar / instável', texto:'Falha temporária na comunicação com a Receita. Tente consultar de novo mais tarde.' };
   return { titulo:'Erro na consulta', texto:'Veja a mensagem da Receita abaixo.' };
 }
+// ===================== NFS-e › Emitir: CEP e cidade do tomador =====================
+// O governo recusa a nota (erro E0240) quando o CEP do tomador não existe nos Correios ou é de outra cidade.
+// Por isso o CEP é conferido assim que digitado: se não existe, a tela avisa e oferece o CEP certo (o geral da
+// cidade pequena ou o de área rural), e "Buscar CEP" procura pela cidade ou pela rua. A cidade é escolhida na
+// tabela do IBGE: é o código dela que vai na nota (antes o campo era texto livre e não entrava no envio).
+// Igual para o escritório (prefixo nfseEmi, api /nfse) e para o cliente (prefixo mnfEmi, api /nfse/minha-empresa).
+const NFSE_END_TOMADOR = {}; // por prefixo: o controle do formulário aberto (usado ao limpar depois de emitir)
+const NFSE_CEPS_CIDADE = {}; // por api + município: CEP geral / de área rural (resposta de /cep-busca)
+function nfseEnderecoTomadorHtml(p){
+  return `
+      <div class="row">
+        <div class="field" style="width:130px;"><label>CEP</label><input id="${p}Cep" inputmode="numeric" autocomplete="off"></div>
+        <div class="field grow"><label>Endereço</label><input id="${p}Endereco"></div>
+        <div class="field" style="width:100px;"><label>Número</label><input id="${p}Numero"></div>
+        <div class="field grow"><label>Complemento</label><input id="${p}Complemento"></div>
+      </div>
+      <div id="${p}CepStatus" style="font-size:11.5px; line-height:1.5; margin:-6px 0 10px;"></div>
+      <div class="row">
+        <div class="field grow"><label>Bairro</label><input id="${p}Bairro"></div>
+        <div class="field grow"><label>Cidade</label>${comboSelectHtml(p+'CidadeCombo','Digite a cidade…')}</div>
+      </div>
+      <input type="hidden" id="${p}Cidade"><input type="hidden" id="${p}Uf"><input type="hidden" id="${p}CodMun">`;
+}
+async function nfseCepsDaCidade(apiBase, codigo){
+  const k = apiBase+'|'+codigo;
+  if(NFSE_CEPS_CIDADE[k]) return NFSE_CEPS_CIDADE[k];
+  const r = await api(apiBase+'/cep-busca?codigoMunicipio='+encodeURIComponent(codigo));
+  if(!r.indisponivel) NFSE_CEPS_CIDADE[k] = r; // serviço fora do ar: não guarda, tenta de novo na próxima
+  return r;
+}
+function nfseCepSugestoesHtml(lista){
+  return (lista||[]).map((s,i)=>`<button type="button" class="btn small" data-cep-sug="${i}" title="Usar este CEP">${esc(fmtCep(s.cep))} · ${esc(s.rotulo)}</button>`).join(' ');
+}
+// cfg: { prefixo, apiBase, empresaId(): id do prestador escolhido (só o escritório), cidadePadrao(): código do
+// município do prestador, pra abrir a busca de CEP já na cidade dele }.
+function nfseEnderecoTomador(cfg){
+  const { prefixo, apiBase } = cfg;
+  const el = suf => document.getElementById(prefixo+suf);
+  const cepEl = el('Cep'), statusEl = el('CepStatus'), combo = el('CidadeCombo');
+  const apiCidades = apiBase+'/municipios-ibge-todos';
+  const so8 = () => cepEl.value.replace(/[^0-9]/g,'').slice(0,8);
+  const cinza = t => `<span style="color:var(--ink-soft);">${t}</span>`;
+  let cidade = null;    // { id, cidade, uf, label } do campo Cidade
+  let consulta = null;  // última conferência do CEP: { cep, situacao:'encontrado'|'inexistente'|'indisponivel', ... }
+  let sugestoes = [];   // CEPs oferecidos no aviso
+  let pendente = null, cepPendente = '', vez = 0;
+
+  function aplicarCidade(c){ // estado + campos escondidos lidos pelo formulário
+    cidade = c;
+    el('Cidade').value = c ? c.cidade : '';
+    el('Uf').value = c ? c.uf : '';
+    el('CodMun').value = c ? c.id : '';
+  }
+  function mostrarCidade(c){
+    combo.querySelector('.combo-input').value = c ? c.label : '';
+    combo.querySelector('.combo-value').value = c ? c.id : '';
+    aplicarCidade(c);
+  }
+  // O retorno espera a lista de cidades carregar; a função passada só roda quando o USUÁRIO troca a cidade.
+  const esperarCidades = setupCidadeIbge(prefixo+'CidadeCombo', apiCidades, it=>{
+    aplicarCidade(it ? { id:String(it.id), cidade:it.cidade, uf:it.uf, label:it.label } : null);
+    aoTrocarCidade();
+  });
+  // Marca a cidade pelo código do IBGE ou, sem ele, pelo nome + UF (cadastro, CNPJ). Não achou = limpa.
+  async function definirCidade(obj){
+    await esperarCidades();
+    obj = obj || {};
+    const itens = ibgeCidadesCache[apiCidades];
+    const codigo = String(obj.codigo||'').replace(/[^0-9]/g,'');
+    if(Array.isArray(itens)){
+      let achado = codigo ? itens.find(it=>String(it.id)===codigo) : null;
+      if(!achado && obj.cidade){
+        const nome = normalizaTxt(obj.cidade).trim(), uf = String(obj.uf||'').toUpperCase();
+        achado = itens.find(it=>normalizaTxt(it.label).trim()===nome && (!uf || it.uf===uf));
+      }
+      mostrarCidade(achado ? { id:String(achado.id), cidade:achado.label, uf:achado.uf, label:achado.label+' - '+achado.uf } : null);
+    } else if(codigo){
+      // Lista do IBGE fora do ar: vale o código que veio (do CEP ou do rascunho), mesmo sem a lista pra conferir.
+      mostrarCidade({ id:codigo, cidade:obj.cidade||'', uf:obj.uf||'', label: obj.cidade ? obj.cidade+(obj.uf?' - '+obj.uf:'') : '' });
+    } else mostrarCidade(null);
+    return cidade;
+  }
+  const outraCidade = () => !!(consulta && consulta.situacao==='encontrado' && consulta.codigoMunicipio && cidade && cidade.id!==consulta.codigoMunicipio);
+  const linkBuscar = txt => `<a href="#" data-cep-buscar>${txt}</a>`;
+  function desenhar(){
+    const cep = so8();
+    cepEl.style.borderColor = '';
+    cepEl.title = '';
+    let html;
+    if(cep.length!==8) html = cinza('Não sabe o CEP?')+' '+linkBuscar('Buscar pela cidade ou pela rua');
+    else if(!consulta || consulta.cep!==cep) html = cinza('Consultando CEP…');
+    else if(consulta.situacao==='inexistente'){
+      cepEl.style.borderColor = 'var(--debit)';
+      cepEl.title = 'Este CEP não existe nos Correios';
+      html = `<span style="color:var(--debit);"><b>⚠ O CEP ${esc(fmtCep(cep))} não existe nos Correios.</b> O governo recusa a nota com ele (erro E0240).</span>`
+        + `<div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">`
+        + (sugestoes.length ? cinza('Use um destes:')+' '+nfseCepSugestoesHtml(sugestoes)+' '+cinza('ou')+' '+linkBuscar('buscar pela rua')
+            : cinza(cidade ? 'Não achei um CEP geral nem de área rural para '+esc(cidade.label)+'.' : 'Escolha a cidade no campo Cidade para ver o CEP dela, ou')+' '+linkBuscar(cidade ? 'Buscar pela rua' : 'busque pela cidade ou pela rua'))
+        + `</div>`;
+    }
+    else if(consulta.situacao==='indisponivel'){
+      html = cidade ? cinza('Não consegui conferir o CEP agora (serviço de CEP fora do ar). A nota sai com a cidade escolhida: '+esc(cidade.label)+'.')
+        : `<span style="color:var(--amber);">Não consegui consultar o CEP agora (serviço de CEP fora do ar).</span> `+cinza('Escolha a cidade no campo Cidade: a nota sai com ela.');
+    }
+    else{
+      const doCep = consulta.cidade ? consulta.cidade+(consulta.uf?' - '+consulta.uf:'') : '';
+      if(outraCidade()){
+        cepEl.style.borderColor = 'var(--debit)';
+        cepEl.title = 'Este CEP é de outra cidade';
+        html = `<span style="color:var(--debit);"><b>⚠ O CEP ${esc(fmtCep(cep))} é de ${esc(doCep)}, mas a cidade escolhida é ${esc(cidade.label)}.</b> O governo recusa a nota quando o CEP não é da cidade (erro E0240).</span>`
+          + `<div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">`
+          + `<button type="button" class="btn small" data-cep-cidade-do-cep>Trocar a cidade para ${esc(doCep)}</button>`
+          + (sugestoes.length ? ' '+cinza('ou usar um CEP de '+esc(cidade.label)+':')+' '+nfseCepSugestoesHtml(sugestoes) : '')
+          + ' '+linkBuscar('Buscar outro CEP')+`</div>`;
+      }
+      else if(!consulta.codigoMunicipio) html = `<span style="color:var(--amber);">CEP encontrado${doCep?' ('+esc(doCep)+')':''}, mas não identifiquei o município.</span> `+cinza('Escolha a cidade no campo Cidade.');
+      else html = cinza('✓ CEP de '+esc(doCep)+'.')+' '+linkBuscar('Buscar outro CEP');
+    }
+    statusEl.innerHTML = html;
+  }
+  // Confere o CEP digitado. Achou: completa endereço/bairro vazios e marca a cidade do CEP.
+  function conferir(){
+    const cep = so8();
+    if(cep.length!==8){ vez++; consulta = null; sugestoes = []; pendente = null; cepPendente = ''; desenhar(); return Promise.resolve(); }
+    if(pendente && cepPendente===cep) return pendente;
+    if(consulta && consulta.cep===cep && consulta.situacao!=='indisponivel'){ desenhar(); return Promise.resolve(); }
+    const minha = ++vez;
+    consulta = null; sugestoes = []; cepPendente = cep;
+    desenhar();
+    const qs = [];
+    if(cidade) qs.push('codigoMunicipio='+encodeURIComponent(cidade.id));
+    const emp = cfg.empresaId ? cfg.empresaId() : null;
+    if(emp) qs.push('empresaId='+encodeURIComponent(emp));
+    const p = (async ()=>{
+      let r;
+      try{
+        r = { ...(await api(apiBase+'/cep/'+cep+(qs.length?'?'+qs.join('&'):''))), situacao:'encontrado', cep };
+      }catch(err){
+        const d = err.data || {};
+        r = d.situacao==='inexistente' ? { situacao:'inexistente', cep, sugestoes:d.sugestoes||[] } : { situacao:'indisponivel', cep };
+      }
+      if(minha!==vez) return; // o CEP mudou enquanto consultava
+      pendente = null; cepPendente = '';
+      if(r.situacao==='encontrado'){
+        if(r.logradouro && !el('Endereco').value.trim()) el('Endereco').value = r.logradouro;
+        if(r.bairro && !el('Bairro').value.trim()) el('Bairro').value = r.bairro;
+        if(r.codigoMunicipio) await definirCidade({ codigo:r.codigoMunicipio, cidade:r.cidade, uf:r.uf });
+        if(minha!==vez) return;
+      }
+      consulta = r;
+      sugestoes = r.situacao==='inexistente' ? r.sugestoes : [];
+      desenhar();
+    })();
+    pendente = p;
+    return p;
+  }
+  // O usuário trocou a cidade: se o CEP não existe ou é de outra cidade, oferece os CEPs da cidade escolhida.
+  async function aoTrocarCidade(){
+    desenhar();
+    const cep = so8();
+    if(!cidade || cep.length!==8 || !consulta || consulta.cep!==cep) return;
+    if(!(consulta.situacao==='inexistente' || outraCidade())) return;
+    const escolhida = cidade.id;
+    try{
+      const r = await nfseCepsDaCidade(apiBase, escolhida);
+      if(!cidade || cidade.id!==escolhida || so8()!==cep) return; // mudou de novo enquanto buscava
+      sugestoes = (r.ceps||[]).filter(s=>s.cep!==cep);
+      desenhar();
+    }catch(e){ /* sem sugestão: o aviso e a busca de CEP continuam na tela */ }
+  }
+  // Aplica um CEP escolhido (sugestão ou busca): já se sabe de que cidade é, não precisa consultar de novo.
+  async function usarCep(s){
+    if(!s) return;
+    const cep = String(s.cep).replace(/[^0-9]/g,'');
+    vez++; pendente = null; cepPendente = '';
+    cepEl.value = fmtCep(cep);
+    if(s.logradouro && !el('Endereco').value.trim()) el('Endereco').value = s.logradouro;
+    if(s.bairro && !el('Bairro').value.trim()) el('Bairro').value = s.bairro;
+    consulta = { situacao:'encontrado', cep, logradouro:s.logradouro||null, bairro:s.bairro||null, cidade:s.cidade, uf:s.uf, codigoMunicipio:s.codigoMunicipio };
+    sugestoes = [];
+    await definirCidade({ codigo:s.codigoMunicipio, cidade:s.cidade, uf:s.uf });
+    desenhar();
+    toast('CEP '+fmtCep(cep)+' aplicado.','ok');
+  }
+  function destacar(){
+    cepEl.style.borderColor = 'var(--debit)';
+    cepEl.scrollIntoView({ block:'nearest' });
+    cepEl.focus();
+  }
+  async function abrirBusca(){
+    let inicial = cidade;
+    if(!inicial && consulta && consulta.situacao==='encontrado' && consulta.codigoMunicipio) inicial = { id:consulta.codigoMunicipio };
+    if(!inicial && cfg.cidadePadrao){ try{ const cod = await cfg.cidadePadrao(); if(cod) inicial = { id:String(cod) }; }catch(e){} }
+    nfseBuscarCepModal({ apiBase, cidade:inicial, aoEscolher:usarCep });
+  }
+  statusEl.addEventListener('click', e=>{
+    if(e.target.closest('[data-cep-buscar]')){ e.preventDefault(); abrirBusca(); return; }
+    const sug = e.target.closest('[data-cep-sug]');
+    if(sug){ usarCep(sugestoes[Number(sug.dataset.cepSug)]); return; }
+    if(e.target.closest('[data-cep-cidade-do-cep]') && consulta && consulta.situacao==='encontrado'){
+      definirCidade({ codigo:consulta.codigoMunicipio, cidade:consulta.cidade, uf:consulta.uf }).then(()=>{ sugestoes = []; desenhar(); });
+    }
+  });
+  cepEl.addEventListener('input', ()=>{
+    const cep = so8();
+    if(cep.length===8) cepEl.value = fmtCep(cep);
+    conferir();
+  });
+  const controle = {
+    definirCidade, conferir, destacar,
+    // Abrindo um rascunho / duplicando: mostra a cidade salva e confere o CEP que veio.
+    async carregar(codigoMunicipio){
+      if(codigoMunicipio) await definirCidade({ codigo:codigoMunicipio });
+      const d = so8();
+      if(d.length===8) cepEl.value = fmtCep(d);
+      await conferir();
+    },
+    limpar(){ vez++; consulta = null; sugestoes = []; pendente = null; cepPendente = ''; mostrarCidade(null); desenhar(); },
+    // Antes de emitir: devolve o texto do problema (a nota não é enviada) ou null pra seguir.
+    async conferirAntesDeEmitir(){
+      // O endereço só vai na nota com CEP, endereço, número e bairro preenchidos: sem isso não há o que conferir.
+      if(!(cepEl.value.trim() && el('Endereco').value.trim() && el('Numero').value.trim() && el('Bairro').value.trim())) return null;
+      const cep = so8();
+      if(cep.length!==8){ destacar(); return 'O CEP do tomador precisa ter 8 dígitos.'; }
+      await conferir();
+      if(!consulta || consulta.cep!==cep) return null;
+      if(consulta.situacao==='inexistente'){ destacar(); return `O CEP ${fmtCep(cep)} não existe nos Correios. O governo recusa a nota com ele (erro E0240).`; }
+      if(consulta.situacao==='encontrado' && consulta.codigoMunicipio){
+        if(!cidade) await definirCidade({ codigo:consulta.codigoMunicipio, cidade:consulta.cidade, uf:consulta.uf });
+        else if(outraCidade()){ destacar(); return `O CEP ${fmtCep(cep)} é de ${consulta.cidade} - ${consulta.uf}, mas a cidade escolhida é ${cidade.label}. O governo recusa a nota quando o CEP não é da cidade (erro E0240).`; }
+      }
+      return null;
+    },
+    // O servidor conferiu de novo na hora de emitir e achou o problema: mostra o mesmo aviso no campo.
+    problemaDoServidor(p){
+      const cep = so8();
+      if(p && p.tipo==='inexistente'){ vez++; consulta = { situacao:'inexistente', cep }; sugestoes = p.sugestoes||[]; }
+      else if(p && p.tipo==='outra_cidade' && p.cidadeDoCep){ vez++; consulta = { situacao:'encontrado', cep, cidade:p.cidadeDoCep.nome, uf:p.cidadeDoCep.uf, codigoMunicipio:p.cidadeDoCep.codigo }; sugestoes = p.sugestoes||[]; }
+      desenhar();
+      destacar();
+    },
+  };
+  NFSE_END_TOMADOR[prefixo] = controle;
+  desenhar();
+  return controle;
+}
+// "Não sei o CEP": escolhe a cidade e mostra o CEP dela (geral ou de área rural); com um pedaço do nome da rua,
+// lista os CEPs das ruas que batem. Clicar em "Usar" devolve o CEP escolhido.
+function nfseBuscarCepModal({ apiBase, cidade, aoEscolher }){
+  openModal(`
+    <h3>Buscar CEP</h3>
+    <div style="font-size:12.5px; color:var(--ink-soft); margin:-4px 0 12px;">Escolha a cidade para ver o CEP dela. Para o CEP de uma rua, digite um pedaço do nome (sem "Rua" ou "Avenida").</div>
+    <div class="row" style="gap:12px; align-items:flex-end;">
+      <div class="field" style="flex:1; min-width:200px;"><label>Cidade</label>${comboSelectHtml('cepBuscaCidade','Digite a cidade…')}</div>
+      <div class="field" style="flex:1; min-width:160px;"><label>Rua (opcional)</label><input id="cepBuscaRua" placeholder="Ex.: Brasil" autocomplete="off"></div>
+      <button type="button" class="btn primary" id="cepBuscaBtn" style="margin-bottom:14px;">Buscar</button>
+    </div>
+    <div id="cepBuscaRes" style="min-height:70px;"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Fechar</button></div>
+  `, '700px');
+  const res = document.getElementById('cepBuscaRes');
+  const ruaEl = document.getElementById('cepBuscaRua');
+  const aviso = t => `<div style="text-align:center; padding:18px 10px; color:var(--ink-soft); font-size:13px;">${t}</div>`;
+  let atual = null, lista = [], vez = 0;
+  function desenhar(r, rua){
+    lista = [];
+    const nome = r.cidade ? r.cidade.nome+' - '+r.cidade.uf : atual.label;
+    const linha = (s, titulo, detalhe)=>{
+      lista.push(s);
+      return `<tr><td style="white-space:nowrap;"><b>${esc(fmtCep(s.cep))}</b></td><td>${esc(titulo)}${detalhe?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(detalhe)}</div>`:''}</td><td style="text-align:right;"><button type="button" class="btn small primary" data-cep-usar="${lista.length-1}">Usar</button></td></tr>`;
+    };
+    const tabela = linhas => `<div style="max-height:300px; overflow:auto; border:1px solid var(--rule); border-radius:8px; margin-bottom:10px;"><table class="data-table" style="width:100%; font-size:13px;"><tbody>${linhas}</tbody></table></div>`;
+    const titulo = t => `<div style="font-weight:600; font-size:12.5px; color:var(--ink-soft); margin:2px 0 6px;">${t}</div>`;
+    const ceps = r.ceps || [], temGeral = ceps.some(s=>s.tipo==='geral');
+    let html = '';
+    if(ceps.length) html += titulo('CEP da cidade') + tabela(ceps.map(s=>linha(s, s.rotulo, s.tipo==='geral' ? 'Vale para qualquer endereço da cidade.' : 'Para fazenda, sítio, estrada e endereço fora da área urbana.')).join(''));
+    if(rua){
+      const ruas = r.ruas || [];
+      html += ruas.length
+        ? titulo('Ruas com "'+esc(rua)+'" em '+esc(nome)) + tabela(ruas.map(s=>linha(s, s.rotulo, s.bairro)).join('')) + (ruas.length>=50 ? `<div style="font-size:11.5px; color:var(--ink-soft);">Mostrando as 50 primeiras. Digite mais do nome para afinar.</div>` : '')
+        : aviso('Nenhuma rua com "'+esc(rua)+'" em '+esc(nome)+'. '+(temGeral ? 'Esta cidade tem um CEP só: use o CEP geral acima.' : 'Tente só uma palavra do nome.'));
+    } else if(!ceps.length){
+      html += aviso(r.indisponivel ? 'Não consegui consultar os CEPs agora. Tente de novo em instantes.' : 'Não achei um CEP geral nem de área rural para '+esc(nome)+'. Digite a rua para buscar.');
+    }
+    res.innerHTML = html;
+  }
+  async function buscar(){
+    const rua = ruaEl.value.trim();
+    ruaEl.style.borderColor = '';
+    if(!atual){ res.innerHTML = aviso('Escolha a cidade.'); return; }
+    if(rua && rua.length<3){ ruaEl.style.borderColor = 'var(--debit)'; ruaEl.focus(); toast('Digite pelo menos 3 letras do nome da rua.','err'); return; }
+    const minha = ++vez;
+    res.innerHTML = aviso('Buscando…');
+    try{
+      const r = rua ? await api(apiBase+'/cep-busca?codigoMunicipio='+encodeURIComponent(atual.id)+'&rua='+encodeURIComponent(rua)) : await nfseCepsDaCidade(apiBase, atual.id);
+      if(minha===vez) desenhar(r, rua);
+    }catch(e){ if(minha===vez) res.innerHTML = aviso(esc(e.message)); }
+  }
+  const selecionar = setupCidadeIbge('cepBuscaCidade', apiBase+'/municipios-ibge-todos', it=>{ atual = it || null; buscar(); });
+  res.innerHTML = aviso(cidade ? 'Buscando…' : 'Escolha a cidade.');
+  if(cidade) selecionar({ codigo:cidade.id });
+  else document.querySelector('#cepBuscaCidade .combo-input').focus();
+  res.addEventListener('click', e=>{
+    const b = e.target.closest('[data-cep-usar]');
+    if(!b) return;
+    const s = lista[Number(b.dataset.cepUsar)];
+    closeModal();
+    aoEscolher(s);
+  });
+  document.getElementById('cepBuscaBtn').addEventListener('click', buscar);
+  ruaEl.addEventListener('input', ()=>{ ruaEl.style.borderColor = ''; });
+  ruaEl.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); buscar(); } });
+}
+// Nota barrada antes do envio por causa do CEP: diz o que corrigir e deixa insistir ("Emitir mesmo assim"),
+// pra quando as bases de CEP estiverem atrás da do governo.
+function nfseCepProblemaMostrar(resultadoEl, texto, aoInsistir){
+  resultadoEl.innerHTML = `<div class="slot-locked" style="background:var(--paper); border-color:var(--debit);"><span class="fname">Nota não enviada: confira o CEP do tomador</span><div style="margin:4px 0;">${esc(texto)}</div><div style="font-size:11.5px; color:var(--ink-soft);">Corrija no campo CEP (as opções aparecem logo abaixo dele) e clique em Emitir NFS-e de novo.</div><div style="margin-top:8px;"><button type="button" class="btn small" data-cep-insistir>Emitir mesmo assim</button></div></div>`;
+  resultadoEl.querySelector('[data-cep-insistir]').addEventListener('click', aoInsistir);
+  toast('Confira o CEP do tomador antes de emitir.','err');
+}
+// Mensagens do servidor quando ele mesmo barra a nota por causa do CEP do tomador (nfseConferirCepTomador).
+const NFSE_MSG_CEP_BARRADO = /CEP( [0-9.\-]+)? do tomador (não existe na base dos Correios|precisa ter 8 dígitos)|mas a cidade informada para o tomador é/;
 // Traduz o erro cru de emissão de NFS-e (Sistema Nacional NFS-e / certificado / rede) numa explicação +
 // solução pro usuário leigo — mesmo padrão/estilo de obrEcacErroAmigavel, acima. Nunca esconde a
 // mensagem original: quem chama sempre mostra o `texto` junto com a mensagem crua, não no lugar dela.
 function nfseErroAmigavel(m){
   m = String(m||'');
+  // Nota barrada pelo próprio sistema antes do envio (CEP do tomador): a mensagem já diz o que fazer.
+  if(NFSE_MSG_CEP_BARRADO.test(m))
+    return { titulo: /mas a cidade informada/.test(m) ? 'CEP do tomador é de outra cidade' : /8 dígitos/.test(m) ? 'CEP do tomador incompleto' : 'CEP do tomador não existe', texto: m };
+  if(/E0240/.test(m))
+    return { titulo:'CEP do tomador recusado pelo governo', texto:'O CEP não existe nos Correios ou é de outra cidade. Corrija o CEP do tomador e emita de novo. Em fazenda ou zona rural, use o CEP de área rural da cidade; em cidade pequena, o CEP geral. O link "Buscar CEP", abaixo do campo CEP, mostra os dois.' };
   if(/IM do prestador n[aã]o deve ser informado|inscri[cç][aã]o municipal.*n[aã]o deve/i.test(m))
     return { titulo:'Inscrição Municipal não deve ser enviada', texto:'Esse município não aceita Inscrição Municipal pra esse tipo de prestador. Vá em NFS-e › Configuração e APAGUE o campo "Inscrição Municipal" (deixe em branco) — depois tente emitir de novo.' };
   if(/E0712|pTotTribSN/i.test(m))
@@ -25596,7 +25901,9 @@ function nfseErroAmigavel(m){
 }
 function nfseErroHtml(m){
   const a = nfseErroAmigavel(m);
-  return `<span class="tag warn">⚠ ${esc(a.titulo)}</span><div style="margin:4px 0;">${esc(a.texto)}</div>${/certificado digital desta empresa venceu/i.test(String(m||''))?'':`<span class="mut" style="font-size:11.5px;">Mensagem oficial: ${esc(nfseErroResumo(m))}</span>`}`;
+  // Aviso do próprio sistema (certificado vencido, CEP barrado antes do envio) não tem "mensagem oficial".
+  const local = /certificado digital desta empresa venceu/i.test(String(m||'')) || NFSE_MSG_CEP_BARRADO.test(String(m||''));
+  return `<span class="tag warn">⚠ ${esc(a.titulo)}</span><div style="margin:4px 0;">${esc(a.texto)}</div>${local?'':`<span class="mut" style="font-size:11.5px;">Mensagem oficial: ${esc(nfseErroResumo(m))}</span>`}`;
 }
 // Quando o governo devolve uma página HTML inteira (ex.: "403 - Forbidden"), mostra só o título dela.
 function nfseErroResumo(m){
