@@ -19439,11 +19439,17 @@ async function pgAprovacaoModal(aoMudar){
     </div>`, 640);
   document.getElementById('pgAprFechar').addEventListener('click', ()=>closeModal());
   const elAtivo = document.getElementById('pgAprAtivo'), elTel = document.getElementById('pgAprTel');
-  const btnSalvar = document.getElementById('pgAprSalvar'), btnCancel = document.getElementById('pgAprCancel');
+  const btnSalvar = document.getElementById('pgAprSalvar'), btnCancel = document.getElementById('pgAprCancel'), btnTeste = document.getElementById('pgAprTeste');
   const salvo = { ativo:!!c.ativo, tel:formatarTelefoneBR(c.telefone||'') };
   const estado = ()=>JSON.stringify([elAtivo.checked, elTel.value.replace(/\D/g,'')]);
   const base = estado();
-  const sync = ()=>{ if(!btnSalvar) return; const mudou = estado()!==base; btnSalvar.disabled = !mudou; btnCancel.disabled = !mudou; elTel.style.borderColor = ''; };
+  // O teste vai para o número SALVO: com alteração pendente, "Enviar teste" fica desligado até Salvar (ou Cancelar).
+  const TITULO_TESTE = btnTeste ? btnTeste.title : '';
+  const sync = ()=>{
+    const mudou = estado()!==base;
+    if(btnTeste){ btnTeste.disabled = mudou; btnTeste.title = mudou ? 'Salve a alteração antes: o teste vai para o número salvo.' : TITULO_TESTE; }
+    if(!btnSalvar) return; btnSalvar.disabled = !mudou; btnCancel.disabled = !mudou; elTel.style.borderColor = '';
+  };
   elAtivo.addEventListener('change', sync);
   elTel.addEventListener('input', sync);
   if(btnCancel) btnCancel.addEventListener('click', ()=>{ elAtivo.checked = salvo.ativo; elTel.value = salvo.tel; sync(); });
@@ -19454,22 +19460,22 @@ async function pgAprovacaoModal(aoMudar){
     btnSalvar.disabled = true; btnCancel.disabled = true;
     try{
       const r = await api('/financeiro/asaas-pagamentos/aprovacao-config', { method:'PUT', body:{ ativo, telefone:tel } });
-      toast(ativo?'Aprovação por WhatsApp ligada. Use "Enviar teste" para conferir no seu WhatsApp.':`Aprovação por WhatsApp desligada.${r.cancelados?` ${r.cancelados} pedido(s) cancelado(s).`:''}`,'ok');
+      toast(ativo?`Aprovação por WhatsApp ${salvo.ativo?'salva':'ligada'}: os pedidos vão para o WhatsApp ${formatarTelefoneBR(tel)}.${r.reenviados?` ${r.reenviados} pedido(s) aguardando foram reenviados para esse número.`:''} Use "Enviar teste" para conferir.`:`Aprovação por WhatsApp desligada.${r.cancelados?` ${r.cancelados} pedido(s) cancelado(s).`:''}`,'ok');
       aoMudar();
       pgAprovacaoModal(aoMudar);
     }catch(e){ toast(e.message,'err'); sync(); }
   });
   let diagAtual = null;
-  const bt = document.getElementById('pgAprTeste');
-  if(bt) bt.addEventListener('click', async ()=>{
-    bt.disabled = true;
+  if(btnTeste) btnTeste.addEventListener('click', async ()=>{
+    if(estado()!==base) return toast('Salve a alteração antes de enviar o teste: ele vai para o número salvo.','err');
+    btnTeste.disabled = true;
     try{
       const r = await api('/financeiro/asaas-pagamentos/aprovacao-teste', { method:'POST', body:{} });
       const semModelo = diagAtual && diagAtual.modelo && diagAtual.modelo.status!=='APPROVED';
-      toast(`Teste (pedido nº ${r.id}) enviado ao seu WhatsApp: toque em Aprovar, a confirmação chega lá mesmo.${semModelo?` Se não chegar em 1 minuto, mande qualquer mensagem para ${diagAtual.numeroMeta||'o número da Meta'}: o teste chega na hora, com os botões.`:''}`,'ok');
+      toast(`Teste (pedido nº ${r.id}) enviado para o WhatsApp ${salvo.tel}: toque em Aprovar, a confirmação chega lá mesmo.${semModelo?` Se não chegar em 1 minuto, mande qualquer mensagem para ${diagAtual.numeroMeta||'o número da Meta'}: o teste chega na hora, com os botões.`:''}`,'ok');
     }
     catch(e){ toast(e.message,'err'); }
-    bt.disabled = false;
+    btnTeste.disabled = estado()!==base;
   });
   const diag = document.getElementById('pgAprDiag');
   const linhaDiag = (ok, texto, botao)=>`<div style="display:flex; gap:8px; align-items:flex-start; margin:0 0 6px;"><span>${ok?'✅':'⚠️'}</span><div style="flex:1;">${texto}</div>${botao||''}</div>`;

@@ -29670,10 +29670,23 @@ app.put("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requi
       if (asaasPgAprovacaoEncerrar(a.id, "cancelado", user.nome || "", "sistema", `Pedido de aprovação nº ${a.id} cancelado: a aprovação por WhatsApp foi desligada. Envie de novo.`)) cancelados++;
     }
   }
+  // Trocou o WhatsApp do aprovador: a resposta só vale do número configurado, então o que foi pro número antigo não
+  // serve mais. A janela de 24 h era do número antigo; teste aguardando é cancelado; pedido de verdade aguardando vai
+  // de novo, agora pro número novo.
+  let reenviados = 0;
+  if (ativo && asaasPgTelChave(tel) !== asaasPgTelChave(cfg.telefone)) {
+    sqlite.prepare(`UPDATE asaas_pg_aprovacao_cfg SET ultimo_contato_em = NULL WHERE escritorio_id = ?`).run(user.escritorioId);
+    sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET status = 'cancelado', decidido_em = datetime('now'), decidido_por = ?, decidido_via = 'sistema' WHERE escritorio_id = ? AND teste = 1 AND status = 'pendente'`).run(user.nome || "", user.escritorioId);
+    for (const a of sqlite.prepare(`SELECT id FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND teste = 0 AND status = 'pendente' ORDER BY id`).all(user.escritorioId) as any[]) {
+      if (!sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET telefone = ?, wamid = NULL, whatsapp_erro = NULL WHERE id = ? AND status = 'pendente'`).run(tel, a.id).changes) continue;
+      await asaasPgAprovacaoAvisar(a.id);
+      reenviados++;
+    }
+  }
   let modelo: any = null;
   if (ativo) { try { modelo = await asaasPgAprovGarantirModelo(user.escritorioId); } catch (e: any) { modelo = { status: "ERRO", motivo: String(e?.message || e).slice(0, 200) }; } }
-  console.log(`[aprovacao-pg] escritório ${user.escritorioId}: aprovação ${ativo ? "LIGADA" : "desligada"} por ${user.nome || user.id}${cancelados ? ` (${cancelados} pedido(s) cancelado(s))` : ""}`);
-  res.json({ ok: true, cancelados, modelo });
+  console.log(`[aprovacao-pg] escritório ${user.escritorioId}: aprovação ${ativo ? "LIGADA" : "desligada"} por ${user.nome || user.id}${cancelados ? ` (${cancelados} pedido(s) cancelado(s))` : ""}${reenviados ? ` (${reenviados} pedido(s) reenviado(s) para o número novo)` : ""}`);
+  res.json({ ok: true, cancelados, reenviados, modelo });
 });
 // Confere o que a aprovação pelo WhatsApp precisa: modelo aprovado na Meta, avisos (webhook) chegando AQUI e assinatura.
 app.get("/api/financeiro/asaas-pagamentos/aprovacao-diagnostico", blockCliente, requireAdmin, async (req, res) => {
