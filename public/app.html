@@ -4069,6 +4069,7 @@ const CARD_TIPOS_INFO = {
   sefa_procedimentos: { label:'Autorregularização e AINF (SEFA)', subtitulo:'Empresas com processo de autorregularização em andamento ou auto de infração pendente na SEFA-PA' },
   cnd_estadual: { label:'Certidão Estadual (CND)', subtitulo:'Empresas com pendência estadual (sem certidão negativa) — SEFA' },
   cnd_municipal: { label:'Certidão Municipal (CND)', subtitulo:'Empresas com pendência municipal (sem certidão negativa) — Prefeitura' },
+  cnd_fgts: { label:'Certidão FGTS (CRF)', subtitulo:'Empresas irregulares no FGTS ou com CRF vencido — Caixa' },
   dctfweb_nao_entregue: { label:'DCTF-Web Não Entregue', subtitulo:'Empresas sem DCTF-Web entregue (ativa no e-CAC) — desde 07/2026' },
   folha_nao_fechada: { label:'Fechamento da Folha', subtitulo:'Empresas com folha não transmitida ao eSocial — desde 07/2026' },
   caixapostal_nao_lida: { label:'Mensagens no e-CAC', subtitulo:'Empresas com mensagem não lida na Caixa Postal do e-CAC ou aviso novo do Regularize (PGFN)' },
@@ -4199,10 +4200,11 @@ async function cardModal(c){
 }
 function cardDetalheModal(c){
   // Cards de SEFA/CND ganham uma toolbar de importação de PDF (casa por CNPJ).
-  const cndSucesso = r=>{ const t={negativa:'negativa',positiva_efeito:'positiva c/ efeito de negativa',positiva:'POSITIVA (com débito)'}[r.tipo]||r.tipo; return `${r.empresaNome}: certidão ${t}${r.validade?' — válida até '+fmtDateIso(r.validade):''}.`; };
+  const cndSucesso = r=>{ if(c.tipo==='cnd_fgts') return `${r.empresaNome}: ${r.tipo==='positiva'?'IRREGULAR no FGTS':'CRF regular'}${r.validade?' — válido até '+fmtDateIso(r.validade):''}.`; const t={negativa:'negativa',positiva_efeito:'positiva c/ efeito de negativa',positiva:'POSITIVA (com débito)'}[r.tipo]||r.tipo; return `${r.empresaNome}: certidão ${t}${r.validade?' — válida até '+fmtDateIso(r.validade):''}.`; };
   const IMPORT_SEFA = {
     efd_omisso: { endpoint:'/efd-omisso/importar', botao:'⬆ Importar Consulta SEFA (PDF)', ajuda:'Importe o PDF "Consulta de Débitos / Obrigações Acessórias" da SEFA — a empresa é identificada pelo CNPJ.', sucesso:r=>`${r.empresaNome}: ${r.competencias} competência(s) omissa(s) importada(s).` },
     cnd_estadual: { endpoint:'/cnd/estadual/importar', botao:'⬆ Importar Certidão Estadual (PDF)', ajuda:'Importe o PDF da Certidão de Débitos Estaduais da SEFA — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
+    cnd_fgts: { endpoint:'/cnd/fgts/importar', botao:'⬆ Importar CRF (PDF)', ajuda:'Consulta o CRF de todas as empresas (CNPJ) na Caixa via Infosimples; o CRF regular é baixado e anexado no Envio de Documentos. Também dá para importar o PDF do CRF — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
     cnd_municipal: { endpoint:'/cnd/municipal/importar', botao:'⬆ Importar Certidão Municipal (PDF)', ajuda:'Importe o PDF da Certidão de Débitos Municipais (Prefeitura) — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
   };
   // Botões de ação dos cards (consultar/importar/executar) exigem só "dashboard: visualizar" — quem
@@ -4211,7 +4213,7 @@ function cardDetalheModal(c){
   const impCfg = (c.tipo && IMPORT_SEFA[c.tipo] && can('dashboard','visualizar')) ? IMPORT_SEFA[c.tipo] : null;
   const importavel = !!(c.tipo && IMPORT_SEFA[c.tipo]);
   // Consulta automática: Estadual via Infosimples (~R$0,20/empresa); Municipal via portal da prefeitura (sem custo).
-  const consultaEsfera = ((c.tipo==='cnd_estadual' || c.tipo==='cnd_municipal') && can('dashboard','visualizar')) ? c.tipo.replace('cnd_','') : null;
+  const consultaEsfera = ((c.tipo==='cnd_estadual' || c.tipo==='cnd_municipal' || c.tipo==='cnd_fgts') && can('dashboard','visualizar')) ? c.tipo.replace('cnd_','') : null;
   // Consulta avulsa da Caixa Postal do e-CAC — não espera a busca semanal do Integra Contador, só
   // esse serviço pra todas as empresas habilitadas (sem disparar DAS/DCTF-Web/Situação Fiscal junto).
   const consultaCaixaPostal = c.tipo==='caixapostal_nao_lida' && can('dashboard','visualizar');
@@ -4234,7 +4236,7 @@ function cardDetalheModal(c){
     </div>
     <div id="sefaExtNotifPainel" class="hidden" style="border:1px solid var(--rule); border-radius:12px; padding:12px 14px; margin-bottom:12px; background:var(--paper);"></div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
-      ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
+      ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':consultaEsfera==='fgts'?'Consulta o CRF na Caixa via Infosimples (cobrado por empresa)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
       <input type="file" id="sefaImpFile" accept="application/pdf" class="hidden">
       <button class="btn" id="sefaImpBtn">${impCfg.botao}</button>
       <span id="sefaImpMsg" style="font-size:12px; color:var(--ink-soft);">${impCfg.ajuda}</span>
@@ -4284,10 +4286,11 @@ function cardDetalheModal(c){
     cBtn.addEventListener('click', async ()=>{
       const msgConfirm = consultaEsfera==='municipal'
         ? 'Consultar a certidão municipal de todas as empresas de Redenção na prefeitura (sem custo por consulta)? Leva ~30s por empresa.'
+        : consultaEsfera==='fgts' ? 'Consultar o CRF (FGTS) de todas as empresas com CNPJ na Caixa (via Infosimples)? Cada empresa consultada é cobrada pelo Infosimples.'
         : 'Consultar a certidão estadual de todas as empresas com Inscrição Estadual na SEFA (via Infosimples)? Custo ~R$ 0,20 por empresa.';
       if(!confirmar(msgConfirm)) return;
       cBtn.disabled = true; const txt0 = cBtn.textContent; cBtn.textContent = 'Consultando…';
-      if(msgEl){ msgEl.style.color='var(--ink-soft)'; msgEl.textContent= consultaEsfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar vários minutos…':'Consultando na SEFA via Infosimples — pode levar alguns minutos…'; }
+      if(msgEl){ msgEl.style.color='var(--ink-soft)'; msgEl.textContent= consultaEsfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar vários minutos…':consultaEsfera==='fgts'?'Consultando o CRF na Caixa via Infosimples — pode levar alguns minutos…':'Consultando na SEFA via Infosimples — pode levar alguns minutos…'; }
       try{
         const r = await api('/cnd/'+consultaEsfera+'/consultar', { method:'POST' });
         if(msgEl){ msgEl.style.color='var(--credit)'; msgEl.textContent = `${r.ok}/${r.total} consultadas com sucesso${r.erros&&r.erros.length?` · ${r.erros.length} com erro (${r.erros.slice(0,3).map(e=>e.empresa).join(', ')}${r.erros.length>3?'…':''})`:''}.`; }
@@ -4816,11 +4819,12 @@ function cardDetalheModal(c){
           SETOR_ABA_INICIAL = 'obrigacoes'; OBR_VOLTAR_DASH = DASH_TAB || 'pendentes';
           goPage('dprh');
         }));
-      } else if(tipo==='cnd_federal' || tipo==='cnd_estadual' || tipo==='cnd_municipal'){
+      } else if(tipo==='cnd_federal' || tipo==='cnd_estadual' || tipo==='cnd_municipal' || tipo==='cnd_fgts'){
         const esferaCnd = tipo.replace('cnd_','');
-        const colIE = {federal:'Documento', estadual:'Insc. Estadual', municipal:'Insc. Municipal'}[esferaCnd]||'Inscrição';
+        const colIE = {federal:'Documento', estadual:'Insc. Estadual', municipal:'Insc. Municipal', fgts:'Nº do CRF'}[esferaCnd]||'Inscrição';
+        if(esferaCnd==='fgts') items.forEach(i=>{ i.inscricao = i.numero; });
         const podeEditar = can('dashboard','editar');
-        const tipoLabel = {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito', positiva:'Positiva (débito)'};
+        const tipoLabel = esferaCnd==='fgts' ? {negativa:'Regular', positiva:'Irregular'} : {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito', positiva:'Positiva (débito)'};
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>${colIE}</th><th>Certidão</th><th>Válida até</th><th>Alerta</th><th>Importado</th></tr></thead><tbody>
           ${items.map(i=>{
             const tag = i.comDebito?'bad':(i.vencida?'bad':'warn');
@@ -5985,6 +5989,7 @@ function empresaModal(e){
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button type="button" class="btn small" id="empCndEstadual">🔄 Consultar Estadual (Infosimples)</button>
         <button type="button" class="btn small" id="empCndMunicipal">🔄 Consultar Municipal (Prefeitura)</button>
+        <button type="button" class="btn small" id="empCndFgts">🔄 Consultar FGTS – CRF (Infosimples)</button>
       </div>
       <div id="empCndMsg" style="font-size:12px; color:var(--ink-soft); margin-top:6px;"></div>
     </div>
@@ -6026,10 +6031,10 @@ function empresaModal(e){
       btn.addEventListener('click', async ()=>{
         const msg = document.getElementById('empCndMsg');
         btn.disabled = true; const orig = btn.textContent; btn.textContent = 'consultando…';
-        if(msg){ msg.style.color='var(--ink-soft)'; msg.textContent = esfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar alguns minutos…':'Consultando na SEFA via Infosimples…'; }
+        if(msg){ msg.style.color='var(--ink-soft)'; msg.textContent = esfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar alguns minutos…':esfera==='fgts'?'Consultando o CRF na Caixa via Infosimples…':'Consultando na SEFA via Infosimples…'; }
         try{
           const r = await api('/cnd/'+esfera+'/empresa/'+e.id+'/consultar', { method:'POST' });
-          const lbl = {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito de negativa', positiva:'Positiva (com débito)'}[r.tipo] || r.tipo || 'consultada';
+          const lbl = (esfera==='fgts' ? {negativa:'CRF regular', positiva:'Irregular no FGTS'} : {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito de negativa', positiva:'Positiva (com débito)'})[r.tipo] || r.tipo || 'consultada';
           if(msg){ msg.style.color = r.tipo==='positiva'?'var(--debit)':'var(--ok)'; msg.textContent = 'Resultado: '+lbl+(r.tipo==='positiva'?' — sem certidão negativa (vira pendência no card).':' — anexada no Envio de Documentos.'); }
           toast('CND '+esfera+': '+lbl, 'ok'); pageDashboard();
         }catch(err){ if(msg){ msg.style.color='var(--debit)'; msg.textContent = err.message; } toast(err.message,'err'); }
@@ -6038,6 +6043,7 @@ function empresaModal(e){
     }
     ligarEmpCndBtn('empCndEstadual','estadual');
     ligarEmpCndBtn('empCndMunicipal','municipal');
+    ligarEmpCndBtn('empCndFgts','fgts');
     document.getElementById('empModalTabs').querySelectorAll('.tab').forEach(t=>{
       t.classList.toggle('active', t.dataset.tab===empTabAtual);
       t.addEventListener('click', ()=>{
