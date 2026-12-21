@@ -29106,11 +29106,20 @@ app.get("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("fina
     conectada: !!cfg.api_key_cifrada, contaVinculada: !!cfg.conta_financeiro_id, saldo, podeEnviar: user.perfil === "Administrador",
     // Paga direto: Administrador — menos quando a aprovação por WhatsApp está ligada e ele não é o aprovador.
     podePagarDireto: user.perfil === "Administrador" && !pedeAprovacao,
-    aprovacao: {
-      ativa: aprov.ativa, aprovadorNome: aprov.aprovador?.nome || null, souAprovador: aprov.ativa && aprov.aprovador?.id === user.id,
-      podeSolicitar: pedeAprovacao && hasPermissao(user, "financeiro", "editar"),
-      pendentes: sqlite.prepare(`SELECT id, quantidade, total, solicitante_user_id, solicitante_nome, criado_em, whatsapp_erro FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND status = 'pendente' AND teste = 0 ORDER BY id`).all(user.escritorioId),
-    },
+    aprovacao: (() => {
+      const lista = aprov.ativa ? asaasPgAprovadores(user.escritorioId) : [];
+      return {
+        ativa: aprov.ativa, aprovadorNome: aprov.aprovador?.nome || null, souAprovador: aprov.ativa && aprov.aprovador?.id === user.id,
+        // Todos que aprovam (só os nomes — os números ficam na configuração, que só o dono abre).
+        aprovadores: lista.map((p) => p.nome),
+        podeConfigurar: asaasPgAprovPodeConfigurar(user),
+        podeSolicitar: pedeAprovacao && hasPermissao(user, "financeiro", "editar"),
+        pendentes: (sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND status = 'pendente' AND teste = 0 ORDER BY id`).all(user.escritorioId) as any[]).map((a) => ({
+          id: a.id, quantidade: a.quantidade, total: a.total, solicitante_user_id: a.solicitante_user_id, solicitante_nome: a.solicitante_nome, criado_em: a.criado_em, whatsapp_erro: a.whatsapp_erro,
+          votos: lista.length > 1 ? asaasPgAprovacaoVotos(a, lista).map((v) => ({ nome: v.nome, dono: v.dono, decisao: v.decisao, erro: v.erro })) : [],
+        })),
+      };
+    })(),
     protecao: { preparada: !!cfg.saque_token, ultima: sqlite.prepare(`SELECT em, decisao, valor, motivo FROM asaas_saque_validacoes WHERE escritorio_id = ? ORDER BY id DESC LIMIT 1`).get(user.escritorioId) || null },
     favorecidos: sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1 ORDER BY tipo, nome COLLATE NOCASE`).all(user.escritorioId),
     pagamentos: sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE escritorio_id = ? ORDER BY CASE status WHEN 'aprovacao' THEN 0 WHEN 'rascunho' THEN 1 ELSE 2 END, id DESC LIMIT 500`).all(user.escritorioId),
@@ -29254,7 +29263,19 @@ sqlite.exec(`
   CREATE INDEX IF NOT EXISTS idx_asaas_pg_aprov_esc ON asaas_pg_aprovacoes(escritorio_id, status);
   CREATE INDEX IF NOT EXISTS idx_asaas_pg_aprov_wamid ON asaas_pg_aprovacoes(wamid);
   CREATE TABLE IF NOT EXISTS asaas_pg_aprovacao_msgs (wamid TEXT PRIMARY KEY, em TEXT NOT NULL DEFAULT (datetime('now')));
+  CREATE TABLE IF NOT EXISTS asaas_pg_aprovadores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, escritorio_id INTEGER NOT NULL, nome TEXT NOT NULL, telefone TEXT NOT NULL,
+    ultimo_contato_em TEXT, criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_asaas_pg_aprovadores_esc ON asaas_pg_aprovadores(escritorio_id);
+  CREATE TABLE IF NOT EXISTS asaas_pg_aprovacao_votos (
+    aprovacao_id INTEGER NOT NULL, tel_chave TEXT NOT NULL, nome TEXT, telefone TEXT, decisao TEXT, decidido_em TEXT, via TEXT,
+    wamid TEXT, whatsapp_erro TEXT, PRIMARY KEY (aprovacao_id, tel_chave)
+  );
+  CREATE INDEX IF NOT EXISTS idx_asaas_pg_votos_wamid ON asaas_pg_aprovacao_votos(wamid);
 `);
+// asaas_pg_aprovadores = outros aprovadores além do dono da aprovação (só nome + WhatsApp; não precisam ser usuários do
+// sistema). asaas_pg_aprovacao_votos = situação de cada aprovador em cada pedido: mensagem mandada (wamid/erro) e voto.
 try { sqlite.exec(`ALTER TABLE asaas_pagamentos ADD COLUMN aprovacao_id INTEGER`); } catch { /* já existe */ }
 // Última mensagem do aprovador pro número da Meta: abre a janela de 24 h em que a mensagem com botões é entregue
 // mesmo sem o modelo aprovado (o diagnóstico mostra até quando).
@@ -29268,9 +29289,11 @@ sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = 'O siste
   WHERE status = 'aprovacao' AND aprovacao_id NOT IN (SELECT id FROM asaas_pg_aprovacoes WHERE status = 'pendente')`).run();
 const ASAAS_PG_APROV_TEMPLATE = "aprovacao_pagamento";
 const ASAAS_PG_APROV_DIAS = 7;
-// Pedido mandado de novo com os botões (o aprovador escreveu pro número) → quando. O mesmo pedido não se repete em
-// menos de 2 minutos, mesmo que ele mande várias mensagens seguidas.
-const asaasPgAprovReenvio = new Map<number, number>();
+// Outros aprovadores além do dono (cada um com o seu WhatsApp): no máximo isto.
+const ASAAS_PG_APROV_MAX_OUTROS = 5;
+// Pedido mandado de novo com os botões (o aprovador escreveu pro número) → quando, por pedido e aprovador. O mesmo
+// pedido não se repete em menos de 2 minutos, mesmo que ele mande várias mensagens seguidas.
+const asaasPgAprovReenvio = new Map<string, number>();
 // Modelo da mensagem (Meta). Parâmetro não pode ter quebra de linha nem 4+ espaços seguidos — a lista de títulos vai
 // numa linha só. Botões de resposta rápida: 0 = Aprovar, 1 = Recusar (payloads em asaasPgAprovacaoAvisar).
 const ASAAS_PG_APROV_TEMPLATE_DEF = {
@@ -29322,6 +29345,40 @@ function asaasPgAprovEstado(escritorioId: number): { cfg: any; ativa: boolean; a
     : null;
   return { cfg, aprovador, ativa: !!cfg.ativo && !!aprovador && asaasPgTelChave(cfg.telefone).length >= 10 };
 }
+// Quem aprova: o dono da aprovação (Administrador que ligou, no WhatsApp da config) + os outros números cadastrados.
+// Com mais de um, o pagamento só sai quando TODOS aprovam; qualquer recusa devolve os títulos pra "A enviar".
+interface AsaasPgAprovador { id: number | null; nome: string; telefone: string; chave: string; dono: boolean }
+function asaasPgAprovadores(escritorioId: number): AsaasPgAprovador[] {
+  const est = asaasPgAprovEstado(escritorioId);
+  const lista: AsaasPgAprovador[] = [];
+  const donoChave = asaasPgTelChave(est.cfg.telefone);
+  if (est.aprovador && donoChave.length >= 10) lista.push({ id: null, nome: String(est.aprovador.nome || "Aprovador"), telefone: String(est.cfg.telefone), chave: donoChave, dono: true });
+  for (const x of sqlite.prepare(`SELECT id, nome, telefone FROM asaas_pg_aprovadores WHERE escritorio_id = ? ORDER BY id`).all(escritorioId) as any[]) {
+    const chave = asaasPgTelChave(x.telefone);
+    if (chave.length >= 10 && !lista.some((l) => l.chave === chave)) lista.push({ id: Number(x.id), nome: String(x.nome), telefone: String(x.telefone), chave, dono: false });
+  }
+  return lista;
+}
+// "A", "A e B", "A, B e C"
+const asaasPgNomesLista = (nomes: string[]): string => (nomes.length <= 1 ? nomes[0] || "" : `${nomes.slice(0, -1).join(", ")} e ${nomes[nomes.length - 1]}`);
+// Situação do pedido por aprovador ATUAL (quem saiu da lista não conta; quem entrou aparece aguardando).
+function asaasPgAprovacaoVotos(a: any, lista?: AsaasPgAprovador[]): { nome: string; chave: string; dono: boolean; decisao: string | null; erro: string | null }[] {
+  const aprovadores = lista || asaasPgAprovadores(a.escritorio_id);
+  const votos = sqlite.prepare(`SELECT tel_chave, decisao, whatsapp_erro FROM asaas_pg_aprovacao_votos WHERE aprovacao_id = ?`).all(a.id) as any[];
+  return aprovadores.map((p) => {
+    const v = votos.find((x) => x.tel_chave === p.chave);
+    return { nome: p.nome, chave: p.chave, dono: p.dono, decisao: v?.decisao || null, erro: v?.whatsapp_erro || null };
+  });
+}
+// Erro de WhatsApp do pedido = o de quem ainda não decidiu (com o nome, quando há mais de um aprovador).
+function asaasPgAprovacaoResumirErro(aprovacaoId: number): void {
+  const a = sqlite.prepare(`SELECT id, escritorio_id FROM asaas_pg_aprovacoes WHERE id = ?`).get(aprovacaoId) as any;
+  if (!a) return;
+  const vs = asaasPgAprovacaoVotos(a);
+  const comErro = vs.filter((v) => !v.decisao && v.erro);
+  const texto = comErro.length ? (vs.length > 1 ? comErro.map((v) => `${v.nome}: ${v.erro}`).join(" | ") : String(comErro[0].erro)) : null;
+  sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET whatsapp_erro = ? WHERE id = ?`).run(texto ? texto.slice(0, 300) : null, a.id);
+}
 // "1) Favorecido — descrição — R$ 0,00" por título, cortando em ~limite caracteres ("… e mais N título(s)").
 function asaasPgTitulosItens(linhas: any[], limite: number): string[] {
   const itens: string[] = [];
@@ -29367,53 +29424,70 @@ function asaasPgAprovacaoEnviarBotoes(a: any, wa: any, accessToken: string, para
     botoes: [{ id: p[0], titulo: "Aprovar" }, { id: p[1], titulo: "Recusar" }],
   });
 }
-// Mensagem do pedido aceita pela Meta: guarda o wamid (status de entrega e resposta citando a mensagem) e limpa o erro.
-function asaasPgAprovacaoRegistrarEnvio(a: any, envio: { wamid: string | null; numeroNormalizado: string }): void {
-  sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET wamid = ?, whatsapp_erro = NULL WHERE id = ?`).run(envio.wamid, a.id);
+// Mensagem do pedido aceita pela Meta pra um aprovador (chave): guarda o wamid (status de entrega e resposta citando a
+// mensagem) e limpa o erro dele.
+function asaasPgAprovacaoRegistrarEnvio(a: any, envio: { wamid: string | null; numeroNormalizado: string }, chave: string): void {
+  sqlite.prepare(`UPDATE asaas_pg_aprovacao_votos SET wamid = ?, whatsapp_erro = NULL WHERE aprovacao_id = ? AND tel_chave = ?`).run(envio.wamid, a.id, chave);
+  sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET wamid = ? WHERE id = ?`).run(envio.wamid, a.id);
   if (envio.wamid) sqlite.prepare(`INSERT OR IGNORE INTO whatsapp_mensagens (escritorio_id, wamid, origem_tabela, origem_id, telefone) VALUES (?, ?, 'asaas_pg_aprovacoes', ?, ?)`).run(a.escritorio_id, envio.wamid, a.id, envio.numeroNormalizado);
+  asaasPgAprovacaoResumirErro(a.id);
 }
-// Manda a mensagem do pedido pro WhatsApp do aprovador. Falha não desfaz o pedido: fica anotada (a tela mostra) e o
-// aprovador pode decidir pela tela.
-async function asaasPgAprovacaoAvisar(aprovacaoId: number): Promise<void> {
+// Manda a mensagem do pedido pro WhatsApp de cada aprovador que ainda não decidiu (soChave = só esse). Falha não desfaz
+// o pedido: fica anotada por aprovador (a tela mostra) e o dono pode decidir pela tela.
+async function asaasPgAprovacaoAvisar(aprovacaoId: number, soChave?: string): Promise<void> {
   const a = sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE id = ?`).get(aprovacaoId) as any;
   if (!a) return;
+  let wa: any = null, accessToken = "", erroConfig: string | null = null;
   try {
-    const wa = getWhatsappConfig(a.escritorio_id);
+    wa = getWhatsappConfig(a.escritorio_id);
     if (!wa.phone_number_id || !wa.access_token_cifrado) throw new Error("WhatsApp da Meta não configurado (Configurações › WhatsApp).");
-    const accessToken = nfse.decifrarTexto(wa.access_token_cifrado);
-    let envio: { wamid: string | null; numeroNormalizado: string };
+    accessToken = nfse.decifrarTexto(wa.access_token_cifrado);
+  } catch (e: any) { erroConfig = String(e?.message || e); }
+  for (const p of asaasPgAprovadores(a.escritorio_id).filter((x) => !soChave || x.chave === soChave)) {
+    const voto = sqlite.prepare(`SELECT decisao FROM asaas_pg_aprovacao_votos WHERE aprovacao_id = ? AND tel_chave = ?`).get(a.id, p.chave) as any;
+    if (voto?.decisao) continue;
+    sqlite.prepare(`INSERT INTO asaas_pg_aprovacao_votos (aprovacao_id, tel_chave, nome, telefone) VALUES (?, ?, ?, ?) ON CONFLICT(aprovacao_id, tel_chave) DO UPDATE SET nome = excluded.nome, telefone = excluded.telefone`).run(a.id, p.chave, p.nome, p.telefone);
     try {
-      envio = await whatsapp.enviarTemplate({
-        phoneNumberId: wa.phone_number_id,
-        accessToken,
-        templateName: asaasPgAprovCfg(a.escritorio_id).template || ASAAS_PG_APROV_TEMPLATE,
-        templateIdioma: "pt_BR",
-        paraNumero: a.telefone,
-        variaveisCorpo: [
-          { nome: "pedido", valor: String(a.id) },
-          { nome: "solicitante", valor: asaasPgAprovSolicitante(a) },
-          { nome: "titulos", valor: a.teste ? "TESTE (nenhum pagamento será feito)" : asaasPgTitulosTexto(asaasPgAprovacaoLinhas(a)) },
-          { nome: "total", valor: asaasPgBRL(a.total) },
-        ],
-        botoesPayload: asaasPgAprovPayloads(a),
-      });
-    } catch (eModelo: any) {
-      // Modelo ainda em análise, pausado ou recusado na Meta: vai o mesmo pedido como mensagem com botões. Ela só é
-      // entregue se o aprovador escreveu pro número nas últimas 24 h; fora disso a entrega falha e a tela mostra
-      // (o status "failed" chega pelo webhook e grava whatsapp_erro). Dá pra decidir pela tela — ou o aprovador
-      // escreve qualquer coisa pro número e recebe na hora os pedidos aguardando (asaasPgAprovacaoTratarMensagem).
-      try {
-        envio = await asaasPgAprovacaoEnviarBotoes(a, wa, accessToken, a.telefone);
-        console.warn(`[aprovacao-pg] pedido ${a.id}: modelo indisponível (${eModelo?.message || eModelo}) — foi como mensagem com botões`);
-      } catch (eBotoes: any) {
-        throw new Error(`${eModelo?.message || eModelo} — e sem o modelo também não foi: ${eBotoes?.message || eBotoes}`);
-      }
+      if (erroConfig) throw new Error(erroConfig);
+      asaasPgAprovacaoRegistrarEnvio(a, await asaasPgAprovacaoEnviarPara(a, wa, accessToken, p.telefone), p.chave);
+    } catch (e: any) {
+      sqlite.prepare(`UPDATE asaas_pg_aprovacao_votos SET whatsapp_erro = ? WHERE aprovacao_id = ? AND tel_chave = ?`).run(String(e?.message || e).slice(0, 300), a.id, p.chave);
+      console.error(`[aprovacao-pg] pedido ${a.id}: não consegui avisar ${p.dono ? "o dono" : "um aprovador"} no WhatsApp — ${e?.message || e}`);
     }
-    asaasPgAprovacaoRegistrarEnvio(a, envio);
-  } catch (e: any) {
-    sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET whatsapp_erro = ? WHERE id = ?`).run(String(e?.message || e).slice(0, 300), a.id);
-    console.error(`[aprovacao-pg] pedido ${a.id}: não consegui avisar no WhatsApp — ${e?.message || e}`);
   }
+  asaasPgAprovacaoResumirErro(a.id);
+}
+// A mensagem do pedido pra um número: o modelo da Meta; sem ele, a mensagem com botões.
+async function asaasPgAprovacaoEnviarPara(a: any, wa: any, accessToken: string, paraNumero: string): Promise<{ wamid: string | null; numeroNormalizado: string }> {
+  let envio: { wamid: string | null; numeroNormalizado: string };
+  try {
+    envio = await whatsapp.enviarTemplate({
+      phoneNumberId: wa.phone_number_id,
+      accessToken,
+      templateName: asaasPgAprovCfg(a.escritorio_id).template || ASAAS_PG_APROV_TEMPLATE,
+      templateIdioma: "pt_BR",
+      paraNumero,
+      variaveisCorpo: [
+        { nome: "pedido", valor: String(a.id) },
+        { nome: "solicitante", valor: asaasPgAprovSolicitante(a) },
+        { nome: "titulos", valor: a.teste ? "TESTE (nenhum pagamento será feito)" : asaasPgTitulosTexto(asaasPgAprovacaoLinhas(a)) },
+        { nome: "total", valor: asaasPgBRL(a.total) },
+      ],
+      botoesPayload: asaasPgAprovPayloads(a),
+    });
+  } catch (eModelo: any) {
+    // Modelo ainda em análise, pausado ou recusado na Meta: vai o mesmo pedido como mensagem com botões. Ela só é
+    // entregue se o aprovador escreveu pro número nas últimas 24 h; fora disso a entrega falha e a tela mostra
+    // (o status "failed" chega pelo webhook e grava whatsapp_erro). Dá pra decidir pela tela — ou o aprovador
+    // escreve qualquer coisa pro número e recebe na hora os pedidos aguardando (asaasPgAprovacaoTratarMensagem).
+    try {
+      envio = await asaasPgAprovacaoEnviarBotoes(a, wa, accessToken, paraNumero);
+      console.warn(`[aprovacao-pg] pedido ${a.id}: modelo indisponível (${eModelo?.message || eModelo}) — foi como mensagem com botões`);
+    } catch (eBotoes: any) {
+      throw new Error(`${eModelo?.message || eModelo} — e sem o modelo também não foi: ${eBotoes?.message || eBotoes}`);
+    }
+  }
+  return envio;
 }
 // Fecha um pedido ainda pendente (recusado/cancelado/expirado) e devolve os títulos pra "A enviar" com o aviso.
 // false = o pedido já tinha sido decidido (outra resposta chegou antes).
@@ -29456,14 +29530,14 @@ async function asaasPgEnviarLinhas(escritorioId: number, linhas: any[], por: str
 }
 // Decide um pedido (WhatsApp ou tela). Devolve a mensagem pra responder ao aprovador. Saldo curto ou Asaas fora do ar
 // NÃO fecham o pedido: ele continua aguardando, pra aprovar de novo depois.
-async function asaasPgAprovacaoDecidir(aprovacaoId: number, escritorioId: number, decisao: "aprovar" | "recusar", via: "whatsapp" | "sistema"): Promise<{ ok: boolean; mensagem: string }> {
+async function asaasPgAprovacaoDecidir(aprovacaoId: number, escritorioId: number, decisao: "aprovar" | "recusar", via: "whatsapp" | "sistema", quemNome?: string): Promise<{ ok: boolean; mensagem: string }> {
   const a = sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE id = ? AND escritorio_id = ?`).get(aprovacaoId, escritorioId) as any;
   if (!a) return { ok: false, mensagem: `Não achei o pedido nº ${aprovacaoId}. Nada foi feito.` };
   if (a.status !== "pendente") {
     const ja: Record<string, string> = { aprovado: "aprovado", recusado: "recusado", cancelado: "cancelado", expirado: "expirado" };
     return { ok: false, mensagem: `O pedido nº ${a.id} já foi ${ja[a.status] || a.status}${a.decidido_por ? ` (${a.decidido_por})` : ""}. Nada mudou.` };
   }
-  const quem = asaasPgAprovEstado(escritorioId).aprovador?.nome || "aprovador";
+  const quem = quemNome || asaasPgAprovEstado(escritorioId).aprovador?.nome || "aprovador";
   if (Date.now() - Date.parse(String(a.criado_em).replace(" ", "T") + "Z") > ASAAS_PG_APROV_DIAS * 86_400_000) {
     asaasPgAprovacaoEncerrar(a.id, "expirado", null, via, `Pedido de aprovação nº ${a.id} expirou (${ASAAS_PG_APROV_DIAS} dias sem resposta). Envie de novo.`);
     return { ok: false, mensagem: `O pedido nº ${a.id} expirou (mais de ${ASAAS_PG_APROV_DIAS} dias). Nada foi pago — os títulos voltaram para "A enviar".` };
@@ -29506,6 +29580,59 @@ async function asaasPgAprovacaoDecidir(aprovacaoId: number, escritorioId: number
   if (r.aguardandoAutorizacao) partes.push(`🔐 ${r.aguardandoAutorizacao} aguardando a sua autorização no aplicativo do Asaas.`);
   return { ok: true, mensagem: partes.join("\n") };
 }
+// Voto de um aprovador (WhatsApp; o dono também pela tela). Recusa de qualquer um fecha o pedido. Aprovação: com mais
+// de um aprovador, o pagamento só sai quando TODOS aprovaram — antes disso a resposta diz quem falta. final = o pedido
+// fechou agora (os outros aprovadores são avisados).
+async function asaasPgAprovacaoVotar(aprovacaoId: number, escritorioId: number, eu: { nome: string; chave: string }, decisao: "aprovar" | "recusar", via: "whatsapp" | "sistema"): Promise<{ ok: boolean; mensagem: string; final: boolean }> {
+  const a = sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE id = ? AND escritorio_id = ?`).get(aprovacaoId, escritorioId) as any;
+  const lista = asaasPgAprovadores(escritorioId);
+  const vencido = !!a && Date.now() - Date.parse(String(a.criado_em).replace(" ", "T") + "Z") > ASAAS_PG_APROV_DIAS * 86_400_000;
+  const fechou = (id: number) => (sqlite.prepare(`SELECT status FROM asaas_pg_aprovacoes WHERE id = ?`).get(id) as any)?.status !== "pendente";
+  // Um aprovador só (ou pedido que não está mais aguardando): decide direto, como sempre foi.
+  if (!a || a.status !== "pendente" || vencido || lista.length <= 1) {
+    const r = await asaasPgAprovacaoDecidir(aprovacaoId, escritorioId, decisao, via, eu.nome);
+    return { ...r, final: !!a && a.status === "pendente" && lista.length > 1 && fechou(a.id) };
+  }
+  const votar = (d: string) => sqlite.prepare(`INSERT INTO asaas_pg_aprovacao_votos (aprovacao_id, tel_chave, nome, decisao, decidido_em, via) VALUES (?, ?, ?, ?, datetime('now'), ?)
+    ON CONFLICT(aprovacao_id, tel_chave) DO UPDATE SET decisao = excluded.decisao, decidido_em = excluded.decidido_em, via = excluded.via, whatsapp_erro = NULL`).run(a.id, eu.chave, eu.nome, d, via);
+  if (decisao === "recusar") {
+    const r = await asaasPgAprovacaoDecidir(a.id, escritorioId, "recusar", via, eu.nome);
+    if (r.ok) votar("recusar");
+    return { ...r, final: fechou(a.id) };
+  }
+  votar("aprovar");
+  asaasPgAprovacaoResumirErro(a.id);
+  const faltam = asaasPgAprovacaoVotos(a, lista).filter((v) => v.decisao !== "aprovar");
+  if (faltam.length) {
+    console.log(`[aprovacao-pg] pedido ${a.id}: aprovação registrada via ${via} — faltam ${faltam.length}`);
+    const quem = `${faltam.length > 1 ? "faltam" : "falta"} ${asaasPgNomesLista(faltam.map((v) => v.nome))}`;
+    return { ok: true, final: false, mensagem: a.teste
+      ? `✅ Teste recebido de ${eu.nome}: ${quem}. Nenhum pagamento envolvido.`
+      : `✅ Sua aprovação do pedido nº ${a.id} foi registrada. O pagamento só sai quando todos aprovarem: ${quem}.` };
+  }
+  const todos = asaasPgNomesLista(lista.map((p) => p.nome)).slice(0, 200);
+  if (a.teste) {
+    sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET status = 'aprovado', decidido_em = datetime('now'), decidido_por = ?, decidido_via = ? WHERE id = ? AND status = 'pendente'`).run(todos, via, a.id);
+    return { ok: true, final: true, mensagem: "✅ Teste recebido de todos os aprovadores: a aprovação pelo WhatsApp está funcionando. Nenhum pagamento foi feito." };
+  }
+  const r = await asaasPgAprovacaoDecidir(a.id, escritorioId, "aprovar", via, todos);
+  return { ...r, final: fechou(a.id) };
+}
+// Pedido com mais de um aprovador fechou: avisa os outros no WhatsApp. Texto livre — chega a quem escreveu ou tocou num
+// botão nas últimas 24 h (o caso de quem já respondeu o pedido); falha só vai pro log.
+async function asaasPgAprovacaoAvisarOutros(aprovacaoId: number, escritorioId: number, exceto: string | null, texto: string): Promise<void> {
+  const lista = asaasPgAprovadores(escritorioId);
+  if (lista.length <= 1) return;
+  const wa = getWhatsappConfig(escritorioId);
+  if (!wa.phone_number_id || !wa.access_token_cifrado) return;
+  let tok = "";
+  try { tok = nfse.decifrarTexto(wa.access_token_cifrado); } catch { return; }
+  for (const p of lista) {
+    if (p.chave === exceto) continue;
+    try { await whatsapp.enviarTextoLivre(wa.phone_number_id, tok, p.telefone, texto); }
+    catch (e: any) { console.error(`[aprovacao-pg] pedido ${aprovacaoId}: não consegui avisar o fechamento a um aprovador — ${e?.message || e}`); }
+  }
+}
 const ASAAS_PG_PALAVRAS_SIM = new Set(["sim", "s", "aprovado", "aprovada", "aprovar", "aprovo", "aprova"]);
 const ASAAS_PG_PALAVRAS_NAO = new Set(["nao", "n", "recusado", "recusada", "recusar", "recuso", "recusa", "negado", "negada", "nego"]);
 const ASAAS_PG_PALAVRAS_NEUTRAS = new Set(["pedido", "numero", "no", "nr", "o", "a", "e", "de", "do", "da", "por", "favor", "pf", "pfv"]);
@@ -29531,19 +29658,24 @@ function asaasPgLerResposta(texto: string): { decisao: "aprovar" | "recusar"; pe
 async function asaasPgAprovacaoTratarMensagem(wa: any, m: any, assinada: boolean): Promise<boolean> {
   const escritorioId = Number(wa.escritorio_id);
   const est = asaasPgAprovEstado(escritorioId);
-  if (!est.cfg.ativo || !m?.from || asaasPgTelChave(m.from) !== asaasPgTelChave(est.cfg.telefone)) return false;
+  if (!est.cfg.ativo || !m?.from) return false;
+  // Só número da lista de aprovadores (o dono e os outros) é tratado aqui; qualquer outro segue o fluxo comum do número.
+  const eu = asaasPgAprovadores(escritorioId).find((p) => p.chave === asaasPgTelChave(m.from));
+  if (!eu) return false;
   // A Meta pode entregar o mesmo evento mais de uma vez: cada mensagem é tratada uma vez só.
   if (m.id && !sqlite.prepare(`INSERT OR IGNORE INTO asaas_pg_aprovacao_msgs (wamid) VALUES (?)`).run(String(m.id)).changes) return true;
   // Mensagem do aprovador abre a janela de 24 h da Meta (a mensagem com botões chega mesmo sem o modelo aprovado).
-  sqlite.prepare(`UPDATE asaas_pg_aprovacao_cfg SET ultimo_contato_em = datetime('now') WHERE escritorio_id = ?`).run(escritorioId);
+  if (eu.dono) sqlite.prepare(`UPDATE asaas_pg_aprovacao_cfg SET ultimo_contato_em = datetime('now') WHERE escritorio_id = ?`).run(escritorioId);
+  else sqlite.prepare(`UPDATE asaas_pg_aprovadores SET ultimo_contato_em = datetime('now') WHERE id = ?`).run(eu.id);
   const responder = async (texto: string) => {
     try { await whatsapp.enviarTextoLivre(wa.phone_number_id, nfse.decifrarTexto(wa.access_token_cifrado), String(m.from), texto); }
     catch (e: any) { console.error(`[aprovacao-pg] não consegui responder no WhatsApp: ${e?.message || e}`); }
   };
   const decidir = async (id: number, decisao: "aprovar" | "recusar") => {
     if (!est.ativa) return responder("A aprovação de pagamentos por WhatsApp está desligada no Simples Contábeis. Nada foi feito.");
-    const r = await asaasPgAprovacaoDecidir(id, escritorioId, decisao, "whatsapp");
+    const r = await asaasPgAprovacaoVotar(id, escritorioId, eu, decisao, "whatsapp");
     await responder(r.mensagem);
+    if (r.final) await asaasPgAprovacaoAvisarOutros(id, escritorioId, eu.chave, `${r.mensagem}\n(decisão de ${eu.nome})`);
   };
   // 1) Botão Aprovar/Recusar da mensagem do pedido: o payload traz o token do pedido — vale mesmo sem assinatura.
   const payload = m.type === "button" ? String(m.button?.payload || "") : m.type === "interactive" ? String(m.interactive?.button_reply?.id || "") : "";
@@ -29557,21 +29689,25 @@ async function asaasPgAprovacaoTratarMensagem(wa: any, m: any, assinada: boolean
   // 2) Resposta escrita (SIM / APROVADO / NÃO, com o nº do pedido opcional).
   const texto = m.type === "text" ? String(m.text?.body || "") : m.type === "button" ? String(m.button?.text || "") : m.type === "interactive" ? String(m.interactive?.button_reply?.title || "") : "";
   const resp = texto ? asaasPgLerResposta(texto) : null;
-  const pendentes = sqlite.prepare(`SELECT id, quantidade, total, solicitante_nome, teste FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND status = 'pendente' ORDER BY id`).all(escritorioId) as any[];
+  // Aguardando ESTE aprovador: pedido que ele já aprovou (e espera os outros) não é cobrado dele de novo.
+  const jaAprovei = sqlite.prepare(`SELECT 1 FROM asaas_pg_aprovacao_votos WHERE aprovacao_id = ? AND tel_chave = ? AND decisao = 'aprovar'`);
+  const pendentes = (sqlite.prepare(`SELECT id, quantidade, total, solicitante_nome, teste FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND status = 'pendente' ORDER BY id`).all(escritorioId) as any[])
+    .filter((p) => !jaAprovei.get(p.id, eu.chave));
   const lista = (ps: any[]) => ps.map((p) => `• nº ${p.id} — ${p.teste ? "teste" : `${p.quantidade} título(s), ${asaasPgBRL(p.total)}`} — ${asaasPgTxtLinha(p.solicitante_nome)}`).join("\n");
   const comoResponder = (id: number) => `Responda SIM ou NÃO seguido do número do pedido (ex.: SIM ${id}) — ou responda citando a mensagem do pedido.`;
   // Manda de novo, com os botões, os pedidos aguardando (até 3): o aprovador acabou de escrever, então a mensagem com
   // botões é entregue mesmo com o modelo da Meta em análise. O mesmo pedido não se repete em menos de 2 minutos.
   const mandarPedidos = async (ps: any[]) => {
     const agora = Date.now();
-    const vez = ps.filter((p) => agora - (asaasPgAprovReenvio.get(p.id) || 0) > 120_000);
+    const vez = ps.filter((p) => agora - (asaasPgAprovReenvio.get(`${p.id}:${eu.chave}`) || 0) > 120_000);
     const falhas: any[] = [];
     for (const p of vez.slice(0, 3)) {
       try {
         const a = sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE id = ? AND status = 'pendente'`).get(p.id) as any;
         if (!a) continue;
-        asaasPgAprovacaoRegistrarEnvio(a, await asaasPgAprovacaoEnviarBotoes(a, wa, nfse.decifrarTexto(wa.access_token_cifrado), String(m.from)));
-        asaasPgAprovReenvio.set(p.id, agora);
+        sqlite.prepare(`INSERT OR IGNORE INTO asaas_pg_aprovacao_votos (aprovacao_id, tel_chave, nome, telefone) VALUES (?, ?, ?, ?)`).run(a.id, eu.chave, eu.nome, eu.telefone);
+        asaasPgAprovacaoRegistrarEnvio(a, await asaasPgAprovacaoEnviarBotoes(a, wa, nfse.decifrarTexto(wa.access_token_cifrado), String(m.from)), eu.chave);
+        asaasPgAprovReenvio.set(`${p.id}:${eu.chave}`, agora);
       } catch (e: any) {
         falhas.push(p);
         console.error(`[aprovacao-pg] pedido ${p.id}: não consegui mandar de novo com os botões — ${e?.message || e}`);
@@ -29587,7 +29723,9 @@ async function asaasPgAprovacaoTratarMensagem(wa: any, m: any, assinada: boolean
   }
   let alvo: number | null = resp.pedido;
   if (alvo === null && m.context?.id) {
-    const c = sqlite.prepare(`SELECT id FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND wamid = ?`).get(escritorioId, String(m.context.id)) as any;
+    const ctx = String(m.context.id);
+    const c = (sqlite.prepare(`SELECT v.aprovacao_id AS id FROM asaas_pg_aprovacao_votos v JOIN asaas_pg_aprovacoes a ON a.id = v.aprovacao_id WHERE a.escritorio_id = ? AND v.wamid = ?`).get(escritorioId, ctx)
+      || sqlite.prepare(`SELECT id FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND wamid = ?`).get(escritorioId, ctx)) as any;
     if (c) alvo = c.id;
   }
   if (!assinada) {
@@ -29633,22 +29771,32 @@ async function asaasPgAprovGarantirModelo(escritorioId: number): Promise<{ statu
   console.log(`[aprovacao-pg] escritório ${escritorioId}: modelo ${ASAAS_PG_APROV_TEMPLATE} criado na Meta (${novo.status})`);
   return { status: novo.status, motivo: null, criado: true };
 }
+// Ligada com aprovador válido: só ele (o dono) vê e mexe na configuração — senão outro Administrador desligaria pra
+// pagar direto; e os números dos aprovadores não aparecem pra mais ninguém. Desligada, ou sem aprovador válido:
+// qualquer Administrador liga — e vira o dono.
+function asaasPgAprovPodeConfigurar(user: any): boolean {
+  const est = asaasPgAprovEstado(user.escritorioId);
+  return user.perfil === "Administrador" && (!est.cfg.ativo || !est.aprovador || est.aprovador.id === user.id);
+}
+const asaasPgAprovSoDono = (user: any) => ({ error: `Só ${asaasPgAprovEstado(user.escritorioId).aprovador?.nome || "o aprovador"} mexe na aprovação de pagamentos.` });
 function asaasPgAprovPublica(user: any) {
   const est = asaasPgAprovEstado(user.escritorioId);
   const wa = getWhatsappConfig(user.escritorioId);
   const souAprovador = !!est.aprovador && est.aprovador.id === user.id;
   return {
     ativo: !!est.cfg.ativo, ativa: est.ativa, aprovador: est.aprovador, souAprovador,
-    // Ligada com aprovador válido: só ele mexe (senão outro Administrador desligaria pra pagar direto). Desligada, ou
-    // sem aprovador válido: qualquer Administrador liga — e vira o aprovador.
-    podeAlterar: user.perfil === "Administrador" && (!est.cfg.ativo || !est.aprovador || souAprovador),
+    podeAlterar: asaasPgAprovPodeConfigurar(user),
     telefone: est.cfg.telefone || "",
+    // Outros aprovadores (nome + WhatsApp): com eles, o pagamento só sai quando todos aprovam.
+    aprovadores: sqlite.prepare(`SELECT nome, telefone FROM asaas_pg_aprovadores WHERE escritorio_id = ? ORDER BY id`).all(user.escritorioId),
     whatsappConfigurado: !!(wa.phone_number_id && wa.access_token_cifrado),
     assinaturaConfigurada: !!wa.app_secret_cifrado,
   };
 }
 app.get("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requireAdmin, (req, res) => {
-  res.json(asaasPgAprovPublica((req as any).user));
+  const user = (req as any).user;
+  if (!asaasPgAprovPodeConfigurar(user)) return res.status(403).json(asaasPgAprovSoDono(user));
+  res.json(asaasPgAprovPublica(user));
 });
 app.put("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requireAdmin, async (req, res) => {
   const user = (req as any).user;
@@ -29659,10 +29807,46 @@ app.put("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requi
   if (ativo && tel.length !== 10 && tel.length !== 11) return res.status(400).json({ error: "Informe o WhatsApp do aprovador com DDD, ex.: (11) 98765-4321." });
   if (ativo && !atual.whatsappConfigurado) return res.status(400).json({ error: "Configure antes o WhatsApp da Meta (Configurações › WhatsApp)." });
   const cfg = asaasPgAprovCfg(user.escritorioId);
-  // Quem liga vira o aprovador: é o WhatsApp dele que recebe os pedidos, e só ele paga direto.
-  sqlite.prepare(`INSERT INTO asaas_pg_aprovacao_cfg (escritorio_id, ativo, aprovador_user_id, telefone, atualizado_em, atualizado_por) VALUES (?, ?, ?, ?, datetime('now'), ?)
-    ON CONFLICT(escritorio_id) DO UPDATE SET ativo = excluded.ativo, aprovador_user_id = excluded.aprovador_user_id, telefone = excluded.telefone, atualizado_em = excluded.atualizado_em, atualizado_por = excluded.atualizado_por`)
-    .run(user.escritorioId, ativo ? 1 : 0, ativo ? user.id : cfg.aprovador_user_id || null, tel || cfg.telefone || null, user.nome || user.email || "");
+  // Outros aprovadores (nome + WhatsApp). Linha sem nome e sem número é ignorada; número repetido (inclusive o do dono)
+  // não pode — cada voto é de um número. Sem a lista no corpo, ficam os que já estão salvos.
+  const antes = asaasPgAprovadores(user.escritorioId).map((p) => p.chave).sort().join(",");
+  const outros: { nome: string; telefone: string }[] = [];
+  if (Array.isArray(req.body?.aprovadores)) {
+    for (const x of req.body.aprovadores.slice(0, 50)) {
+      const nome = String(x?.nome || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      const t = String(x?.telefone || "").replace(/\D/g, "").replace(/^55(?=\d{10,11}$)/, "");
+      if (!nome && !t) continue;
+      if (!nome) return res.status(400).json({ error: "Informe o nome de cada aprovador." });
+      if (t.length !== 10 && t.length !== 11) return res.status(400).json({ error: `Informe o WhatsApp de ${nome} com DDD, ex.: (11) 98765-4321.` });
+      outros.push({ nome, telefone: t });
+    }
+  } else outros.push(...(sqlite.prepare(`SELECT nome, telefone FROM asaas_pg_aprovadores WHERE escritorio_id = ? ORDER BY id`).all(user.escritorioId) as any[]));
+  if (outros.length > ASAAS_PG_APROV_MAX_OUTROS) return res.status(400).json({ error: `São no máximo ${ASAAS_PG_APROV_MAX_OUTROS} outros aprovadores.` });
+  const chaves = [asaasPgTelChave(tel || cfg.telefone), ...outros.map((x) => asaasPgTelChave(x.telefone))];
+  const rep = chaves.findIndex((c, i) => i > 0 && chaves.indexOf(c) !== i);
+  if (rep > 0) return res.status(400).json({ error: `O WhatsApp de ${outros[rep - 1].nome} é o mesmo de outro aprovador. Cada aprovador precisa de um número diferente.` });
+  // Quem liga vira o dono da aprovação: é o WhatsApp dele que recebe os pedidos (junto com os outros aprovadores), e só
+  // ele paga direto e mexe aqui.
+  sqlite.exec("BEGIN");
+  try {
+    sqlite.prepare(`INSERT INTO asaas_pg_aprovacao_cfg (escritorio_id, ativo, aprovador_user_id, telefone, atualizado_em, atualizado_por) VALUES (?, ?, ?, ?, datetime('now'), ?)
+      ON CONFLICT(escritorio_id) DO UPDATE SET ativo = excluded.ativo, aprovador_user_id = excluded.aprovador_user_id, telefone = excluded.telefone, atualizado_em = excluded.atualizado_em, atualizado_por = excluded.atualizado_por`)
+      .run(user.escritorioId, ativo ? 1 : 0, ativo ? user.id : cfg.aprovador_user_id || null, tel || cfg.telefone || null, user.nome || user.email || "");
+    // Mantém a linha de quem continua (mesmo número), cria a de quem entrou, apaga a de quem saiu.
+    const existentes = sqlite.prepare(`SELECT id, telefone FROM asaas_pg_aprovadores WHERE escritorio_id = ?`).all(user.escritorioId) as any[];
+    const manter = new Set<number>();
+    for (const x of outros) {
+      const ex = existentes.find((e) => !manter.has(e.id) && asaasPgTelChave(e.telefone) === asaasPgTelChave(x.telefone));
+      if (ex) { manter.add(ex.id); sqlite.prepare(`UPDATE asaas_pg_aprovadores SET nome = ?, telefone = ? WHERE id = ?`).run(x.nome, x.telefone, ex.id); }
+      else manter.add(Number(sqlite.prepare(`INSERT INTO asaas_pg_aprovadores (escritorio_id, nome, telefone) VALUES (?, ?, ?)`).run(user.escritorioId, x.nome, x.telefone).lastInsertRowid));
+    }
+    for (const e of existentes) if (!manter.has(e.id)) sqlite.prepare(`DELETE FROM asaas_pg_aprovadores WHERE id = ?`).run(e.id);
+    sqlite.exec("COMMIT");
+  } catch (e) {
+    sqlite.exec("ROLLBACK");
+    throw e;
+  }
+  const mudouLista = asaasPgAprovadores(user.escritorioId).map((p) => p.chave).sort().join(",") !== antes;
   let cancelados = 0;
   if (!ativo) {
     // Desligou: pedidos em aberto não têm mais quem aprove — os títulos voltam pra "A enviar".
@@ -29670,15 +29854,17 @@ app.put("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requi
       if (asaasPgAprovacaoEncerrar(a.id, "cancelado", user.nome || "", "sistema", `Pedido de aprovação nº ${a.id} cancelado: a aprovação por WhatsApp foi desligada. Envie de novo.`)) cancelados++;
     }
   }
-  // Trocou o WhatsApp do aprovador: a resposta só vale do número configurado, então o que foi pro número antigo não
-  // serve mais. A janela de 24 h era do número antigo; teste aguardando é cancelado; pedido de verdade aguardando vai
-  // de novo, agora pro número novo.
+  // Mudou quem aprova (o número do dono ou a lista de outros aprovadores): a resposta só vale de número da lista, então
+  // o que foi pros números antigos não serve mais. A janela de 24 h do dono era do número antigo; teste aguardando é
+  // cancelado; pedido de verdade aguardando vai de novo pra todos da lista nova — e as aprovações dadas antes da mudança
+  // deixam de valer (todos aprovam de novo).
   let reenviados = 0;
-  if (ativo && asaasPgTelChave(tel) !== asaasPgTelChave(cfg.telefone)) {
-    sqlite.prepare(`UPDATE asaas_pg_aprovacao_cfg SET ultimo_contato_em = NULL WHERE escritorio_id = ?`).run(user.escritorioId);
+  if (ativo && mudouLista) {
+    if (asaasPgTelChave(tel) !== asaasPgTelChave(cfg.telefone)) sqlite.prepare(`UPDATE asaas_pg_aprovacao_cfg SET ultimo_contato_em = NULL WHERE escritorio_id = ?`).run(user.escritorioId);
     sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET status = 'cancelado', decidido_em = datetime('now'), decidido_por = ?, decidido_via = 'sistema' WHERE escritorio_id = ? AND teste = 1 AND status = 'pendente'`).run(user.nome || "", user.escritorioId);
     for (const a of sqlite.prepare(`SELECT id FROM asaas_pg_aprovacoes WHERE escritorio_id = ? AND teste = 0 AND status = 'pendente' ORDER BY id`).all(user.escritorioId) as any[]) {
       if (!sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET telefone = ?, wamid = NULL, whatsapp_erro = NULL WHERE id = ? AND status = 'pendente'`).run(tel, a.id).changes) continue;
+      sqlite.prepare(`DELETE FROM asaas_pg_aprovacao_votos WHERE aprovacao_id = ?`).run(a.id);
       await asaasPgAprovacaoAvisar(a.id);
       reenviados++;
     }
@@ -29691,6 +29877,7 @@ app.put("/api/financeiro/asaas-pagamentos/aprovacao-config", blockCliente, requi
 // Confere o que a aprovação pelo WhatsApp precisa: modelo aprovado na Meta, avisos (webhook) chegando AQUI e assinatura.
 app.get("/api/financeiro/asaas-pagamentos/aprovacao-diagnostico", blockCliente, requireAdmin, async (req, res) => {
   const user = (req as any).user;
+  if (!asaasPgAprovPodeConfigurar(user)) return res.status(403).json(asaasPgAprovSoDono(user));
   const wa = getWhatsappConfig(user.escritorioId);
   const esperado = `${HON_APP_URL}/api/whatsapp/webhook`;
   const out: any = { assinatura: !!wa.app_secret_cifrado, modelo: null, webhook: null, ultimoAviso: wa.webhook_ultimo_em ? { em: wa.webhook_ultimo_em, assinatura: wa.webhook_ultima_assinatura || null } : null, numeroMeta: null, contato: null };
@@ -29722,12 +29909,14 @@ app.get("/api/financeiro/asaas-pagamentos/aprovacao-diagnostico", blockCliente, 
   res.json(out);
 });
 app.post("/api/financeiro/asaas-pagamentos/aprovacao-modelo", blockCliente, requireAdmin, async (req, res) => {
+  if (!asaasPgAprovPodeConfigurar((req as any).user)) return res.status(403).json(asaasPgAprovSoDono((req as any).user));
   try { res.json(await asaasPgAprovGarantirModelo((req as any).user.escritorioId)); }
   catch (e: any) { res.status(502).json({ error: `Meta: ${String(e?.message || e).slice(0, 300)}` }); }
 });
 // Aponta os avisos da conta do WhatsApp (mensagens recebidas e status) pra ESTE sistema — o endereço é sempre o daqui.
 app.post("/api/financeiro/asaas-pagamentos/aprovacao-webhook", blockCliente, requireAdmin, async (req, res) => {
   const user = (req as any).user;
+  if (!asaasPgAprovPodeConfigurar(user)) return res.status(403).json(asaasPgAprovSoDono(user));
   const wa = getWhatsappConfig(user.escritorioId);
   if (!wa.business_account_id || !wa.access_token_cifrado) return res.status(400).json({ error: "Falta o ID da conta do WhatsApp Business (WABA) ou o Access Token em Configurações › WhatsApp." });
   let verify = wa.webhook_verify_token as string | null;
@@ -29751,12 +29940,15 @@ app.post("/api/financeiro/asaas-pagamentos/aprovacao-teste", blockCliente, requi
   const id = Number(sqlite.prepare(`INSERT INTO asaas_pg_aprovacoes (escritorio_id, teste, ids_json, quantidade, total, solicitante_user_id, solicitante_nome, aprovador_user_id, telefone, token) VALUES (?, 1, '[]', 0, 0, ?, ?, ?, ?, ?)`)
     .run(user.escritorioId, user.id, user.nome || "", user.id, est.cfg.telefone, crypto.randomBytes(16).toString("hex")).lastInsertRowid);
   await asaasPgAprovacaoAvisar(id);
-  const a = sqlite.prepare(`SELECT whatsapp_erro FROM asaas_pg_aprovacoes WHERE id = ?`).get(id) as any;
-  if (a?.whatsapp_erro) {
+  const a = sqlite.prepare(`SELECT * FROM asaas_pg_aprovacoes WHERE id = ?`).get(id) as any;
+  const vs = asaasPgAprovacaoVotos(a);
+  // Não chegou a ninguém: o teste é cancelado e o erro aparece. Chegou a parte dos aprovadores: segue, e a tela diz quem
+  // ficou sem.
+  if (vs.every((v) => v.erro)) {
     sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET status = 'cancelado', decidido_em = datetime('now'), decidido_via = 'sistema' WHERE id = ? AND status = 'pendente'`).run(id);
-    return res.status(502).json({ error: a.whatsapp_erro });
+    return res.status(502).json({ error: a.whatsapp_erro || "Não consegui mandar a mensagem de teste." });
   }
-  res.json({ ok: true, id });
+  res.json({ ok: true, id, enviados: vs.filter((v) => !v.erro).map((v) => v.nome), falhas: vs.filter((v) => v.erro).map((v) => ({ nome: v.nome, erro: v.erro })) });
 });
 // Aprovar/recusar pela tela — só o aprovador.
 app.post("/api/financeiro/asaas-pagamentos/aprovacoes/:id/decidir", blockCliente, requireAdmin, async (req, res) => {
@@ -29765,7 +29957,10 @@ app.post("/api/financeiro/asaas-pagamentos/aprovacoes/:id/decidir", blockCliente
   if (!est.aprovador || est.aprovador.id !== user.id) return res.status(403).json({ error: `Só ${est.aprovador?.nome || "o aprovador"} aprova ou recusa pedidos de pagamento.` });
   const decisao = req.body?.decisao === "aprovar" ? "aprovar" : req.body?.decisao === "recusar" ? "recusar" : null;
   if (!decisao) return res.status(400).json({ error: "Decisão inválida." });
-  const r = await asaasPgAprovacaoDecidir(Number(req.params.id), user.escritorioId, decisao, "sistema");
+  // Pela tela vale o voto do dono; com outros aprovadores, o pagamento ainda espera os votos deles.
+  const dono = asaasPgAprovadores(user.escritorioId).find((p) => p.dono) || { nome: est.aprovador.nome, chave: asaasPgTelChave(est.cfg.telefone) };
+  const r = await asaasPgAprovacaoVotar(Number(req.params.id), user.escritorioId, dono, decisao, "sistema");
+  if (r.final) await asaasPgAprovacaoAvisarOutros(Number(req.params.id), user.escritorioId, dono.chave, `${r.mensagem}\n(decisão de ${dono.nome}, pela tela do sistema)`);
   if (!r.ok) return res.status(409).json({ error: r.mensagem });
   res.json({ ok: true, mensagem: r.mensagem });
 });
@@ -29816,7 +30011,7 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
     await asaasPgAprovacaoAvisar(aprovacaoId);
     const a = sqlite.prepare(`SELECT whatsapp_erro FROM asaas_pg_aprovacoes WHERE id = ?`).get(aprovacaoId) as any;
     console.log(`[aprovacao-pg] ${por} pediu a aprovação nº ${aprovacaoId}: ${linhas.length} pagamento(s), total ${total.toFixed(2)}${a?.whatsapp_erro ? " — o WhatsApp falhou" : ""}`);
-    return res.json({ ok: true, aprovacao: { id: aprovacaoId, aprovador: aprov.aprovador!.nome, whatsappErro: a?.whatsapp_erro || null } });
+    return res.json({ ok: true, aprovacao: { id: aprovacaoId, aprovador: asaasPgNomesLista(asaasPgAprovadores(user.escritorioId).map((p) => p.nome)) || aprov.aprovador!.nome, whatsappErro: a?.whatsapp_erro || null } });
   }
   try {
     const saldo = await asaas.consultarSaldo(cred);
@@ -35000,7 +35195,9 @@ app.post("/api/whatsapp/webhook", (req, res) => {
               const aviso = foraDaJanela
                 ? "A mensagem não chegou: sem o modelo aprovado na Meta, ela só é entregue se o aprovador tiver escrito para o número da Meta nas últimas 24 h. Basta ele mandar qualquer mensagem para esse número: os pedidos aguardando chegam na hora, com os botões."
                 : `A mensagem não foi entregue: ${erroTexto || "falha na entrega"}`;
-              sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET whatsapp_erro = ? WHERE id = ? AND (wamid IS NULL OR wamid = ?)`).run(aviso.slice(0, 300), msg.origem_id, s.id);
+              // Falha da mensagem de um aprovador (pelo wamid); o pedido mostra o resumo. Pedido antigo, sem votos: como antes.
+              if (sqlite.prepare(`UPDATE asaas_pg_aprovacao_votos SET whatsapp_erro = ? WHERE aprovacao_id = ? AND wamid = ? AND decisao IS NULL`).run(aviso.slice(0, 300), msg.origem_id, s.id).changes) asaasPgAprovacaoResumirErro(Number(msg.origem_id));
+              else if (!sqlite.prepare(`SELECT 1 FROM asaas_pg_aprovacao_votos WHERE aprovacao_id = ? LIMIT 1`).get(msg.origem_id)) sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET whatsapp_erro = ? WHERE id = ? AND (wamid IS NULL OR wamid = ?)`).run(aviso.slice(0, 300), msg.origem_id, s.id);
             }
           }
         }
