@@ -18594,6 +18594,9 @@ async function renderHonorarios(){
       <div class="field" style="min-width:280px; margin-bottom:0;"><label>Buscar</label><input id="honBusca" type="search" placeholder="Empresa, valor, ativo…" autocomplete="off"></div>
       <div class="field" style="min-width:190px; margin-bottom:0;"><label>Inadimplência</label><select id="honFiltroInad"><option value="">Todas</option><option value="sim">Só inadimplentes</option><option value="nao">Só em dia</option></select></div>
       <div id="honContagem" style="font-size:12px; color:var(--ink-soft); padding-bottom:10px;"></div>
+      <div style="flex:1;"></div>
+      <button class="btn" id="honAnoPainel" style="margin-bottom:2px;">📅 Acompanhar pagamentos</button>
+      ${can('financeiro','postar')?`<button class="btn primary" id="honAnoGerar" style="margin-bottom:2px;">🏦 Gerar boletos do ano</button>`:''}
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
@@ -18611,6 +18614,8 @@ async function renderHonorarios(){
       </table>
     </div>
   `;
+  document.getElementById('honAnoPainel').addEventListener('click', ()=>honAnoPainel(null));
+  const btnAno = document.getElementById('honAnoGerar'); if(btnAno) btnAno.addEventListener('click', ()=>honAnoGerarModal());
   // Empresa INATIVA não aparece aqui (nem entra no somatório), mesmo que tenha honorário configurado.
   const empPorId = new Map(empresas.map(e=>[e.id, e]));
   const linhas = [...items.filter(h=>empPorId.has(h.empresa_id)).map(h=>({...h, nome:h.empresaNome})), ...semHonorario.map(e=>({empresa_id:e.id, nome:e.nome, valor:0, dia_vencimento:10, ativo:0, observacao:''}))];
@@ -19155,6 +19160,149 @@ function honAsaasLigarAcoes(raiz, basePath, recarregar){
     try{ await navigator.clipboard.writeText(b.dataset.asaasCopiar); toast((b.dataset.asaasOque||'Linha digitável')+' copiado(a).','ok'); }
     catch(_){ toast('Não consegui copiar.','err'); }
   }));
+}
+// ---- Boletos do ano inteiro + acompanhamento dos pagamentos (Honorários por empresa) ----
+const HON_ANO_MES = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+const HON_ANO_SIT = { pago:['Pago','#1f8a5b','#e3f5ec'], boleto:['A vencer','#8a6a12','#fbf3dc'], sem_boleto:['Sem boleto','#6E6E73','#f0f0f3'], atrasado:['Atrasado','#c0392b','#fbe6e3'], cancelado:['Cancelado','#9a9aa0','#f5f5f7'] };
+const HON_FORMAS_FORA = ['Pix direto na conta','Transferência bancária','Depósito','Dinheiro','Outra forma'];
+function honAnoPadrao(){ const h = new Date(); return h.getMonth()>=10 ? h.getFullYear()+1 : h.getFullYear(); }
+async function honAnoGerarModal(aoTerminar){
+  const anoAtual = new Date().getFullYear();
+  openModal(`
+    <h3>Gerar boletos do ano</h3>
+    <p style="font-size:13px; margin:0 0 10px;">Cria os lançamentos e os boletos no Asaas de todos os meses do ano que ainda não venceram, para cada empresa com honorário <b>ativo</b> e valor. Mês já pago, cancelado ou com boleto emitido não é refeito.</p>
+    <div class="field" style="max-width:200px;"><label>Ano</label><select id="haAno">${[anoAtual, anoAtual+1].map(a=>`<option value="${a}" ${a===honAnoPadrao()?'selected':''}>${a}</option>`).join('')}</select></div>
+    <div id="haResumo" style="font-size:13px;"><div class="empty-state" style="padding:10px;">Conferindo…</div></div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="haGerar" disabled>Gerar</button>
+    </div>`, '640px');
+  const elAno = document.getElementById('haAno'), btn = document.getElementById('haGerar');
+  let resumo = null;
+  async function simular(){
+    btn.disabled = true; document.getElementById('haResumo').innerHTML = '<div class="empty-state" style="padding:10px;">Conferindo…</div>';
+    try{ resumo = await api('/financeiro/lancamentos/boletos-asaas/gerar-ano', { method:'POST', body:{ ano:Number(elAno.value), simular:true } }); }
+    catch(e){ document.getElementById('haResumo').innerHTML = `<div style="color:#d64545;">${esc(e.message)}</div>`; return; }
+    const r = resumo;
+    document.getElementById('haResumo').innerHTML = `
+      <div class="card" style="padding:12px 14px; margin:0 0 8px;">
+        <div style="font-size:15px;"><b>${r.boletos}</b> boleto(s) de <b>${r.empresas}</b> empresa(s) — total <b>${fmtMoney(r.valorTotal)}</b></div>
+        <div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">${r.lancamentosNovos} lançamento(s) novo(s)${r.jaComBoleto?` · ${r.jaComBoleto} mês(es) já tinham boleto`:''}${r.mesesVencidos?` · ${r.mesesVencidos} mês(es) com vencimento já passado ficam de fora`:''}</div>
+      </div>
+      ${r.semValor.length?`<div style="font-size:12px; color:#8a6a12; margin-bottom:4px;">Sem valor de honorário (fora): ${r.semValor.map(esc).join(', ')}</div>`:''}
+      ${r.semCnpj.length?`<div style="font-size:12px; color:#c0392b; margin-bottom:4px;">Sem CNPJ/CPF no cadastro (fora): ${r.semCnpj.map(esc).join(', ')}</div>`:''}
+      ${r.boletos?`<label class="checkbox-row" style="margin-top:8px;"><input type="checkbox" id="haConf"> Conferi: gerar ${r.boletos} boleto(s) no Asaas do escritório.</label>
+      <div style="font-size:11.5px; color:var(--ink-soft);">Os boletos são gerados um por vez (alguns minutos). Pode fechar esta janela; o andamento aparece em "Acompanhar pagamentos".</div>`:'<div class="empty-state" style="padding:8px;">Nada a gerar neste ano.</div>'}`;
+    const conf = document.getElementById('haConf');
+    if(conf) conf.addEventListener('change', ()=>{ btn.disabled = !conf.checked; });
+  }
+  elAno.addEventListener('change', simular);
+  btn.addEventListener('click', async ()=>{
+    btn.disabled = true; btn.textContent = 'Iniciando…';
+    try{ const r = await api('/financeiro/lancamentos/boletos-asaas/gerar-ano', { method:'POST', body:{ ano:Number(elAno.value), boletosConfirmados:resumo.boletos } }); toast(`Gerando ${r.total} boleto(s) no Asaas…`,'ok'); honAnoPainel(Number(elAno.value), aoTerminar); }
+    catch(e){ toast(e.message,'err'); btn.textContent = 'Gerar'; simular(); }
+  });
+  simular();
+}
+// Quadro do ano: empresa × mês, com a situação de cada mensalidade. Atualiza sozinho enquanto há geração rodando.
+let HON_ANO_FILTRO = { busca:'', sit:'' };
+async function honAnoPainel(ano, aoFechar){
+  ano = ano || honAnoPadrao();
+  let d;
+  try{ d = await api('/financeiro/lancamentos/ano?ano='+ano); }catch(e){ return toast(e.message,'err'); }
+  const podeEditar = can('financeiro','editar'), podePostar = can('financeiro','postar');
+  const tot = { pago:0, aberto:0, atrasado:0, nPago:0, nAberto:0, nAtrasado:0 };
+  for(const e of d.empresas) for(const m of Object.values(e.meses)){
+    if(m.situacao==='pago'){ tot.pago+=m.valor; tot.nPago++; } else if(m.situacao==='atrasado'){ tot.atrasado+=m.valor; tot.nAtrasado++; } else if(m.situacao!=='cancelado'){ tot.aberto+=m.valor; tot.nAberto++; }
+  }
+  const dm = iso => iso ? iso.slice(8,10)+'/'+iso.slice(5,7) : '';
+  const cel = (e, mes) => {
+    const m = e.meses[mes];
+    if(!m) return `<td style="text-align:center; color:#c8c8cd;">—</td>`;
+    const [rot, cor, fundo] = HON_ANO_SIT[m.situacao];
+    const sub = m.situacao==='pago' ? (m.data_pagamento?dm(m.data_pagamento):'') + (m.forma_pagamento && !/Asaas/.test(m.forma_pagamento)?' · fora':'') : dm(m.vencimento);
+    return `<td style="padding:3px;"><button type="button" data-hacel="${m.id}" title="${esc(e.nome)} — ${HON_ANO_MES[mes-1]}/${ano}: ${rot}, ${fmtMoney(m.valor)}${m.forma_pagamento?' ('+esc(m.forma_pagamento)+')':''}" style="width:100%; min-width:64px; border:1px solid ${cor}33; background:${fundo}; color:${cor}; border-radius:7px; padding:4px 2px; cursor:pointer; font-size:10.5px; line-height:1.25;"><b>${rot}</b><br>${sub}</button></td>`;
+  };
+  const sitDaEmpresa = e => { const v = Object.values(e.meses); return v.some(m=>m.situacao==='atrasado') ? 'atrasado' : v.some(m=>m.situacao==='sem_boleto') ? 'sem_boleto' : ''; };
+  openModal(`
+    <h3 style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">Pagamentos de honorários
+      <select id="hpAno" style="font-size:14px; padding:3px 6px;">${[d.ano-1, d.ano, d.ano+1].map(a=>`<option value="${a}" ${a===d.ano?'selected':''}>${a}</option>`).join('')}</select></h3>
+    <div id="hpLote"></div>
+    <div class="row" style="gap:10px; margin:0 0 10px; flex-wrap:wrap;">
+      <div class="card" style="padding:8px 14px; margin:0;"><div style="font-size:11px; color:var(--ink-soft);">Recebido (${tot.nPago})</div><b style="color:#1f8a5b;">${fmtMoney(tot.pago)}</b></div>
+      <div class="card" style="padding:8px 14px; margin:0;"><div style="font-size:11px; color:var(--ink-soft);">A vencer (${tot.nAberto})</div><b>${fmtMoney(tot.aberto)}</b></div>
+      <div class="card" style="padding:8px 14px; margin:0;"><div style="font-size:11px; color:var(--ink-soft);">Atrasado (${tot.nAtrasado})</div><b style="color:#c0392b;">${fmtMoney(tot.atrasado)}</b></div>
+      <div style="flex:1;"></div>
+      <div class="field" style="margin:0; min-width:220px;"><label>Buscar empresa</label><input id="hpBusca" type="search" value="${esc(HON_ANO_FILTRO.busca)}"></div>
+      <div class="field" style="margin:0; min-width:170px;"><label>Mostrar</label><select id="hpSit"><option value="">Todas</option><option value="atrasado">Com atraso</option><option value="sem_boleto">Com mês sem boleto</option></select></div>
+    </div>
+    <div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:6px;">A situação entra sozinha quando o cliente paga o boleto (aviso do Asaas, conferido também a cada 15 min). Pagou por Pix/transferência direto na conta? Clique no mês e dê baixa por outra forma.</div>
+    <div style="max-height:62vh; overflow:auto; border:1px solid var(--rule); border-radius:10px;">
+      <table class="data-table" style="font-size:12px;">
+        <thead style="position:sticky; top:0; background:var(--surface,#fff); z-index:1;"><tr><th style="min-width:220px;">Empresa</th>${HON_ANO_MES.map(m=>`<th style="text-align:center; padding:6px 2px;">${m}</th>`).join('')}</tr></thead>
+        <tbody>${d.empresas.length ? d.empresas.map(e=>`<tr data-hpbusca="${esc(normalizaTxt(e.nome))}" data-hpsit="${sitDaEmpresa(e)}"><td style="white-space:normal;">${esc(e.nome)}${e.inadimplente?' <span class="tag bad">Inadimplente</span>':''}<div style="font-size:10.5px; color:var(--ink-soft);">${e.valorMensal?fmtMoney(e.valorMensal)+'/mês':'honorário inativo'}</div></td>${HON_ANO_MES.map((_,i)=>cel(e,i+1)).join('')}</tr>`).join('') : `<tr><td colspan="13"><div class="empty-state">Nenhum honorário neste ano.</div></td></tr>`}</tbody>
+      </table>
+    </div>
+    <div class="modal-actions">${podePostar?`<button class="btn" id="hpGerar">🏦 Gerar boletos do ano</button>`:''}<button class="btn primary" id="hpFechar">Fechar</button></div>`, 'min(1450px, 96vw)');
+  const filtrar = ()=>{ const q = normalizaTxt(HON_ANO_FILTRO.busca), s = HON_ANO_FILTRO.sit; document.querySelectorAll('tr[data-hpbusca]').forEach(tr=>{ tr.style.display = (!q || tr.dataset.hpbusca.includes(q)) && (!s || tr.dataset.hpsit===s || (s==='sem_boleto' && tr.querySelector('[data-hacel]') && tr.innerHTML.includes('Sem boleto'))) ? '' : 'none'; }); };
+  document.getElementById('hpSit').value = HON_ANO_FILTRO.sit;
+  document.getElementById('hpBusca').addEventListener('input', ev=>{ HON_ANO_FILTRO.busca = ev.target.value; filtrar(); });
+  document.getElementById('hpSit').addEventListener('change', ev=>{ HON_ANO_FILTRO.sit = ev.target.value; filtrar(); });
+  filtrar();
+  document.getElementById('hpAno').addEventListener('change', ev=>honAnoPainel(Number(ev.target.value), aoFechar));
+  document.getElementById('hpFechar').addEventListener('click', ()=>{ closeModal(); if(aoFechar) aoFechar(); });
+  const g = document.getElementById('hpGerar'); if(g) g.addEventListener('click', ()=>honAnoGerarModal(aoFechar));
+  const todos = {}; for(const e of d.empresas) for(const [mes, m] of Object.entries(e.meses)) todos[m.id] = { ...m, empresaNome:e.nome, mes:Number(mes) };
+  document.querySelectorAll('[data-hacel]').forEach(b=>b.addEventListener('click', ()=>honAnoDetalhe(todos[b.dataset.hacel], d.ano, podeEditar, podePostar, aoFechar)));
+  // Andamento da geração em lote: mostra e recarrega o quadro quando terminar.
+  const lote = d.lote;
+  const box = document.getElementById('hpLote');
+  if(lote && lote.total && (lote.rodando || lote.competencia===String(d.ano))){
+    box.innerHTML = `<div class="card" style="padding:8px 14px; margin:0 0 10px; ${lote.erros.length?'border-left:4px solid #d64545;':''}">🏦 ${lote.rodando?'Gerando boletos no Asaas…':'Geração concluída:'} <b>${lote.gerados}</b> de <b>${lote.total}</b>${lote.erros.length?` · <b style="color:#d64545;">${lote.erros.length} com erro</b> <details style="display:inline;"><summary style="cursor:pointer; display:inline;">ver</summary><ul style="margin:4px 0 0 18px; font-size:11.5px;">${lote.erros.map(x=>`<li>${esc(x.empresa)}: ${esc(x.erro)}</li>`).join('')}</ul></details>`:''}${lote.rodando&&podePostar?` <button class="btn small" id="hpParar" style="margin-left:8px;">Parar</button>`:''}</div>`;
+    const p = document.getElementById('hpParar'); if(p) p.addEventListener('click', async ()=>{ await api('/financeiro/lancamentos/boletos-asaas/parar', { method:'POST' }); toast('A geração para depois do boleto atual.','ok'); });
+    if(lote.rodando) setTimeout(()=>{ if(document.getElementById('hpLote')) honAnoPainel(d.ano, aoFechar); }, 4000);
+  }
+}
+function honAnoDetalhe(m, ano, podeEditar, podePostar, aoFechar){
+  const [rot, cor] = HON_ANO_SIT[m.situacao];
+  const voltar = ()=>honAnoPainel(ano, aoFechar);
+  const pago = m.situacao==='pago', aberto = m.situacao!=='pago' && m.situacao!=='cancelado';
+  const hoje = new Date(Date.now()-3*3600000).toISOString().slice(0,10);
+  openModal(`
+    <h3>${esc(m.empresaNome)} — ${HON_ANO_MES[m.mes-1]}/${ano}</h3>
+    <div class="row" style="gap:18px; flex-wrap:wrap; font-size:13px; margin-bottom:10px;">
+      <div><div style="font-size:11px; color:var(--ink-soft);">Valor</div><b>${fmtMoney(m.valor)}</b></div>
+      <div><div style="font-size:11px; color:var(--ink-soft);">Vencimento</div><b>${fmtDateIso(m.vencimento)}</b>${m.asaas_vencimento&&m.asaas_vencimento!==m.vencimento?`<div style="font-size:11px; color:var(--ink-soft);">boleto: ${fmtDateIso(m.asaas_vencimento)}</div>`:''}</div>
+      <div><div style="font-size:11px; color:var(--ink-soft);">Situação</div><b style="color:${cor};">${rot}</b>${pago?`<div style="font-size:11.5px;">${m.data_pagamento?fmtDateIso(m.data_pagamento.slice(0,10)):''}${m.forma_pagamento?' · '+esc(m.forma_pagamento):''}</div>`:''}</div>
+    </div>
+    ${m.observacao?`<div style="font-size:12px; color:var(--ink-soft); margin-bottom:10px;">Obs.: ${esc(m.observacao)}</div>`:''}
+    <div id="hdBoleto" style="margin-bottom:12px;">${m.asaas_payment_id ? honAsaasCelulaHtml({ ...m, boleto_path:m.temPdf?'1':null }, '/api/financeiro/lancamentos/'+m.id+'/boleto', podeEditar, false)
+      : (aberto && podePostar ? `<button class="btn small" data-asaas-gerar="${m.id}">🏦 Gerar boleto</button>` : '')}</div>
+    ${aberto && podeEditar ? `
+    <div class="card" style="padding:12px 14px; margin:0;">
+      <div style="font-weight:600; margin-bottom:6px;">Recebido por outra forma</div>
+      <div style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;">Cliente pagou por Pix, transferência ou depósito direto na conta, sem usar o boleto.${m.asaas_payment_id?' O boleto no Asaas é baixado como recebido, sem tarifa, e o cliente não consegue mais pagá-lo.':''}</div>
+      <div class="row" style="gap:10px; flex-wrap:wrap;">
+        <div class="field" style="flex:1; min-width:150px;"><label>Data do recebimento</label>${dateInputHtml('hdData', hoje)}</div>
+        <div class="field" style="flex:1; min-width:180px;"><label>Forma</label><select id="hdForma">${HON_FORMAS_FORA.map(f=>`<option>${f}</option>`).join('')}</select></div>
+      </div>
+      <div class="field"><label>Observação (opcional)</label><input id="hdObs" maxlength="200" placeholder="Ex.: Pix na Cresol, comprovante no WhatsApp"></div>
+      <button class="btn primary" id="hdBaixar">Dar baixa como pago</button>
+    </div>` : ''}
+    <div class="modal-actions"><button class="btn" id="hdVoltar">← Voltar ao quadro</button></div>`, '620px');
+  document.getElementById('hdVoltar').addEventListener('click', voltar);
+  honAsaasLigarAcoes(document.getElementById('hdBoleto'), '/financeiro/lancamentos', voltar);
+  if(document.getElementById('hdData')) setupDatePicker('hdData','hdData_text');
+  const b = document.getElementById('hdBaixar');
+  if(b) b.addEventListener('click', async ()=>{
+    const data = document.getElementById('hdData').value, forma = document.getElementById('hdForma').value, obs = document.getElementById('hdObs').value.trim();
+    if(!data) return toast('Informe a data do recebimento.','err');
+    b.disabled = true;
+    try{
+      await api('/financeiro/lancamentos/'+m.id, { method:'PUT', body:{ status:'pago', dataPagamento:data, formaPagamento:forma, observacao: obs ? (m.observacao ? m.observacao+' | ' : '')+obs : m.observacao } });
+      toast('Baixa registrada.','ok'); voltar();
+    }catch(e){ toast(e.message,'err'); b.disabled = false; }
+  });
 }
 // ---- Cobranças avulsas de honorários: serviço extra, fora da mensalidade, com boleto pelo Asaas do escritório ----
 async function renderHonorariosAvulsas(){

@@ -30724,6 +30724,106 @@ app.post("/api/financeiro/lancamentos/boletos-asaas/gerar", blockCliente, requir
 app.get("/api/financeiro/lancamentos/boletos-asaas/status", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   res.json(honAsaasLotes.get((req as any).user.escritorioId) || { rodando: false, competencia: "", total: 0, gerados: 0, erros: [] });
 });
+// ---- Boletos do ANO inteiro + acompanhamento (pedido de 2026-12-21) ----
+// Gera de uma vez os lançamentos e os boletos de todos os meses do ano que ainda não venceram, para as empresas
+// com honorário ativo e valor. Nada é refeito: mês que já tem lançamento pago/cancelado ou boleto emitido fica como
+// está. Roda em fila (um boleto por vez) no mesmo controle do lote do mês, então os dois não correm juntos.
+function honAnoPlano(escritorioId: number, ano: number, empresaIds: number[] | null) {
+  const hoje = honHojeSp();
+  const hons = (sqlite.prepare(`SELECT h.*, e.nome, e.cnpj FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE h.ativo = 1 AND e.ativo = 1 AND e.escritorio_id = ? ORDER BY e.nome`).all(escritorioId) as any[])
+    .filter((h) => !empresaIds || empresaIds.includes(h.empresa_id));
+  const existentes = new Map<string, any>();
+  for (const l of sqlite.prepare(`SELECT l.* FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id WHERE e.escritorio_id = ? AND l.competencia LIKE ?`).all(escritorioId, `${ano}-%`) as any[]) existentes.set(`${l.empresa_id}|${l.competencia}`, l);
+  const criar: { empresaId: number; nome: string; competencia: string; vencimento: string; valor: number }[] = [];
+  const boletosDeExistentes: { id: number; nome: string }[] = [];
+  const semValor: string[] = [], semCnpj: string[] = [];
+  let jaComBoleto = 0, mesesVencidos = 0, valorTotal = 0;
+  const empresasComBoleto = new Set<number>();
+  for (const h of hons) {
+    if (!String(h.cnpj || "").replace(/\D/g, "")) { semCnpj.push(h.nome); continue; }
+    for (let mes = 1; mes <= 12; mes++) {
+      const competencia = `${ano}-${String(mes).padStart(2, "0")}`;
+      const dia = Math.min(Number(h.dia_vencimento) || 10, new Date(ano, mes, 0).getDate());
+      const ex = existentes.get(`${h.empresa_id}|${competencia}`);
+      const vencimento = ex ? ex.vencimento : `${competencia}-${String(dia).padStart(2, "0")}`;
+      if (vencimento < hoje) { mesesVencidos++; continue; }
+      if (ex) {
+        if (ex.asaas_payment_id) { jaComBoleto++; continue; }
+        if (!["pendente", "atrasado"].includes(ex.status) || !(Number(ex.valor) > 0)) continue;
+        boletosDeExistentes.push({ id: ex.id, nome: h.nome }); valorTotal += Number(ex.valor); empresasComBoleto.add(h.empresa_id);
+      } else {
+        if (!(Number(h.valor) > 0)) { if (!semValor.includes(h.nome)) semValor.push(h.nome); continue; }
+        criar.push({ empresaId: h.empresa_id, nome: h.nome, competencia, vencimento, valor: Number(h.valor) }); valorTotal += Number(h.valor); empresasComBoleto.add(h.empresa_id);
+      }
+    }
+  }
+  return { criar, boletosDeExistentes, resumo: { ano, boletos: criar.length + boletosDeExistentes.length, lancamentosNovos: criar.length, empresas: empresasComBoleto.size, valorTotal: Math.round(valorTotal * 100) / 100, jaComBoleto, mesesVencidos, semValor, semCnpj } };
+}
+app.post("/api/financeiro/lancamentos/boletos-asaas/gerar-ano", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
+  const user = (req as any).user;
+  const ano = Number(req.body?.ano);
+  if (!Number.isInteger(ano) || ano < 2024 || ano > 2100) return res.status(400).json({ error: "Informe o ano." });
+  let empresaIds: number[] | null = Array.isArray(req.body?.empresaIds) && req.body.empresaIds.length ? req.body.empresaIds.map((x: any) => Number(x)).filter((x: number) => x > 0) : null;
+  const visiveis = empresasVisiveis(user);
+  if (visiveis !== null) empresaIds = (empresaIds || visiveis).filter((id) => visiveis.includes(id));
+  const plano = honAnoPlano(user.escritorioId, ano, empresaIds);
+  if (req.body?.simular) return res.json({ ok: true, simulacao: true, ...plano.resumo });
+  // A tela confirma a quantidade que mostrou: se mudou no meio (outro usuário gerou, valor alterado), não sai nada.
+  if (Number(req.body?.boletosConfirmados) !== plano.resumo.boletos) return res.status(409).json({ error: "A quantidade de boletos mudou desde a conferência. Confira de novo." });
+  if (!plano.resumo.boletos) return res.status(400).json({ error: "Não há boleto a gerar neste ano." });
+  if (honAsaasLotes.get(user.escritorioId)?.rodando) return res.status(409).json({ error: "Já há uma geração de boletos em andamento. Aguarde terminar." });
+  try { honAsaasCred(user.escritorioId); } catch (e: any) { return res.status(400).json({ error: e.message }); }
+  const insert = sqlite.prepare(`INSERT OR IGNORE INTO honorarios_lancamentos (empresa_id, competencia, valor, vencimento, status) VALUES (?, ?, ?, ?, 'pendente')`);
+  const fila: { id: number; nome: string }[] = [...plano.boletosDeExistentes];
+  for (const c of plano.criar) {
+    insert.run(c.empresaId, c.competencia, c.valor, c.vencimento);
+    const l = sqlite.prepare(`SELECT id, status, asaas_payment_id FROM honorarios_lancamentos WHERE empresa_id = ? AND competencia = ?`).get(c.empresaId, c.competencia) as any;
+    if (l && l.status === "pendente" && !l.asaas_payment_id) fila.push({ id: l.id, nome: `${c.nome} — ${c.competencia.slice(5)}/${c.competencia.slice(0, 4)}` });
+  }
+  const lote: any = { rodando: true, competencia: String(ano), total: fila.length, gerados: 0, erros: [] as { empresa: string; erro: string }[], parar: false };
+  honAsaasLotes.set(user.escritorioId, lote);
+  void (async () => {
+    for (const l of fila) {
+      if (lote.parar) break;
+      try { await honAsaasGerarBoleto("lancamento", l.id, user.escritorioId); lote.gerados++; }
+      catch (e: any) { lote.erros.push({ empresa: l.nome, erro: String(e.message || e) }); sqlite.prepare(`UPDATE honorarios_lancamentos SET asaas_erro = ? WHERE id = ? AND asaas_payment_id IS NULL`).run(String(e.message || e).slice(0, 300), l.id); }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    lote.rodando = false;
+    console.log(`[honorarios-asaas] boletos do ano ${ano} (escritório ${user.escritorioId}, por ${user.nome || user.email}): ${lote.gerados} de ${lote.total}, ${lote.erros.length} erro(s)${lote.parar ? " — interrompido" : ""}`);
+  })();
+  res.json({ ok: true, total: fila.length });
+});
+app.post("/api/financeiro/lancamentos/boletos-asaas/parar", blockCliente, requirePermissao("financeiro", "postar"), (req, res) => {
+  const lote: any = honAsaasLotes.get((req as any).user.escritorioId);
+  if (lote?.rodando) lote.parar = true;
+  res.json({ ok: true });
+});
+// Quadro do ano: uma linha por empresa, um quadrinho por mês (pago, a vencer, atrasado, sem boleto).
+app.get("/api/financeiro/lancamentos/ano", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const ano = Number(req.query.ano);
+  if (!Number.isInteger(ano)) return res.status(400).json({ error: "Informe o ano." });
+  const hoje = honHojeSp();
+  const visiveis = empresasVisiveis(user);
+  const lancs = (sqlite.prepare(
+    `SELECT l.id, l.empresa_id, l.competencia, l.valor, l.vencimento, l.status, l.data_pagamento, l.forma_pagamento, l.observacao, l.boleto_path,
+            l.asaas_payment_id, l.asaas_status, l.asaas_invoice_url, l.asaas_linha_digitavel, l.asaas_vencimento, l.asaas_erro
+     FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id WHERE e.escritorio_id = ? AND l.competencia LIKE ?`
+  ).all(user.escritorioId, `${ano}-%`) as any[]).filter((l) => visiveis === null || visiveis.includes(l.empresa_id));
+  const empresas = new Map<number, any>();
+  for (const h of sqlite.prepare(`SELECT h.empresa_id, h.valor, h.ativo, h.inadimplente, h.dia_vencimento, e.nome FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.ativo = 1 AND e.escritorio_id = ?`).all(user.escritorioId) as any[]) {
+    if (visiveis !== null && !visiveis.includes(h.empresa_id)) continue;
+    if (h.ativo && Number(h.valor) > 0) empresas.set(h.empresa_id, { empresaId: h.empresa_id, nome: h.nome, valorMensal: h.valor, ativo: true, inadimplente: !!h.inadimplente, meses: {} });
+  }
+  for (const l of lancs) {
+    if (!empresas.has(l.empresa_id)) empresas.set(l.empresa_id, { empresaId: l.empresa_id, nome: (sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(l.empresa_id) as any)?.nome || "", valorMensal: 0, ativo: false, inadimplente: false, meses: {} });
+    // "atrasado" é calculado pela data: o status só vira atrasado no banco quando o Asaas avisa.
+    const situacao = l.status === "pago" ? "pago" : l.status === "cancelado" ? "cancelado" : l.vencimento < hoje ? "atrasado" : l.asaas_payment_id ? "boleto" : "sem_boleto";
+    empresas.get(l.empresa_id).meses[Number(l.competencia.slice(5))] = { ...l, situacao, temPdf: !!l.boleto_path, boleto_path: l.boleto_path ? "1" : null };
+  }
+  res.json({ ano, hoje, lote: honAsaasLotes.get(user.escritorioId) || null, empresas: [...empresas.values()].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR")) });
+});
 function honAsaasRotasBoleto(prefixo: string, alvo: HonAlvo) {
   const achar = (req: any) => { const l = honAsaasLinha(alvo, Number(req.params.id), req.user.escritorioId); return l && podeAcessarEmpresa(req.user, l.row.empresa_id) ? l : null; };
   app.post(`${prefixo}/:id/boleto-asaas`, blockCliente, requirePermissao("financeiro", "postar"), async (req, res) => {
