@@ -3140,6 +3140,10 @@ sqlite.exec(`
     UNIQUE (empresa_id, esfera)
   );
 `);
+// Motivo da última consulta sem certidão (ex.: por que a Receita não emitiu a CND Federal) — vai pro card.
+if (!(sqlite.prepare(`PRAGMA table_info(cnd_certidoes)`).all() as any[]).some((c: any) => c.name === "mensagem")) {
+  sqlite.exec(`ALTER TABLE cnd_certidoes ADD COLUMN mensagem TEXT`);
+}
 // Configuração da integração Infosimples (consulta automática de certidões estadual/municipal por
 // CNPJ/IE, a partir do Brasil — contorna o bloqueio da SEFA ao servidor). Token guardado cifrado.
 sqlite.exec(`
@@ -3190,9 +3194,10 @@ sqlite.exec(`DROP TABLE IF EXISTS fgts_sync_jobs`);
     sqlite.prepare(`INSERT OR IGNORE INTO dashboard_card_seed (escritorio_id, tipo) VALUES (1, 'efd_omisso')`).run();
   }
   const escPrincipal = sqlite.prepare(`SELECT 1 FROM escritorios WHERE id = 1`).get();
-  const seedCard = (tipo: string, titulo: string, subtitulo: string) => {
+  // chaveSeed: o marcador de "já criado". Um card recriado depois de apagado (ex.: CND Federal) usa chave nova.
+  const seedCard = (tipo: string, titulo: string, subtitulo: string, chaveSeed = tipo) => {
     if (!escPrincipal) return;
-    if (sqlite.prepare(`SELECT 1 FROM dashboard_card_seed WHERE escritorio_id = 1 AND tipo = ?`).get(tipo)) return;
+    if (sqlite.prepare(`SELECT 1 FROM dashboard_card_seed WHERE escritorio_id = 1 AND tipo = ?`).get(chaveSeed)) return;
     // Guard à prova de duplicata: se já existe um card desse tipo no escritório (ex.: criado à mão ou
     // numa transição de migração), só marca como seedado — nunca cria um segundo.
     const jaExiste = sqlite.prepare(`SELECT 1 FROM dashboard_cards WHERE escritorio_id = 1 AND tipo = ?`).get(tipo);
@@ -3202,12 +3207,15 @@ sqlite.exec(`DROP TABLE IF EXISTS fgts_sync_jobs`);
         .prepare(`INSERT INTO dashboard_cards (titulo, valor, subtitulo, cor, ordem, created_by, escritorio_id, tipo, parametro) VALUES (?, '0', ?, 'brass', ?, NULL, 1, ?, NULL)`)
         .run(titulo, subtitulo, ordem, tipo);
     }
-    sqlite.prepare(`INSERT OR IGNORE INTO dashboard_card_seed (escritorio_id, tipo) VALUES (1, ?)`).run(tipo);
+    sqlite.prepare(`INSERT OR IGNORE INTO dashboard_card_seed (escritorio_id, tipo) VALUES (1, ?)`).run(chaveSeed);
   };
   seedCard("efd_omisso", "SPED-Fiscal (EFD ICMS/IPI) Omisso", "Empresas obrigadas com EFD não entregue (Consulta SEFA)");
   seedCard("cnd_estadual", "Certidão Estadual (CND)", "Empresas com pendência estadual (sem certidão negativa) — SEFA");
   seedCard("cnd_municipal", "Certidão Municipal (CND)", "Empresas com pendência municipal (sem certidão negativa) — Prefeitura");
   seedCard("cnd_fgts", "Certidão FGTS (CRF)", "Empresas irregulares no FGTS ou com CRF vencido — Caixa");
+  // CND Federal: o card de 2026-10 foi apagado (a Situação Fiscal cobria as pendências); voltou em 2026-12-21 a
+  // pedido do usuário, agora com a certidão de verdade (Infosimples) — chave de seed nova pra recriar 1 vez.
+  seedCard("cnd_federal", "Certidão Federal (CND)", "Empresas sem certidão negativa federal (Receita/PGFN) ou com certidão vencida", "cnd_federal_v2");
   seedCard("dctfweb_nao_entregue", "DCTF-Web Não Entregue", "Empresas sem DCTF-Web entregue (ativa no e-CAC) — desde 07/2026");
   seedCard("folha_nao_fechada", "Fechamento da Folha", "Empresas com folha não transmitida ao eSocial — desde 07/2026");
 }
@@ -18302,7 +18310,7 @@ function cndProcessarTexto(escritorioId: number, texto: string, esfera: CndEsfer
     .prepare(
       `INSERT INTO cnd_certidoes (escritorio_id, empresa_id, esfera, tipo, numero, emissao, validade, inscricao, cnpj, importado_em)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(empresa_id, esfera) DO UPDATE SET tipo=excluded.tipo, numero=excluded.numero, emissao=excluded.emissao, validade=excluded.validade, inscricao=excluded.inscricao, cnpj=excluded.cnpj, importado_em=datetime('now')`
+       ON CONFLICT(empresa_id, esfera) DO UPDATE SET tipo=excluded.tipo, numero=excluded.numero, emissao=excluded.emissao, validade=excluded.validade, inscricao=excluded.inscricao, cnpj=excluded.cnpj, mensagem=NULL, importado_em=datetime('now')`
     )
     .run(escritorioId, empresa.id, esfera, p.tipo, p.numero, p.emissaoIso, p.validadeIso, p.inscricao, p.cnpj);
   return { empresaId: empresa.id, empresaNome: empresa.nome, tipo: p.tipo, validadeIso: p.validadeIso };
@@ -18340,7 +18348,7 @@ function cardCnd(user: any, esfera: CndEsfera): any[] {
   const rows = sqlite
     .prepare(
       `SELECT c.empresa_id as empresaId, e.nome as empresaNome, c.tipo, c.numero, c.emissao, c.validade,
-              c.inscricao as inscricao, c.importado_em as importadoEm
+              c.inscricao as inscricao, c.importado_em as importadoEm, COALESCE(c.cnpj, e.cnpj) as cnpj, c.mensagem as mensagem
        FROM cnd_certidoes c JOIN empresas e ON e.id = c.empresa_id AND e.ativo = 1
        WHERE c.escritorio_id = ? AND c.esfera = ?
        ORDER BY c.validade, e.nome`
@@ -18352,21 +18360,26 @@ function cardCnd(user: any, esfera: CndEsfera): any[] {
     // Só entra no card quem NÃO conseguiu emitir certidão negativa (tipo 'positiva' = com débito). As
     // negativas (e positivas com efeito de negativa) são baixadas e anexadas no Envio de Documentos.
     const vencida = !!r.validade && r.validade < hoje;
-    if (esfera === "fgts" && r.tipo !== "positiva" && vencida) { out.push({ ...r, vencida, vencendo: false, comDebito: false, alerta: "CRF vencido — aguardando nova consulta" }); continue; }
+    // FGTS e Federal renovam sozinhos no vencimento: a vencida que a rotina não conseguiu renovar também aparece.
+    if ((esfera === "fgts" || esfera === "federal") && r.tipo !== "positiva" && vencida) {
+      out.push({ ...r, vencida, vencendo: false, comDebito: false, alerta: esfera === "fgts" ? "CRF vencido — aguardando nova consulta" : "Certidão vencida — aguardando nova consulta" });
+      continue;
+    }
     if (r.tipo !== "positiva") continue;
-    out.push({ ...r, vencida, vencendo: false, comDebito: true, alerta: esfera === "fgts" ? "Irregular no FGTS — sem CRF" : `Com débito ${CND_ESFERAS[esfera].nomeCurto} — sem certidão negativa` });
+    out.push({ ...r, vencida, vencendo: false, comDebito: true, alerta: esfera === "fgts" ? "Irregular no FGTS — sem CRF" : esfera === "federal" ? "Sem certidão negativa federal — pendência na Receita/PGFN" : `Com débito ${CND_ESFERAS[esfera].nomeCurto} — sem certidão negativa` });
   }
   // `limite` deixou de ser usado (card mostra só pendência real), mas mantém o cálculo de `hoje`.
   void limite;
   return out;
 }
 
-// ---------- Infosimples: consulta automática de certidões (estadual/municipal) ----------
-// Endpoints por esfera (api.infosimples.com/api/v2/consultas/<path>). Federal fica de fora (vem do
-// SITFIS). Municipal entra quando o usuário passar o link/consulta da prefeitura.
+// ---------- Infosimples: consulta automática de certidões (estadual, FGTS e federal) ----------
+// Endpoints por esfera (api.infosimples.com/api/v2/consultas/<path>). A federal tem fluxo próprio (1 consulta
+// por CNPJ base, ver cndFederalConsultarBase). Municipal é pelo portal da prefeitura (Playwright), não aqui.
 const INFOSIMPLES_ENDPOINTS: Partial<Record<CndEsfera, { path: string; precisaIe: boolean }>> = {
   estadual: { path: "sefaz/pa/certidao-debitos", precisaIe: true },
   fgts: { path: "caixa/regularidade", precisaIe: false },
+  federal: { path: "receita-federal/pgfn", precisaIe: false },
 };
 // Resultado do CRF no Infosimples → tipo da tabela. Lê pelos textos devolvidos (nomes de campo variam).
 function crfTipoDeInfosimples(d: any): "negativa" | "positiva" {
@@ -18400,17 +18413,24 @@ function cndTipoDeInfosimples(data: any): "negativa" | "positiva_efeito" | "posi
 // Núcleo: recebe o PDF (base64) já pronto e anexa na grade do Envio de Documentos (1x/mês). SÓ anexa
 // (igual ao Situação Fiscal) — o escritório envia pro cliente de lá; não dispara e-mail/WhatsApp
 // automático pra não blastar todos os clientes de uma vez.
-function cndAnexarCertidaoPdfBase64(escritorioId: number, empresa: any, esfera: CndEsfera, pdfBase64: string, validadeIso: string | null): void {
+// extra (federal): o código de controle entra na observação e impede anexar a MESMA certidão de novo noutro mês
+// (a 2ª via devolve a mesma certidão enquanto ela vale); emissão e tipo deixam a observação exata.
+function cndAnexarCertidaoPdfBase64(escritorioId: number, empresa: any, esfera: CndEsfera, pdfBase64: string, validadeIso: string | null, extra: { numero?: string | null; emissaoIso?: string | null; tipo?: string } = {}): void {
   if (!pdfBase64) return;
   const label = CND_ESFERAS[esfera].label;
   const atribuicaoId = integraContadorObterOuCriarAtribuicaoModelo(escritorioId, empresa.id, cndNomeDoc(esfera), esfera === "fgts" ? "Certificado de Regularidade do FGTS (CRF), emitido e enviado automaticamente" : `Certidão Negativa de Débitos ${label}, emitida e enviada automaticamente`);
+  if (extra.numero && sqlite.prepare(`SELECT 1 FROM envio_documentos d JOIN envio_periodos p ON p.id = d.periodo_id WHERE p.atribuicao_id = ? AND d.observacao LIKE ? LIMIT 1`).get(atribuicaoId, `%${extra.numero}%`)) return; // essa certidão já está no Envio
   const hoje = new Date();
   const ano = hoje.getFullYear(), mes = hoje.getMonth() + 1;
   const periodo = sqlite.prepare(`SELECT id FROM envio_periodos WHERE atribuicao_id = ? AND ano = ? AND mes = ?`).get(atribuicaoId, ano, mes) as any;
   if (periodo && envioJaTemDocumento(periodo.id)) return; // já anexada neste mês
-  const validadeBr = validadeIso ? validadeIso.split("-").reverse().join("/") : null;
+  const br = (iso: string | null | undefined) => (iso ? iso.split("-").reverse().join("/") : null);
+  const validadeBr = br(validadeIso);
   const nomeArquivo = `${esfera === "fgts" ? "CRF FGTS" : `Certidao ${label}`} - ${MESES_PT_EXTENSO[mes - 1]} ${ano}.pdf`;
-  const obs = `${esfera === "fgts" ? "Certificado de Regularidade do FGTS (CRF)" : `Certidão Negativa de Débitos ${label}`}${validadeBr ? ` — válida até ${validadeBr}` : ""}, emitida automaticamente em ${hoje.toLocaleDateString("pt-BR")}.`;
+  const titulo = esfera === "fgts" ? "Certificado de Regularidade do FGTS (CRF)" : extra.tipo === "positiva_efeito" ? `Certidão Positiva com Efeitos de Negativa de Débitos ${label}` : `Certidão Negativa de Débitos ${label}`;
+  const obs = extra.numero || extra.emissaoIso
+    ? `${titulo}${validadeBr ? ` — válida até ${validadeBr}` : ""}${extra.numero ? ` — código de controle ${extra.numero}` : ""}${extra.emissaoIso ? `, emitida em ${br(extra.emissaoIso)}` : ""} (baixada automaticamente em ${hoje.toLocaleDateString("pt-BR")}).`
+    : `${titulo}${validadeBr ? ` — válida até ${validadeBr}` : ""}, emitida automaticamente em ${hoje.toLocaleDateString("pt-BR")}.`;
   integraContadorAnexarPdfEmEnvio(atribuicaoId, empresa.id, ano, mes, nomeArquivo, pdfBase64, obs, validadeIso);
 }
 // Estadual (Infosimples): a certidão vem como HTML; renderiza em PDF (Chromium) e anexa pelo núcleo acima.
@@ -18430,7 +18450,8 @@ async function cndAnexarCertidaoEmEnvio(escritorioId: number, empresa: any, esfe
   } catch (e: any) { console.error(`[cnd] render PDF ${esfera} empresa ${empresa.id}:`, e.message); return; }
   cndAnexarCertidaoPdfBase64(escritorioId, empresa, esfera, pdf.toString("base64"), validadeIso);
 }
-async function infosimplesConsultarCnd(escritorioId: number, empresa: any, esfera: CndEsfera): Promise<{ ok: boolean; tipo?: string; erro?: string }> {
+async function infosimplesConsultarCnd(escritorioId: number, empresa: any, esfera: CndEsfera): Promise<{ ok: boolean; tipo?: string; erro?: string; estabelecimentos?: number }> {
+  if (esfera === "federal") return cndFederalConsultarEmpresa(escritorioId, empresa); // 1 consulta por CNPJ base
   const ep = INFOSIMPLES_ENDPOINTS[esfera];
   if (!ep) return { ok: false, erro: `Consulta automática ${esfera} ainda não configurada.` };
   const token = infosimplesToken(escritorioId);
@@ -18490,6 +18511,7 @@ async function infosimplesConsultarCertidoes(
   esfera: CndEsfera,
   opts: { somenteDevidas?: boolean } = {}
 ): Promise<{ total: number; consultadas: number; ok: number; puladas: number; erros: { empresa: string; erro: string }[] }> {
+  if (esfera === "federal") return cndFederalConsultarTodas(escritorioId, opts); // 1 consulta por CNPJ base
   const ep = INFOSIMPLES_ENDPOINTS[esfera];
   // Estadual exige Inscrição Estadual (a SEFA pede IE). Sem IE não dá pra consultar.
   const empresas = sqlite
@@ -18518,6 +18540,161 @@ async function infosimplesConsultarCertidoes(
     if (r.ok) ok++; else erros.push({ empresa: emp.nome, erro: r.erro || "erro" });
   }
   return { total: empresas.length, consultadas, ok, puladas, erros };
+}
+// ---------- Federal (Receita/PGFN) via Infosimples ----------
+// Pedido 2026-12-21: buscar a Certidão de Débitos Relativos a Créditos Tributários Federais e à Dívida Ativa
+// da União (a mesma do portal da Receita), monitorar num card e anexar no Envio de Documentos. O portal da
+// Receita exige hCaptcha, então a emissão é pelo Infosimples (receita-federal/pgfn, ~R$ 0,30 por consulta),
+// sempre pedindo a 2ª via primeiro (preferencia_emissao=2via): pra quem tem positiva com efeito de negativa a
+// Receita não emite certidão nova pela internet, mas devolve a que ainda está válida. O comprovante que volta
+// é o PDF original da Receita. A certidão vale para a matriz e as filiais: 1 consulta por CNPJ base, gravada e
+// anexada em cada estabelecimento cadastrado dessa base. Só CNPJ: a certidão de CPF exige a data de
+// nascimento, que o cadastro não tem.
+const CND_FEDERAL_ENDPOINT = "receita-federal/pgfn";
+// Recusa da Receita por pendência (não é falha da consulta): "As informações disponíveis ... são
+// insuficientes para a emissão de certidão por meio da Internet".
+const CND_FEDERAL_SEM_CERTIDAO = /insuficientes\s+para\s+(?:a\s+)?emiss|constam\s+pend[êe]ncias|pend[êe]ncias?\s+em\s+seu\s+nome/i;
+function cndFederalTipo(d: any): "negativa" | "positiva_efeito" | "positiva" {
+  const txt = [d?.tipo, d?.certidao, d?.mensagem].map((x) => String(x || "")).join(" ");
+  const temCertidao = !!(d?.certidao_codigo || d?.validade_data || d?.validade);
+  if (temCertidao && /POSITIVA\s+COM\s+EFEITOS?\s+DE\s+NEGATIVA/i.test(txt)) return "positiva_efeito";
+  if (d?.conseguiu_emitir_certidao_negativa === true) return "negativa";
+  if (d?.conseguiu_emitir_certidao_negativa === false) return "positiva";
+  return temCertidao && /\bNEGATIVA\b/i.test(txt) && !/POSITIVA/i.test(txt) ? "negativa" : "positiva";
+}
+// Por que não saiu a certidão (vai pro card): onde estão os débitos + o texto da Receita, quando houver.
+function cndFederalMotivo(d: any, msgErro?: string): string | null {
+  const onde: string[] = [];
+  if (d?.debitos_rfb === true) onde.push("débitos na Receita Federal");
+  if (d?.debitos_pgfn === true) onde.push("inscrição em Dívida Ativa (PGFN)");
+  const txt = String(msgErro || d?.mensagem || d?.observacoes || d?.descricao || "").replace(/\s+/g, " ").trim();
+  const partes = [onde.length ? `Consta: ${onde.join(" e ")}.` : "", txt && !/^CERTID[ÃA]O\s+NEGATIVA/i.test(txt) ? txt : ""].filter(Boolean);
+  return partes.length ? partes.join(" ").slice(0, 400) : null;
+}
+// Comprovante do Infosimples → PDF em base64 (a federal já vem em PDF; se vier HTML, renderiza).
+async function cndBaixarComprovantePdf(url: string, esfera: CndEsfera): Promise<string | null> {
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = Buffer.from(await resp.arrayBuffer());
+    const pdf = buf.subarray(0, 5).toString() === "%PDF-" ? buf : await contratos.gerarPdfDeHtml(buf.toString("utf8"), cndNomeDoc(esfera));
+    return pdf.toString("base64");
+  } catch (e: any) {
+    console.error(`[cnd ${esfera}] comprovante:`, e.message);
+    return null;
+  }
+}
+function cndSoDigitos(v: any): string {
+  return String(v || "").replace(/\D/g, "");
+}
+// Consulta 1 CNPJ base e grava o resultado em todos os estabelecimentos dela (matriz + filiais cadastradas).
+async function cndFederalConsultarBase(escritorioId: number, estabelecimentos: any[]): Promise<{ ok: boolean; tipo?: string; erro?: string; estabelecimentos: number }> {
+  const pj = estabelecimentos.filter((e) => cndSoDigitos(e.cnpj).length === 14);
+  if (!pj.length) return { ok: false, erro: "A certidão federal é consultada por CNPJ (a de CPF exige a data de nascimento, que o cadastro não tem).", estabelecimentos: 0 };
+  const token = infosimplesToken(escritorioId);
+  if (!token) return { ok: false, erro: "Token Infosimples não cadastrado.", estabelecimentos: 0 };
+  // Pelo CNPJ da matriz quando ela está cadastrada (a certidão é da base e vale pras filiais).
+  const consultado = pj.find((e) => cndSoDigitos(e.cnpj).slice(8, 12) === "0001") || pj[0];
+  const cnpj = cndSoDigitos(consultado.cnpj);
+  let json: any;
+  try {
+    const resp = await fetch(`https://api.infosimples.com/api/v2/consultas/${CND_FEDERAL_ENDPOINT}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token, cnpj, preferencia_emissao: "2via", timeout: "600" }),
+      signal: AbortSignal.timeout(660_000),
+    });
+    json = await resp.json();
+  } catch (e: any) {
+    return { ok: false, erro: "Falha de rede: " + e.message, estabelecimentos: 0 };
+  }
+  {
+    const h = json?.header || {};
+    const preco = Number(h.price);
+    apiConsumoRegistrar({ escritorioId, provedor: "infosimples", servico: CND_FEDERAL_ENDPOINT, documento: cnpj, status: Number(json?.code) || null, cobravel: typeof h.billable === "boolean" ? h.billable : null, custo: Number.isFinite(preco) ? preco : null });
+  }
+  const d = (json?.data && json.data[0]) || {};
+  let tipo: "negativa" | "positiva_efeito" | "positiva";
+  let mensagem: string | null = null;
+  if (json?.code === 200) {
+    tipo = cndFederalTipo(d);
+    if (tipo === "positiva") mensagem = cndFederalMotivo(d);
+  } else {
+    const msg = String((json?.errors && json.errors[0]) || json?.code_message || `Erro ${json?.code}`);
+    if (!CND_FEDERAL_SEM_CERTIDAO.test(msg)) return { ok: false, erro: msg, estabelecimentos: 0 }; // falha da consulta: não mexe no que já está gravado
+    tipo = "positiva";
+    mensagem = cndFederalMotivo(d, msg);
+  }
+  const toIso = (br: any) => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(String(br || "")); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+  const emitida = tipo !== "positiva";
+  // Validade prorrogada (portaria da Receita) vale no lugar da original.
+  const validade = emitida ? toIso(d.validade_prorrogada) || toIso(d.validade_data) || toIso(d.validade) : null;
+  const emissao = emitida ? toIso(d.emissao_data) : null;
+  const numero = emitida ? String(d.certidao_codigo || "").trim() || null : null;
+  const grava = sqlite.prepare(
+    `INSERT INTO cnd_certidoes (escritorio_id, empresa_id, esfera, tipo, numero, emissao, validade, inscricao, cnpj, mensagem, importado_em)
+     VALUES (?, ?, 'federal', ?, ?, ?, ?, NULL, ?, ?, datetime('now'))
+     ON CONFLICT(empresa_id, esfera) DO UPDATE SET tipo=excluded.tipo, numero=excluded.numero, emissao=excluded.emissao, validade=excluded.validade, inscricao=NULL, cnpj=excluded.cnpj, mensagem=excluded.mensagem, importado_em=datetime('now')`
+  );
+  for (const e of pj) grava.run(escritorioId, e.id, tipo, numero, emissao, validade, cndSoDigitos(e.cnpj), mensagem);
+  // Certidão emitida (negativa ou positiva com efeito de negativa) → PDF no Envio de Documentos de cada
+  // estabelecimento. Sem certidão (pendência) → fica no card.
+  if (emitida) {
+    const url = d.site_receipt || (json.site_receipts && json.site_receipts[0]) || null;
+    const pdf = url ? await cndBaixarComprovantePdf(url, "federal") : null;
+    if (pdf) for (const e of pj) cndAnexarCertidaoPdfBase64(escritorioId, e, "federal", pdf, validade, { numero, emissaoIso: emissao, tipo });
+  }
+  return { ok: true, tipo, estabelecimentos: pj.length };
+}
+// Estabelecimentos ativos do escritório com o mesmo CNPJ base (8 primeiros dígitos).
+function cndFederalMesmaBase(escritorioId: number, cnpj: string): any[] {
+  const base = cndSoDigitos(cnpj).slice(0, 8);
+  if (base.length !== 8) return [];
+  return (sqlite.prepare(`SELECT id, nome, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1 AND cnpj IS NOT NULL AND cnpj != ''`).all(escritorioId) as any[]).filter(
+    (e) => cndSoDigitos(e.cnpj).length === 14 && cndSoDigitos(e.cnpj).startsWith(base)
+  );
+}
+// Uma empresa (botão na edição da empresa): consulta a base dela e atualiza a matriz e as filiais juntas.
+async function cndFederalConsultarEmpresa(escritorioId: number, empresa: any): Promise<{ ok: boolean; tipo?: string; erro?: string; estabelecimentos?: number }> {
+  if (cndSoDigitos(empresa.cnpj).length !== 14) return { ok: false, erro: "A certidão federal é consultada por CNPJ (a de CPF exige a data de nascimento, que o cadastro não tem)." };
+  const grupo = cndFederalMesmaBase(escritorioId, empresa.cnpj);
+  return cndFederalConsultarBase(escritorioId, grupo.length ? grupo : [empresa]);
+}
+// Todas as empresas com CNPJ, agrupadas por base. somenteDevidas (rotina automática): só a base em que algum
+// estabelecimento está sem certidão, com ela vencida, ou com pendência sem recheck há intervalo_dias.
+async function cndFederalConsultarTodas(escritorioId: number, opts: { somenteDevidas?: boolean } = {}): Promise<{ total: number; consultadas: number; ok: number; puladas: number; consultasInfosimples: number; erros: { empresa: string; erro: string }[] }> {
+  const empresas = (sqlite.prepare(`SELECT id, nome, cnpj FROM empresas WHERE escritorio_id = ? AND ativo = 1 AND cnpj IS NOT NULL AND cnpj != ''`).all(escritorioId) as any[]).filter(
+    (e) => cndSoDigitos(e.cnpj).length === 14
+  );
+  const grupos = new Map<string, any[]>();
+  for (const e of empresas) {
+    const base = cndSoDigitos(e.cnpj).slice(0, 8);
+    if (!grupos.has(base)) grupos.set(base, []);
+    grupos.get(base)!.push(e);
+  }
+  const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+  const recheckDias = ((sqlite.prepare(`SELECT intervalo_dias FROM infosimples_config WHERE escritorio_id = ?`).get(escritorioId) as any)?.intervalo_dias) || 30;
+  const devida = (e: any) => {
+    const cur = sqlite.prepare(`SELECT validade, importado_em FROM cnd_certidoes WHERE empresa_id = ? AND esfera = 'federal'`).get(e.id) as any;
+    if (!cur) return true;
+    if (cur.validade) return cur.validade <= hoje; // vence hoje ou já venceu: busca a nova
+    const imp = cur.importado_em ? new Date(String(cur.importado_em).replace(" ", "T") + "Z").getTime() : 0;
+    return Date.now() - imp >= recheckDias * 86400_000; // pendência: recheca a cada intervalo
+  };
+  const erros: { empresa: string; erro: string }[] = [];
+  let ok = 0, consultadas = 0, puladas = 0, consultasInfosimples = 0;
+  for (const grupo of grupos.values()) {
+    if (opts.somenteDevidas && !grupo.some(devida)) { puladas += grupo.length; continue; }
+    consultadas += grupo.length;
+    consultasInfosimples++;
+    const r = await cndFederalConsultarBase(escritorioId, grupo);
+    if (r.ok) ok += r.estabelecimentos;
+    else {
+      const matriz = grupo.find((e) => cndSoDigitos(e.cnpj).slice(8, 12) === "0001") || grupo[0];
+      erros.push({ empresa: matriz.nome + (grupo.length > 1 ? ` (e ${grupo.length - 1} filial${grupo.length > 2 ? "is" : ""})` : ""), erro: r.erro || "erro" });
+    }
+  }
+  return { total: empresas.length, consultadas, ok, puladas, consultasInfosimples, erros };
 }
 // ---------- Municipal: Redenção-PA (IBGE 1506138) via portal da prefeitura (Playwright, sem custo) ----------
 const REDENCAO_IBGE = "1506138";
@@ -18735,14 +18912,14 @@ app.delete("/api/cofre-senhas/:id", blockCliente, requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 // Dispara a consulta das empresas da esfera agora (manual). ?devidas=1 consulta só as vencidas/ausentes.
-// Estadual = Infosimples (pago); Municipal = portal de Redenção via Playwright (sem custo).
+// Federal, Estadual e FGTS = Infosimples (pago); Municipal = portal de Redenção via Playwright (sem custo).
 app.post("/api/cnd/:esfera/consultar", blockCliente, requirePermissao("dashboard", "visualizar"), async (req, res) => {
   const user = (req as any).user;
   const esfera = cndEsferaValida(req.params.esfera);
   const somenteDevidas = String(req.query.devidas || "") === "1";
   try {
     if (esfera === "municipal") { res.json(await cndMunicipalConsultarTodas(user.escritorioId, { somenteDevidas })); return; }
-    if ((esfera === "estadual" || esfera === "fgts") && INFOSIMPLES_ENDPOINTS[esfera]) {
+    if ((esfera === "estadual" || esfera === "fgts" || esfera === "federal") && INFOSIMPLES_ENDPOINTS[esfera]) {
       if (!infosimplesToken(user.escritorioId)) return res.status(400).json({ error: "Cadastre o token Infosimples em Configurações › Certidões (Infosimples)." });
       res.json(await infosimplesConsultarCertidoes(user.escritorioId, esfera, { somenteDevidas }));
       return;
@@ -18763,12 +18940,13 @@ app.post("/api/cnd/:esfera/empresa/:id/consultar", blockCliente, requirePermissa
     .get(empresaId, user.escritorioId) as any;
   if (!empresa) return res.status(404).json({ error: "Empresa não encontrada." });
   try {
-    if (esfera === "estadual" || esfera === "fgts") {
+    if (esfera === "estadual" || esfera === "fgts" || esfera === "federal") {
       if (!INFOSIMPLES_ENDPOINTS[esfera]) return res.status(400).json({ error: "Consulta não configurada." });
       if (!infosimplesToken(user.escritorioId)) return res.status(400).json({ error: "Cadastre o token Infosimples em Configurações › Certidões (Infosimples)." });
       const r = await infosimplesConsultarCnd(user.escritorioId, empresa, esfera);
       if (!r.ok) return res.status(400).json({ error: r.erro || "Falha na consulta." });
-      return res.json({ ok: true, tipo: r.tipo });
+      // Federal: a mesma certidão vale pra matriz e filiais — diz em quantos estabelecimentos foi gravada.
+      return res.json({ ok: true, tipo: r.tipo, estabelecimentos: r.estabelecimentos || 1 });
     }
     if (esfera === "municipal") {
       if (String(empresa.codigo_municipio_ibge || "") !== REDENCAO_IBGE)
@@ -18781,10 +18959,10 @@ app.post("/api/cnd/:esfera/empresa/:id/consultar", blockCliente, requirePermissa
         return res.json({ ok: true, tipo: r.tipo });
       } finally { if (browser) await browser.close().catch(() => {}); }
     }
-    return res.status(400).json({ error: "Consulta automática indisponível para esta esfera (só Estadual e Municipal)." });
+    return res.status(400).json({ error: "Consulta automática indisponível para esta esfera." });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
-// Agendador estadual (Infosimples, pago): 2x/dia, consulta SÓ as certidões vencidas/ausentes —
+// Agendador Infosimples (pago — estadual, FGTS e federal): 2x/dia, consulta SÓ as certidões vencidas/ausentes —
 // não reconsulta uma negativa ainda válida. Começa no primeiro tick (+12h), nunca no boot.
 setInterval(() => {
   const cfgs = sqlite.prepare(`SELECT escritorio_id, token_cifrado FROM infosimples_config WHERE ativo = 1`).all() as any[];
@@ -31529,7 +31707,7 @@ app.get("/api/financeiro/resumo", blockCliente, requirePermissao("financeiro", "
 // função abaixo devolve a lista (o card mostra só items.length); todas já filtram pelas empresas
 // que o usuário logado pode ver (empresasVisiveis), pro caso de um Colaborador restrito abrir o
 // Painel.
-const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "cnd_fgts", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato", "sefa_procedimentos"];
+const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "cnd_fgts", "cnd_federal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato", "sefa_procedimentos"];
 
 // Cards "DCTF-Web Não Entregue" e "Fechamento da Folha": usam a MESMA validação do quadro DP/RH ›
 // Obrigações do Mês (transmitida = DCTFWeb Ativa no e-CAC; Folha = Ativa com origem eSocial; marcação
@@ -32411,6 +32589,7 @@ async function calcularCardComputado(tipo: string, user: any, parametro?: string
   if (tipo === "cnd_estadual") return cardCnd(user, "estadual");
   if (tipo === "cnd_municipal") return cardCnd(user, "municipal");
   if (tipo === "cnd_fgts") return cardCnd(user, "fgts");
+  if (tipo === "cnd_federal") return cardCnd(user, "federal");
   if (tipo === "caixapostal_nao_lida") return cardCaixaPostalNaoLida(user);
   if (tipo === "pesquisa_pagamento") return cardPesquisaPagamento(user);
   if (tipo === "checklist_atraso") return cardChecklistAtraso(user);

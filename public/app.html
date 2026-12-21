@@ -2194,11 +2194,14 @@ function setupCidadeIbge(comboId, apiPath, onEscolha){
       input.placeholder = 'Não consegui carregar as cidades.';
       toast(err.message,'err');
     }
+    // A janela pode ter sido fechada (ou a tela redesenhada) enquanto a lista carregava: não liga num campo que
+    // já saiu da página (dava erro de JavaScript ao fechar a edição da empresa antes de carregar as cidades).
+    if(!combo.isConnected) return;
     setupComboSelect(comboId, opcoes, id=>onEscolha(opcoes.find(o=>o.id===String(id))||null));
   })();
   return async function selecionar(obj){
     await pronto;
-    if(!obj) return;
+    if(!obj || !combo.isConnected) return;
     let alvo = obj.codigo ? opcoes.find(o=>o.id===String(obj.codigo)) : null;
     if(!alvo && obj.cidade){
       const nome = normalizaTxt(obj.cidade);
@@ -4067,6 +4070,7 @@ const CARD_TIPOS_INFO = {
   sefa_debitos: { label:'Débitos Estaduais (SEFA)', subtitulo:'Empresas com débito vencido na SEFA-PA — dívida ativa, ICMS e IPVA' },
   sefa_extrato: { label:'Extrato Fiscal (SEFA)', subtitulo:'Empresas com divergência entre notas, cartão/Pix e PGDAS na SEFA-PA' },
   sefa_procedimentos: { label:'Autorregularização e AINF (SEFA)', subtitulo:'Empresas com processo de autorregularização em andamento ou auto de infração pendente na SEFA-PA' },
+  cnd_federal: { label:'Certidão Federal (CND)', subtitulo:'Empresas sem certidão negativa federal (Receita/PGFN) ou com certidão vencida' },
   cnd_estadual: { label:'Certidão Estadual (CND)', subtitulo:'Empresas com pendência estadual (sem certidão negativa) — SEFA' },
   cnd_municipal: { label:'Certidão Municipal (CND)', subtitulo:'Empresas com pendência municipal (sem certidão negativa) — Prefeitura' },
   cnd_fgts: { label:'Certidão FGTS (CRF)', subtitulo:'Empresas irregulares no FGTS ou com CRF vencido — Caixa' },
@@ -4203,6 +4207,7 @@ function cardDetalheModal(c){
   const cndSucesso = r=>{ if(c.tipo==='cnd_fgts') return `${r.empresaNome}: ${r.tipo==='positiva'?'IRREGULAR no FGTS':'CRF regular'}${r.validade?' — válido até '+fmtDateIso(r.validade):''}.`; const t={negativa:'negativa',positiva_efeito:'positiva c/ efeito de negativa',positiva:'POSITIVA (com débito)'}[r.tipo]||r.tipo; return `${r.empresaNome}: certidão ${t}${r.validade?' — válida até '+fmtDateIso(r.validade):''}.`; };
   const IMPORT_SEFA = {
     efd_omisso: { endpoint:'/efd-omisso/importar', botao:'⬆ Importar Consulta SEFA (PDF)', ajuda:'Importe o PDF "Consulta de Débitos / Obrigações Acessórias" da SEFA — a empresa é identificada pelo CNPJ.', sucesso:r=>`${r.empresaNome}: ${r.competencias} competência(s) omissa(s) importada(s).` },
+    cnd_federal: { endpoint:'/cnd/federal/importar', botao:'⬆ Importar Certidão Federal (PDF)', ajuda:'Consulta a certidão federal (Receita/PGFN) das empresas com CNPJ via Infosimples, uma vez por CNPJ base (vale para a matriz e as filiais); a certidão emitida é baixada e anexada no Envio de Documentos. Também dá para importar o PDF da certidão — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
     cnd_estadual: { endpoint:'/cnd/estadual/importar', botao:'⬆ Importar Certidão Estadual (PDF)', ajuda:'Importe o PDF da Certidão de Débitos Estaduais da SEFA — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
     cnd_fgts: { endpoint:'/cnd/fgts/importar', botao:'⬆ Importar CRF (PDF)', ajuda:'Consulta o CRF de todas as empresas (CNPJ) na Caixa via Infosimples; o CRF regular é baixado e anexado no Envio de Documentos. Também dá para importar o PDF do CRF — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
     cnd_municipal: { endpoint:'/cnd/municipal/importar', botao:'⬆ Importar Certidão Municipal (PDF)', ajuda:'Importe o PDF da Certidão de Débitos Municipais (Prefeitura) — a empresa é identificada pelo CNPJ.', sucesso:cndSucesso },
@@ -4213,7 +4218,7 @@ function cardDetalheModal(c){
   const impCfg = (c.tipo && IMPORT_SEFA[c.tipo] && can('dashboard','visualizar')) ? IMPORT_SEFA[c.tipo] : null;
   const importavel = !!(c.tipo && IMPORT_SEFA[c.tipo]);
   // Consulta automática: Estadual via Infosimples (~R$0,20/empresa); Municipal via portal da prefeitura (sem custo).
-  const consultaEsfera = ((c.tipo==='cnd_estadual' || c.tipo==='cnd_municipal' || c.tipo==='cnd_fgts') && can('dashboard','visualizar')) ? c.tipo.replace('cnd_','') : null;
+  const consultaEsfera = ((c.tipo==='cnd_federal' || c.tipo==='cnd_estadual' || c.tipo==='cnd_municipal' || c.tipo==='cnd_fgts') && can('dashboard','visualizar')) ? c.tipo.replace('cnd_','') : null;
   // Consulta avulsa da Caixa Postal do e-CAC — não espera a busca semanal do Integra Contador, só
   // esse serviço pra todas as empresas habilitadas (sem disparar DAS/DCTF-Web/Situação Fiscal junto).
   const consultaCaixaPostal = c.tipo==='caixapostal_nao_lida' && can('dashboard','visualizar');
@@ -4236,7 +4241,7 @@ function cardDetalheModal(c){
     </div>
     <div id="sefaExtNotifPainel" class="hidden" style="border:1px solid var(--rule); border-radius:12px; padding:12px 14px; margin-bottom:12px; background:var(--paper);"></div>`:''}
     ${impCfg? `<div class="row" style="align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
-      ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':consultaEsfera==='fgts'?'Consulta o CRF na Caixa via Infosimples (cobrado por empresa)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
+      ${consultaEsfera? `<button class="btn primary" id="cndConsultarBtn" title="${consultaEsfera==='municipal'?'Consulta na prefeitura de Redenção (sem custo por consulta)':consultaEsfera==='fgts'?'Consulta o CRF na Caixa via Infosimples (cobrado por empresa)':consultaEsfera==='federal'?'Consulta a certidão federal na Receita/PGFN via Infosimples (~R$ 0,30 por CNPJ base)':'Consulta na SEFA via Infosimples (~R$ 0,20/empresa)'}">🔄 Consultar agora${consultaEsfera==='municipal'?' (Prefeitura)':' (Infosimples)'}</button>`:''}
       <input type="file" id="sefaImpFile" accept="application/pdf" class="hidden">
       <button class="btn" id="sefaImpBtn">${impCfg.botao}</button>
       <span id="sefaImpMsg" style="font-size:12px; color:var(--ink-soft);">${impCfg.ajuda}</span>
@@ -4287,10 +4292,11 @@ function cardDetalheModal(c){
       const msgConfirm = consultaEsfera==='municipal'
         ? 'Consultar a certidão municipal de todas as empresas de Redenção na prefeitura (sem custo por consulta)? Leva ~30s por empresa.'
         : consultaEsfera==='fgts' ? 'Consultar o CRF (FGTS) de todas as empresas com CNPJ na Caixa (via Infosimples)? Cada empresa consultada é cobrada pelo Infosimples.'
+        : consultaEsfera==='federal' ? 'Consultar a certidão federal (Receita/PGFN) de todas as empresas com CNPJ via Infosimples? É uma consulta por CNPJ base (a certidão vale para a matriz e as filiais), ~R$ 0,30 cada.'
         : 'Consultar a certidão estadual de todas as empresas com Inscrição Estadual na SEFA (via Infosimples)? Custo ~R$ 0,20 por empresa.';
       if(!confirmar(msgConfirm)) return;
       cBtn.disabled = true; const txt0 = cBtn.textContent; cBtn.textContent = 'Consultando…';
-      if(msgEl){ msgEl.style.color='var(--ink-soft)'; msgEl.textContent= consultaEsfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar vários minutos…':consultaEsfera==='fgts'?'Consultando o CRF na Caixa via Infosimples — pode levar alguns minutos…':'Consultando na SEFA via Infosimples — pode levar alguns minutos…'; }
+      if(msgEl){ msgEl.style.color='var(--ink-soft)'; msgEl.textContent= consultaEsfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar vários minutos…':consultaEsfera==='fgts'?'Consultando o CRF na Caixa via Infosimples — pode levar alguns minutos…':consultaEsfera==='federal'?'Consultando na Receita/PGFN via Infosimples — pode levar alguns minutos…':'Consultando na SEFA via Infosimples — pode levar alguns minutos…'; }
       try{
         const r = await api('/cnd/'+consultaEsfera+'/consultar', { method:'POST' });
         if(msgEl){ msgEl.style.color='var(--credit)'; msgEl.textContent = `${r.ok}/${r.total} consultadas com sucesso${r.erros&&r.erros.length?` · ${r.erros.length} com erro (${r.erros.slice(0,3).map(e=>e.empresa).join(', ')}${r.erros.length>3?'…':''})`:''}.`; }
@@ -4823,12 +4829,13 @@ function cardDetalheModal(c){
         const esferaCnd = tipo.replace('cnd_','');
         const colIE = {federal:'Documento', estadual:'Insc. Estadual', municipal:'Insc. Municipal', fgts:'Nº do CRF'}[esferaCnd]||'Inscrição';
         if(esferaCnd==='fgts') items.forEach(i=>{ i.inscricao = i.numero; });
+        if(esferaCnd==='federal') items.forEach(i=>{ i.inscricao = i.cnpj ? fmtCnpjCpf(i.cnpj) : ''; });
         const podeEditar = can('dashboard','editar');
         const tipoLabel = esferaCnd==='fgts' ? {negativa:'Regular', positiva:'Irregular'} : {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito', positiva:'Positiva (débito)'};
         box.innerHTML = `<table class="data-table"><thead><tr><th>Empresa</th><th>${colIE}</th><th>Certidão</th><th>Válida até</th><th>Alerta</th><th>Importado</th></tr></thead><tbody>
           ${items.map(i=>{
             const tag = i.comDebito?'bad':(i.vencida?'bad':'warn');
-            return `<tr><td>${esc(i.empresaNome)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td class="cd-nw">${esc(tipoLabel[i.tipo]||i.tipo||'—')}</td><td class="cd-nw" style="font-size:12px;">${i.validade?fmtDateIso(i.validade):'—'}</td><td><span class="tag ${tag}">${esc(i.alerta)}</span></td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td></tr>`;
+            return `<tr><td>${esc(i.empresaNome)}${i.cnpj?empresaMatrizFilialHtml(i.cnpj):matrizFilialHtmlPorId(i.empresaId)}</td><td class="cd-nw">${esc(i.inscricao||'—')}</td><td class="cd-nw">${esc(tipoLabel[i.tipo]||i.tipo||'—')}</td><td class="cd-nw" style="font-size:12px;">${i.validade?fmtDateIso(i.validade):'—'}</td><td><span class="tag ${tag}">${esc(i.alerta)}</span>${i.mensagem?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px; max-width:460px;">${esc(i.mensagem)}</div>`:''}</td><td class="cd-nw" style="font-size:12px; color:var(--ink-soft);">${i.importadoEm?fmtDateHora(i.importadoEm):'—'}</td></tr>`;
           }).join('')}
         </tbody></table>${podeEditar?'<div style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">Reimporte a certidão atualizada (substitui a da empresa) ou consulte uma empresa específica na <b>edição da empresa › aba Configurações</b>.</div>':''}`;
       } else {
@@ -5985,8 +5992,9 @@ function empresaModal(e){
       <p style="font-size:12.5px; color:var(--ink-soft); margin-top:0;">Nenhuma marcada = pode solicitar tudo. Marque só o que essa empresa pode pedir em "Solicitar Documentos".</p>
       <div id="empSolicTipos"><div class="empty-state">Carregando…</div></div>
       <div style="margin:14px 0 8px; font-weight:600; font-size:13px; color:var(--ink-soft); border-top:1px solid var(--rule); padding-top:12px;">Certidões (CND)</div>
-      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:0;">Consulta a certidão <b>desta empresa</b> agora. Se negativa (ou positiva c/ efeito de negativa), baixa e anexa no Envio de Documentos; se positiva (com débito), vira pendência no card. Estadual via Infosimples (~R$ 0,20); Municipal no portal da prefeitura de Redenção (sem custo).</p>
+      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:0;">Consulta a certidão <b>desta empresa</b> agora. Se negativa (ou positiva c/ efeito de negativa), baixa e anexa no Envio de Documentos; se positiva (com débito), vira pendência no card. Federal (Receita/PGFN), Estadual e FGTS via Infosimples (cobrado por consulta; a Federal vale para a matriz e as filiais e é só para CNPJ); Municipal no portal da prefeitura de Redenção (sem custo).</p>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        ${String(e.cnpj||'').replace(/\D/g,'').length===14?'<button type="button" class="btn small" id="empCndFederal">🔄 Consultar Federal – Receita/PGFN (Infosimples)</button>':''}
         <button type="button" class="btn small" id="empCndEstadual">🔄 Consultar Estadual (Infosimples)</button>
         <button type="button" class="btn small" id="empCndMunicipal">🔄 Consultar Municipal (Prefeitura)</button>
         <button type="button" class="btn small" id="empCndFgts">🔄 Consultar FGTS – CRF (Infosimples)</button>
@@ -6031,16 +6039,17 @@ function empresaModal(e){
       btn.addEventListener('click', async ()=>{
         const msg = document.getElementById('empCndMsg');
         btn.disabled = true; const orig = btn.textContent; btn.textContent = 'consultando…';
-        if(msg){ msg.style.color='var(--ink-soft)'; msg.textContent = esfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar alguns minutos…':esfera==='fgts'?'Consultando o CRF na Caixa via Infosimples…':'Consultando na SEFA via Infosimples…'; }
+        if(msg){ msg.style.color='var(--ink-soft)'; msg.textContent = esfera==='municipal'?'Consultando na prefeitura de Redenção — pode levar alguns minutos…':esfera==='fgts'?'Consultando o CRF na Caixa via Infosimples…':esfera==='federal'?'Consultando na Receita/PGFN via Infosimples…':'Consultando na SEFA via Infosimples…'; }
         try{
           const r = await api('/cnd/'+esfera+'/empresa/'+e.id+'/consultar', { method:'POST' });
           const lbl = (esfera==='fgts' ? {negativa:'CRF regular', positiva:'Irregular no FGTS'} : {negativa:'Negativa', positiva_efeito:'Positiva c/ efeito de negativa', positiva:'Positiva (com débito)'})[r.tipo] || r.tipo || 'consultada';
-          if(msg){ msg.style.color = r.tipo==='positiva'?'var(--debit)':'var(--ok)'; msg.textContent = 'Resultado: '+lbl+(r.tipo==='positiva'?' — sem certidão negativa (vira pendência no card).':' — anexada no Envio de Documentos.'); }
+          if(msg){ msg.style.color = r.tipo==='positiva'?'var(--debit)':'var(--ok)'; msg.textContent = 'Resultado: '+lbl+(r.tipo==='positiva'?' — sem certidão negativa (vira pendência no card).':' — anexada no Envio de Documentos.')+(r.estabelecimentos>1?' A certidão vale para a matriz e as filiais: atualizada nos '+r.estabelecimentos+' estabelecimentos.':''); }
           toast('CND '+esfera+': '+lbl, 'ok'); pageDashboard();
         }catch(err){ if(msg){ msg.style.color='var(--debit)'; msg.textContent = err.message; } toast(err.message,'err'); }
         finally{ btn.disabled = false; btn.textContent = orig; }
       });
     }
+    ligarEmpCndBtn('empCndFederal','federal');
     ligarEmpCndBtn('empCndEstadual','estadual');
     ligarEmpCndBtn('empCndMunicipal','municipal');
     ligarEmpCndBtn('empCndFgts','fgts');
@@ -28482,7 +28491,7 @@ async function renderCfgCertidoes(box){
     <div style="display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start;">
     <div class="card" style="flex:1 1 440px; max-width:680px; margin:0;">
       <h3 style="margin-top:0;">Consulta automática de certidões (Infosimples)</h3>
-      <p style="font-size:13px; color:var(--ink-soft); margin-top:-4px;">Consulta as <b>certidões Estadual e Municipal</b> por CNPJ/Inscrição Estadual a partir do Brasil (contorna o bloqueio da SEFA ao servidor). A <b>Federal</b> continua vindo da Situação Fiscal. Cadastre o token da sua conta Infosimples (fica <b>criptografado</b>).</p>
+      <p style="font-size:13px; color:var(--ink-soft); margin-top:-4px;">Consulta a certidão <b>Federal</b> (Receita/PGFN), a <b>Estadual</b> (SEFA) e o <b>CRF do FGTS</b> (Caixa) pelo Infosimples. A Federal é consultada uma vez por CNPJ base (vale para a matriz e as filiais). As certidões emitidas são anexadas no Envio de Documentos; as empresas sem certidão aparecem nos cards do Início. Cadastre o token da sua conta Infosimples (fica <b>criptografado</b>).</p>
       <div class="field"><label>Token Infosimples</label>
         <input id="infoToken" type="password" placeholder="${c.temToken?'•••••••• (já cadastrado — deixe em branco pra manter)':'cole aqui o token de integração'}" autocomplete="off" ${podeEditar?'':'disabled'}>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">${c.temToken?'Token já cadastrado. Para trocar, cole um novo; para manter, deixe em branco.':'Em api.infosimples.com → ADMINISTRAÇÃO → Tokens.'}</div>
@@ -28490,34 +28499,34 @@ async function renderCfgCertidoes(box){
       <label class="checkbox-row" style="margin-top:6px;"><input type="checkbox" id="infoAtivo" ${c.ativo?'checked':''} ${podeEditar?'':'disabled'}> Consultar automaticamente <b>no vencimento de cada certidão</b></label>
       <div style="font-size:12px; color:var(--ink-soft); margin:2px 0 6px 26px;">Uma certidão negativa válida não é reconsultada até vencer (economiza consultas). As empresas <b>com pendência</b> (sem certidão) são rechecadas a cada
         <input id="infoIntervalo" type="number" min="1" max="60" value="${c.intervaloDias||30}" class="inp" style="width:62px; margin:0 4px; padding:5px 8px;" ${podeEditar?'':'disabled'}> dias.</div>
-      <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">${c.ultimaExecucao?('Última verificação automática: '+fmtDateHora(c.ultimaExecucao)):'Ainda não rodou automaticamente.'} · Custo ~R$ 0,20 por consulta (cobrado pela Infosimples).</div>
+      <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">${c.ultimaExecucao?('Última verificação automática: '+fmtDateHora(c.ultimaExecucao)):'Ainda não rodou automaticamente.'} · Custo por consulta cobrado pela Infosimples: Federal ~R$ 0,30; Estadual ~R$ 0,20.</div>
       ${podeEditar?'<div class="row" style="gap:8px; margin-top:14px;"><button class="btn primary" id="infoSalvar" disabled>Salvar</button></div>':'<p style="font-size:12px; color:var(--ink-soft);">Só o Administrador altera esta integração.</p>'}
     </div>
     ${podeEditar?`<div class="card" style="flex:1 1 440px; max-width:680px; margin:0;">
       <h3 style="margin-top:0;">Executar agora</h3>
-      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-4px;">Roda a consulta de CND na hora, sem esperar o vencimento. Escolha a esfera e a empresa (ou todas). <b>Estadual</b> usa a Infosimples (tem custo por consulta); <b>Municipal</b> é via portal de Redenção-PA (sem custo).</p>
+      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-4px;">Roda a consulta de CND na hora, sem esperar o vencimento. Escolha a esfera e a empresa (ou todas). <b>Federal</b>, <b>Estadual</b> e <b>FGTS</b> usam a Infosimples (custo por consulta); <b>Municipal</b> é via portal de Redenção-PA (sem custo).</p>
       <div class="row" style="gap:12px; align-items:flex-end; flex-wrap:wrap;">
         <div class="field" style="margin:0; min-width:180px;"><label>Esfera</label>
-          <select id="cndRunEsfera"><option value="estadual">Estadual</option><option value="municipal">Municipal</option><option value="ambas">Estadual + Municipal</option></select></div>
+          <select id="cndRunEsfera"><option value="federal">Federal (Receita/PGFN)</option><option value="estadual">Estadual</option><option value="fgts">FGTS (CRF)</option><option value="municipal">Municipal</option><option value="todas">Todas as esferas</option></select></div>
         <div class="field" style="margin:0; min-width:300px; flex:1;"><label>Empresa</label>${comboSelectHtml('cndRunEmpresa','Todas as empresas…')}</div>
         <button class="btn primary" id="cndRunBtn">▶ Executar agora</button>
       </div>
-      <label class="checkbox-row" style="margin-top:8px; font-size:12.5px;"><input type="checkbox" id="cndRunDevidas" checked> Quando for <b>Todas</b>, consultar só as vencidas/sem certidão (economiza).</label>
+      <label class="checkbox-row" style="margin-top:8px; font-size:12.5px;"><input type="checkbox" id="cndRunDevidas" checked> <span>Quando a empresa for <b>Todas as empresas</b>, consultar só as vencidas/sem certidão (economiza).</span></label>
       <div id="cndRunResultado" style="margin-top:10px; font-size:13px; color:var(--ink-soft); white-space:pre-line;"></div>
     </div>`:''}
     </div>`;
   if(!podeEditar) return;
   setupComboSelect('cndRunEmpresa', empresas.map(e=>({id:e.id, label:empresaComboLabel(e)})));
   (function(){
-    const cndNome = e=> e==='estadual'?'Estadual':'Municipal';
+    const cndNome = e=> ({federal:'Federal', estadual:'Estadual', fgts:'FGTS (CRF)', municipal:'Municipal'})[e] || e;
     document.getElementById('cndRunBtn').addEventListener('click', async ()=>{
       const esferaSel = document.getElementById('cndRunEsfera').value;
       const empId = document.querySelector('#cndRunEmpresa .combo-value').value;
       const devidas = document.getElementById('cndRunDevidas').checked;
-      const esferas = esferaSel==='ambas' ? ['estadual','municipal'] : [esferaSel];
+      const esferas = esferaSel==='todas' ? ['federal','estadual','fgts','municipal'] : [esferaSel];
       const btn = document.getElementById('cndRunBtn');
       const res = document.getElementById('cndRunResultado');
-      if(!empId && !confirm('Consultar '+(esferaSel==='ambas'?'Estadual e Municipal':cndNome(esferaSel))+' de TODAS as empresas? Consultas estaduais têm custo (~R$ 0,20 cada).')) return;
+      if(!empId && !confirm('Consultar '+(esferaSel==='todas'?'todas as certidões':cndNome(esferaSel))+' de TODAS as empresas? Federal, Estadual e FGTS são cobradas por consulta pela Infosimples (Federal ~R$ 0,30 por CNPJ base; Estadual ~R$ 0,20).')) return;
       btn.disabled = true;
       res.textContent = '⏳ Consultando… pode levar alguns minutos (não feche a página).';
       const linhas = [];
@@ -28525,7 +28534,8 @@ async function renderCfgCertidoes(box){
         try{
           if(empId){
             const r = await api('/cnd/'+e+'/empresa/'+empId+'/consultar', { method:'POST' });
-            linhas.push('✅ '+cndNome(e)+': '+(r.tipo||'consultada'));
+            const tipoTxt = (e==='fgts' ? {negativa:'CRF regular', positiva:'irregular no FGTS'} : {negativa:'certidão negativa', positiva_efeito:'positiva com efeito de negativa', positiva:'sem certidão (pendência)'})[r.tipo] || r.tipo || 'consultada';
+            linhas.push('✅ '+cndNome(e)+': '+tipoTxt+(r.estabelecimentos>1?' (matriz e filiais: '+r.estabelecimentos+' estabelecimentos)':''));
           } else {
             const r = await api('/cnd/'+e+'/consultar'+(devidas?'?devidas=1':''), { method:'POST' });
             linhas.push('✅ '+cndNome(e)+': '+(r.ok||0)+'/'+(r.consultadas||0)+' consultada(s)'+(r.puladas?(' · '+r.puladas+' já válidas'):'')+(r.erros&&r.erros.length?(' · '+r.erros.length+' erro(s)'):''));
