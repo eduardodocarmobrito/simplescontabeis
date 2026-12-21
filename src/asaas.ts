@@ -126,22 +126,28 @@ export async function listarExtrato(desde: string, ate: string, cred: CredAsaas)
 // TRANSFERÊNCIA por chave Pix saindo da conta Asaas (POST /transfers). Devolve { ok:false } quando o Asaas RECUSA
 // (resposta 4xx/5xx — nada foi criado) e LANÇA erro quando a resposta não chegou (rede/tempo esgotado): nesse caso
 // não dá pra saber se a transferência foi criada, e quem chama não pode tentar de novo sozinho.
-export interface TransferenciaAsaas { id: string; status: string; autorizada: boolean; valor: number; taxa: number; efetivadaEm: string | null; motivoFalha: string | null; comprovanteUrl: string | null; cpfCnpjDestino: string | null }
+// agendadoPara = data que o Asaas tem marcada para a saída (scheduleDate). Atenção: transferência NÃO agendada também
+// volta com scheduleDate (igual à data de criação) — quem chama compara com hoje pra saber se está agendada.
+export interface TransferenciaAsaas { id: string; status: string; autorizada: boolean; valor: number; taxa: number; efetivadaEm: string | null; motivoFalha: string | null; comprovanteUrl: string | null; cpfCnpjDestino: string | null; agendadoPara: string | null }
+const dataOuNull = (v: any): string | null => (v && /^\d{4}-\d{2}-\d{2}/.test(String(v)) ? String(v).slice(0, 10) : null);
 function lerTransferencia(c: any): TransferenciaAsaas {
   return { id: String(c.id), status: String(c.status || ""), autorizada: c.authorized !== false, valor: Number(c.value) || 0, taxa: Number(c.transferFee) || 0, efetivadaEm: c.effectiveDate ? String(c.effectiveDate).slice(0, 10) : null,
-    motivoFalha: c.failReason ? String(c.failReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.bankAccount?.cpfCnpj ? String(c.bankAccount.cpfCnpj).replace(/\D/g, "") : null };
+    motivoFalha: c.failReason ? String(c.failReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.bankAccount?.cpfCnpj ? String(c.bankAccount.cpfCnpj).replace(/\D/g, "") : null,
+    agendadoPara: dataOuNull(c.scheduleDate) };
 }
-export async function criarTransferenciaPix(params: { valor: number; chave: string; tipoChave: "CPF" | "CNPJ" | "EMAIL" | "PHONE" | "EVP"; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
-  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, operationType: "PIX", pixAddressKey: params.chave, pixAddressKeyType: params.tipoChave, description: params.descricao.slice(0, 140), externalReference: params.referencia }, cred);
+export async function criarTransferenciaPix(params: { valor: number; chave: string; tipoChave: "CPF" | "CNPJ" | "EMAIL" | "PHONE" | "EVP"; descricao: string; referencia: string; agendarPara?: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, operationType: "PIX", pixAddressKey: params.chave, pixAddressKeyType: params.tipoChave, description: params.descricao.slice(0, 140), externalReference: params.referencia, ...(params.agendarPara ? { scheduleDate: params.agendarPara } : {}) }, cred);
   if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
   return { ok: true, transferencia: lerTransferencia(r.corpo) };
 }
 // TRANSFERÊNCIA para agência e conta (POST /transfers com bankAccount). Sem operationType, o Asaas manda por Pix
-// quando o banco de destino participa do Pix e por TED quando não participa.
+// quando o banco de destino participa do Pix e por TED quando não participa. Agendada, vai sempre como Pix (o
+// agendamento só é documentado pro Pix; banco fora do Pix → o Asaas recusa e o pagamento volta pra "A enviar").
 export interface ContaBancariaAsaas { banco: string; agencia: string; conta: string; digito: string; tipoConta: "CONTA_CORRENTE" | "CONTA_POUPANCA"; titular: string; cpfCnpj: string }
-export async function criarTransferenciaConta(params: { valor: number; conta: ContaBancariaAsaas; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+export async function criarTransferenciaConta(params: { valor: number; conta: ContaBancariaAsaas; descricao: string; referencia: string; agendarPara?: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
   const c = params.conta;
-  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, bankAccount: { bank: { code: c.banco }, ownerName: c.titular, cpfCnpj: c.cpfCnpj, agency: c.agencia, account: c.conta, accountDigit: c.digito, bankAccountType: c.tipoConta }, description: params.descricao.slice(0, 140), externalReference: params.referencia }, cred);
+  const r = await chamarAsaas("POST", "/transfers", { value: params.valor, bankAccount: { bank: { code: c.banco }, ownerName: c.titular, cpfCnpj: c.cpfCnpj, agency: c.agencia, account: c.conta, accountDigit: c.digito, bankAccountType: c.tipoConta }, description: params.descricao.slice(0, 140), externalReference: params.referencia,
+    ...(params.agendarPara ? { scheduleDate: params.agendarPara, operationType: "PIX" } : {}) }, cred);
   if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
   return { ok: true, transferencia: lerTransferencia(r.corpo) };
 }
@@ -162,11 +168,13 @@ function lerPixTransacao(c: any): TransferenciaAsaas {
   const st = String(c.status || "");
   const status = st === "DONE" ? "DONE" : st === "REFUSED" ? "FAILED" : st === "CANCELLED" ? "CANCELLED" : st === "REQUESTED" ? "BANK_PROCESSING" : "PENDING";
   return { id: String(c.id), status, autorizada: !/AUTHORIZATION/.test(st), valor: Number(c.value) || 0, taxa: Number(c.chargedFeeValue) || 0, efetivadaEm: status === "DONE" && c.effectiveDate ? String(c.effectiveDate).slice(0, 10) : null,
-    motivoFalha: c.refusalReason ? String(c.refusalReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.externalAccount?.cpfCnpj ? String(c.externalAccount.cpfCnpj).replace(/\D/g, "") : null };
+    motivoFalha: c.refusalReason ? String(c.refusalReason) : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: c.externalAccount?.cpfCnpj ? String(c.externalAccount.cpfCnpj).replace(/\D/g, "") : null,
+    // A resposta usa "scheduledDate" (com d); SCHEDULED = agendado.
+    agendadoPara: dataOuNull(c.scheduledDate || c.scheduleDate) };
 }
 // Paga o código (POST /pix/qrCodes/pay). ref2 = id da transferência que o Asaas liga a este Pix (é o que aparece no extrato).
-export async function pagarQrPix(params: { payload: string; valor: number; descricao: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas; ref2: string | null } | { ok: false; erro: string }> {
-  const r = await chamarAsaas("POST", "/pix/qrCodes/pay", { qrCode: { payload: params.payload }, value: params.valor, description: params.descricao.slice(0, 140) }, cred);
+export async function pagarQrPix(params: { payload: string; valor: number; descricao: string; agendarPara?: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas; ref2: string | null } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/pix/qrCodes/pay", { qrCode: { payload: params.payload }, value: params.valor, description: params.descricao.slice(0, 140), ...(params.agendarPara ? { scheduleDate: params.agendarPara } : {}) }, cred);
   if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
   return { ok: true, transferencia: lerPixTransacao(r.corpo), ref2: r.corpo.transferId ? String(r.corpo.transferId) : null };
 }
@@ -188,11 +196,13 @@ function lerBoletoPago(c: any): TransferenciaAsaas {
   const st = String(c.status || "");
   const status = st === "PAID" ? "DONE" : st === "FAILED" ? "FAILED" : st === "CANCELLED" || st === "REFUNDED" ? "CANCELLED" : st === "BANK_PROCESSING" ? "BANK_PROCESSING" : "PENDING";
   return { id: String(c.id), status, autorizada: c.awaitingCriticalActionAuthorization !== true, valor: Number(c.value) || 0, taxa: Number(c.fee) || 0, efetivadaEm: status === "DONE" && c.paymentDate ? String(c.paymentDate).slice(0, 10) : null,
-    motivoFalha: Array.isArray(c.failReasons) && c.failReasons.length ? c.failReasons.map(String).join(" | ") : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: null };
+    motivoFalha: Array.isArray(c.failReasons) && c.failReasons.length ? c.failReasons.map(String).join(" | ") : null, comprovanteUrl: c.transactionReceiptUrl ? String(c.transactionReceiptUrl) : null, cpfCnpjDestino: null,
+    agendadoPara: dataOuNull(c.scheduleDate) };
 }
 // valor só vai quando o boleto aceita valor diferente (conta sem valor fixo); nos demais o Asaas usa o do próprio boleto.
-export async function pagarBoleto(params: { linha: string; valor?: number; descricao: string; referencia: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
-  const r = await chamarAsaas("POST", "/bill", { identificationField: params.linha, description: params.descricao.slice(0, 140), externalReference: params.referencia, ...(params.valor ? { value: params.valor } : {}) }, cred);
+// Sem agendarPara o Asaas paga na hora (na janela do dia); com ele, na data (nunca depois do vencimento do boleto).
+export async function pagarBoleto(params: { linha: string; valor?: number; descricao: string; referencia: string; agendarPara?: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/bill", { identificationField: params.linha, description: params.descricao.slice(0, 140), externalReference: params.referencia, ...(params.valor ? { value: params.valor } : {}), ...(params.agendarPara ? { scheduleDate: params.agendarPara } : {}) }, cred);
   if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
   return { ok: true, transferencia: lerBoletoPago(r.corpo) };
 }
@@ -205,6 +215,44 @@ export async function consultarTransferencia(id: string, cred: CredAsaas): Promi
   const r = await chamarAsaas("GET", `/transfers/${encodeURIComponent(id)}`, undefined, cred);
   if (!r.ok || !r.corpo?.id) throw new Error(mensagemErroAsaas(r));
   return lerTransferencia(r.corpo);
+}
+// ---- CANCELAR o que ainda não saiu (agendado) ----
+// Transferência: DELETE /transfers/{id}/cancel. Pagamento de conta: POST /bill/{id}/cancel. Pix de QR Code agendado:
+// POST /pix/transactions/{id}/cancel. Recarga: POST /mobilePhoneRecharges/{id}/cancel. { ok:false } = o Asaas recusou
+// (já saiu, já está no banco...); erro de rede LANÇA (não dá pra saber se cancelou).
+export async function cancelarNoAsaas(forma: string, id: string, cred: CredAsaas): Promise<{ ok: true } | { ok: false; erro: string }> {
+  const e = encodeURIComponent(id);
+  const r = forma === "boleto" ? await chamarAsaas("POST", `/bill/${e}/cancel`, {}, cred)
+    : forma === "pix_qr" ? await chamarAsaas("POST", `/pix/transactions/${e}/cancel`, {}, cred)
+    : forma === "recarga" ? await chamarAsaas("POST", `/mobilePhoneRecharges/${e}/cancel`, {}, cred)
+    : await chamarAsaas("DELETE", `/transfers/${e}/cancel`, undefined, cred);
+  return r.ok ? { ok: true } : { ok: false, erro: mensagemErroAsaas(r) };
+}
+// ---- RECARGA DE CELULAR ----
+// Operadora do número e os valores que ela aceita (GET /mobilePhoneRecharges/{telefone}/provider).
+export interface OperadoraRecarga { operadora: string; valores: { nome: string; descricao: string; bonus: string; min: number | null; max: number | null }[] }
+export async function consultarOperadoraRecarga(telefone: string, cred: CredAsaas): Promise<OperadoraRecarga> {
+  const r = await chamarAsaas("GET", `/mobilePhoneRecharges/${encodeURIComponent(telefone)}/provider`, undefined, cred);
+  if (!r.ok || !r.corpo || typeof r.corpo !== "object") throw new Error(mensagemErroAsaas(r));
+  const num = (v: any) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  return { operadora: String(r.corpo.name || "").trim(), valores: (Array.isArray(r.corpo.values) ? r.corpo.values : []).map((v: any) => ({ nome: String(v?.name || "").trim(), descricao: String(v?.description || "").trim(), bonus: String(v?.bonus || "").trim(), min: num(v?.minValue), max: num(v?.maxValue) })) };
+}
+// Situações da recarga traduzidas pras da transferência: CONFIRMED = feita; REFUNDED = estornada (não aconteceu).
+function lerRecarga(c: any): TransferenciaAsaas {
+  const st = String(c.status || "");
+  const status = st === "CONFIRMED" ? "DONE" : st === "CANCELLED" ? "CANCELLED" : st === "REFUNDED" ? "FAILED" : "PENDING";
+  return { id: String(c.id), status, autorizada: st !== "WAITING_CRITICAL_ACTION", valor: Number(c.value) || 0, taxa: 0, efetivadaEm: status === "DONE" ? new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10) : null,
+    motivoFalha: st === "REFUNDED" ? "A recarga foi estornada pela operadora (o valor voltou para o saldo)." : null, comprovanteUrl: null, cpfCnpjDestino: null, agendadoPara: null };
+}
+export async function fazerRecarga(params: { valor: number; telefone: string }, cred: CredAsaas): Promise<{ ok: true; transferencia: TransferenciaAsaas } | { ok: false; erro: string }> {
+  const r = await chamarAsaas("POST", "/mobilePhoneRecharges", { value: params.valor, phoneNumber: params.telefone }, cred);
+  if (!r.ok || !r.corpo?.id) return { ok: false, erro: mensagemErroAsaas(r) };
+  return { ok: true, transferencia: lerRecarga(r.corpo) };
+}
+export async function consultarRecarga(id: string, cred: CredAsaas): Promise<TransferenciaAsaas> {
+  const r = await chamarAsaas("GET", `/mobilePhoneRecharges/${encodeURIComponent(id)}`, undefined, cred);
+  if (!r.ok || !r.corpo?.id) throw new Error(mensagemErroAsaas(r));
+  return lerRecarga(r.corpo);
 }
 export interface CobrancaAsaas {
   id: string;

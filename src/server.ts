@@ -28884,8 +28884,10 @@ app.post("/api/asaas/validar-saque", (req, res) => {
   const cfg = token.length >= 32 ? (sqlite.prepare(`SELECT escritorio_id FROM honorarios_asaas_config WHERE saque_token = ?`).get(token) as any) : null;
   if (!cfg) return res.status(403).json({ status: "REFUSED", refuseReason: "Token inválido." });
   const tipo = String(req.body?.type || "");
-  // Cada forma de saída vem num campo diferente: transferência (Pix por chave/conta), Pix de QR Code e pagamento de conta.
-  const formasDoTipo: Record<string, { campo: string; formas: string[] }> = { TRANSFER: { campo: "transfer", formas: ["pix_chave", "conta"] }, PIX_QR_CODE: { campo: "pixQrCode", formas: ["pix_qr"] }, BILL: { campo: "bill", formas: ["boleto"] } };
+  // Cada forma de saída vem num campo diferente: transferência (Pix por chave/conta), Pix de QR Code, pagamento de conta
+  // e recarga de celular.
+  const formasDoTipo: Record<string, { campo: string; formas: string[] }> = { TRANSFER: { campo: "transfer", formas: ["pix_chave", "conta"] }, PIX_QR_CODE: { campo: "pixQrCode", formas: ["pix_qr"] }, BILL: { campo: "bill", formas: ["boleto"] },
+    MOBILE_PHONE_RECHARGE: { campo: "mobilePhoneRecharge", formas: ["recarga"] } };
   const def = formasDoTipo[tipo];
   const t = (def && req.body?.[def.campo]) || {};
   const transferId = t.id != null ? String(t.id) : "";
@@ -28897,7 +28899,7 @@ app.post("/api/asaas/validar-saque", (req, res) => {
     res.json(aprovar ? { status: "APPROVED" } : { status: "REFUSED", refuseReason: motivo });
   };
   if (!def || !transferId || !(valor > 0)) return decidir(false, "Saque que o Simples Contábeis não disparou.", null);
-  const emEnvio = (sqlite.prepare(`SELECT id, valor, asaas_transfer_id, forma, dados_json FROM asaas_pagamentos WHERE escritorio_id = ? AND status IN ('enviando','enviado','processando')`).all(cfg.escritorio_id) as any[]).filter((p) => def.formas.includes(p.forma || "pix_chave"));
+  const emEnvio = (sqlite.prepare(`SELECT id, valor, asaas_transfer_id, forma, dados_json FROM asaas_pagamentos WHERE escritorio_id = ? AND status IN ('enviando','enviado','processando','agendado')`).all(cfg.escritorio_id) as any[]).filter((p) => def.formas.includes(p.forma || "pix_chave"));
   const ref = String(t.externalReference || "");
   // Acha o pagamento: pelo id (já gravado), pela referência que o site mandou, pela linha digitável (boleto) ou —
   // quando a pergunta chega antes da resposta da criação e sem referência — pelo ÚNICO envio em curso com esse valor.
@@ -28942,9 +28944,27 @@ for (const ddl of [
   `ALTER TABLE asaas_favorecidos ADD COLUMN recorrente INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE asaas_favorecidos ADD COLUMN dia_pagamento INTEGER NOT NULL DEFAULT 5`,
   `ALTER TABLE asaas_favorecidos ADD COLUMN ultima_competencia TEXT`,
+  // Data em que o pagamento sai, agendado no Asaas (escolha "agendar para o vencimento" na hora de mandar pagar).
+  `ALTER TABLE asaas_pagamentos ADD COLUMN agendar_para TEXT`,
 ]) { try { sqlite.exec(ddl); } catch { /* já existe */ } }
 // Data de hoje no horário de Brasília (o servidor roda em UTC: à noite já seria "amanhã").
 const asaasPgHoje = (): string => new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
+// "Agendar para o vencimento": a data em que o pagamento sai. É o vencimento do título; boleto e Pix de cobrança nunca
+// depois do vencimento do próprio código (o Asaas recusa); boleto em dia de semana (conta não agenda em fim de semana:
+// vai pra sexta antes). Vence hoje ou já venceu → null (sai na hora). Recarga não agenda. A tela usa a mesma regra.
+function asaasPgDataAgendada(l: any): string | null {
+  if (l.forma === "recarga") return null;
+  let d = String(l.vencimento || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return null;
+  let dd: any = {};
+  try { dd = JSON.parse(l.dados_json || "{}"); } catch { /* sem dados */ }
+  if ((l.forma === "boleto" || l.forma === "pix_qr") && /^\d{4}-\d{2}-\d{2}$/.test(String(dd.vencimento || "")) && d > dd.vencimento) d = dd.vencimento;
+  if (l.forma === "boleto") {
+    const dt = new Date(d + "T12:00:00Z"), dia = dt.getUTCDay();
+    if (dia === 6 || dia === 0) { dt.setUTCDate(dt.getUTCDate() - (dia === 6 ? 1 : 2)); d = dt.toISOString().slice(0, 10); }
+  }
+  return d > asaasPgHoje() ? d : null;
+}
 function asaasPgVencimentoDoMes(competencia: string, dia: number): string {
   const [ano, mes] = competencia.split("-").map(Number);
   const ultimo = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
@@ -29006,7 +29026,7 @@ const asaasPgDescricaoDoTipo = (tipo: string) => (tipo === "funcionario" ? "Sal�
 setTimeout(() => {
   try {
     // Rascunhos de antes da provisão existir ganham o título agora.
-    for (const r of sqlite.prepare(`SELECT id FROM asaas_pagamentos WHERE pagar_id IS NULL AND status IN ('rascunho','aprovacao','enviado','processando','verificar')`).all() as any[]) asaasPgTituloSincronizar(r.id);
+    for (const r of sqlite.prepare(`SELECT id FROM asaas_pagamentos WHERE pagar_id IS NULL AND status IN ('rascunho','aprovacao','enviado','processando','agendado','verificar')`).all() as any[]) asaasPgTituloSincronizar(r.id);
     asaasPgGerarRecorrentes();
   } catch (e: any) { console.error(`[asaas-pagamentos] recorrência: ${e?.message || e}`); }
 }, 2 * 60_000);
@@ -29066,14 +29086,22 @@ function asaasPixNormalizar(tipo: string, chave: string): { chave?: string; erro
   return /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(bruto) ? { chave: bruto.toLowerCase() } : { error: "Chave aleatória inválida (confira os 32 caracteres)." };
 }
 const asaasValor = (v: any) => Math.round((Number(String(v ?? "").replace(/\./g, (m, o, t) => (/,/.test(t) ? "" : m)).replace(",", ".")) || 0) * 100) / 100;
+// Ainda não saiu e o Asaas tem uma data futura marcada = agendado (a transferência na hora também volta com uma data —
+// a de hoje —, por isso compara com hoje).
 function asaasPgStatusDoAsaas(t: asaas.TransferenciaAsaas): string {
-  return t.status === "DONE" ? "pago" : t.status === "FAILED" ? "falhou" : t.status === "CANCELLED" ? "cancelado" : t.status === "BANK_PROCESSING" ? "processando" : "enviado";
+  if (t.status === "DONE") return "pago";
+  if (t.status === "FAILED") return "falhou";
+  if (t.status === "CANCELLED") return "cancelado";
+  if (t.status === "BANK_PROCESSING") return "processando";
+  return t.agendadoPara && t.agendadoPara > asaasPgHoje() ? "agendado" : "enviado";
 }
 function asaasPgAplicar(id: number, t: asaas.TransferenciaAsaas, ref2?: string | null): void {
   const status = asaasPgStatusDoAsaas(t);
   if (ref2) sqlite.prepare(`UPDATE asaas_pagamentos SET asaas_ref2 = ? WHERE id = ?`).run(ref2, id);
   sqlite.prepare(`UPDATE asaas_pagamentos SET status = ?, asaas_transfer_id = ?, asaas_status = ?, erro = ?, comprovante_url = COALESCE(?, comprovante_url), efetivado_em = COALESCE(?, efetivado_em) WHERE id = ?`)
-    .run(status, t.id, t.status, status === "falhou" ? t.motivoFalha || "O Asaas não concluiu o pagamento." : !t.autorizada && status === "enviado" ? "Aguardando a sua autorização no aplicativo do Asaas." : null, t.comprovanteUrl, status === "pago" ? t.efetivadaEm : null, id);
+    .run(status, t.id, t.status, status === "falhou" ? t.motivoFalha || "O Asaas não concluiu o pagamento." : !t.autorizada && (status === "enviado" || status === "agendado") ? "Aguardando a sua autorização no aplicativo do Asaas." : null, t.comprovanteUrl, status === "pago" ? t.efetivadaEm : null, id);
+  // A data que vale é a que o Asaas marcou.
+  if (status === "agendado" && t.agendadoPara) sqlite.prepare(`UPDATE asaas_pagamentos SET agendar_para = ? WHERE id = ?`).run(t.agendadoPara, id);
   if (status === "pago") asaasPgBaixar(id, t.efetivadaEm);
   // Transferência que não vai mais acontecer: a provisão sai de A Pagar (um novo pagamento cria outra).
   if (status === "falhou" || status === "cancelado") {
@@ -29081,11 +29109,13 @@ function asaasPgAplicar(id: number, t: asaas.TransferenciaAsaas, ref2?: string |
     if (l?.pagar_id) { asaasPgTituloRemover(l.pagar_id); sqlite.prepare(`UPDATE asaas_pagamentos SET pagar_id = NULL WHERE id = ?`).run(id); }
   }
 }
-// Consulta no Asaas conforme a forma: transferência (chave/conta), Pix de QR Code ou pagamento de conta.
+// Consulta no Asaas conforme a forma: transferência (chave/conta), Pix de QR Code, pagamento de conta ou recarga.
 const asaasPgConsultar = (forma: string, id: string, cred: asaas.CredAsaas): Promise<asaas.TransferenciaAsaas> =>
-  forma === "pix_qr" ? asaas.consultarPixTransacao(id, cred) : forma === "boleto" ? asaas.consultarBoleto(id, cred) : asaas.consultarTransferencia(id, cred);
-async function asaasPgAtualizar(escritorioId: number): Promise<number> {
-  const abertos = sqlite.prepare(`SELECT id, asaas_transfer_id, forma FROM asaas_pagamentos WHERE escritorio_id = ? AND asaas_transfer_id IS NOT NULL AND status IN ('enviado','processando')`).all(escritorioId) as any[];
+  forma === "pix_qr" ? asaas.consultarPixTransacao(id, cred) : forma === "boleto" ? asaas.consultarBoleto(id, cred) : forma === "recarga" ? asaas.consultarRecarga(id, cred) : asaas.consultarTransferencia(id, cred);
+// Agendado só é consultado quando a data chega (ou no "Atualizar situação", todos = true): não gasta chamada à toa.
+async function asaasPgAtualizar(escritorioId: number, todos = false): Promise<number> {
+  const abertos = sqlite.prepare(`SELECT id, asaas_transfer_id, forma FROM asaas_pagamentos WHERE escritorio_id = ? AND asaas_transfer_id IS NOT NULL
+    AND (status IN ('enviado','processando') OR (status = 'agendado' AND (? = 1 OR agendar_para IS NULL OR agendar_para <= ?)))`).all(escritorioId, todos ? 1 : 0, asaasPgHoje()) as any[];
   if (!abertos.length) return 0;
   const cred = honAsaasCred(escritorioId);
   let n = 0;
@@ -29093,7 +29123,7 @@ async function asaasPgAtualizar(escritorioId: number): Promise<number> {
   return n;
 }
 setInterval(() => {
-  for (const c of sqlite.prepare(`SELECT DISTINCT escritorio_id FROM asaas_pagamentos WHERE status IN ('enviado','processando')`).all() as any[]) asaasPgAtualizar(c.escritorio_id).catch(() => {});
+  for (const c of sqlite.prepare(`SELECT DISTINCT escritorio_id FROM asaas_pagamentos WHERE status IN ('enviado','processando','agendado')`).all() as any[]) asaasPgAtualizar(c.escritorio_id).catch(() => {});
 }, 10 * 60_000);
 app.get("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
   const user = (req as any).user;
@@ -29189,7 +29219,7 @@ app.post("/api/financeiro/asaas-pagamentos/folha", blockCliente, requirePermissa
   res.json({ ok: true, criados, jaTinham, semValorPadrao: (sqlite.prepare(`SELECT COUNT(*) n FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1 AND tipo = ? AND valor_padrao <= 0`).get(user.escritorioId, tipo) as any).n });
 });
 app.post("/api/financeiro/asaas-pagamentos/atualizar", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
-  try { res.json({ ok: true, consultados: await asaasPgAtualizar((req as any).user.escritorioId) }); }
+  try { res.json({ ok: true, consultados: await asaasPgAtualizar((req as any).user.escritorioId, true) }); }
   catch (e: any) { res.status(502).json({ error: `Não consegui consultar o Asaas: ${e?.message || e}` }); }
 });
 // Lê um código colado (Pix copia e cola ou linha digitável de boleto) direto no Asaas: quem recebe, valor e vencimento.
@@ -29228,13 +29258,41 @@ app.post("/api/financeiro/asaas-pagamentos/por-codigo", blockCliente, requirePer
   if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
   const nome = (String(req.body?.nome || "").trim() || lido.nome || "Favorecido não identificado").slice(0, 120);
   // Mesmo código já preparado ou em andamento: não deixa pagar duas vezes.
-  const dup = (sqlite.prepare(`SELECT id, dados_json FROM asaas_pagamentos WHERE escritorio_id = ? AND forma = ? AND status IN ('rascunho','aprovacao','enviando','enviado','processando','verificar')`).all(user.escritorioId, lido.forma) as any[])
+  const dup = (sqlite.prepare(`SELECT id, dados_json FROM asaas_pagamentos WHERE escritorio_id = ? AND forma = ? AND status IN ('rascunho','aprovacao','enviando','enviado','agendado','processando','verificar')`).all(user.escritorioId, lido.forma) as any[])
     .find((p) => { try { const d = JSON.parse(p.dados_json || "{}"); return (d.codigo || d.linha) === lido.codigo; } catch { return false; } });
   if (dup) return res.status(409).json({ error: "Este código já está na lista de pagamentos. Confira antes de preparar de novo." });
   const vencimento = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.vencimento || "")) ? String(req.body.vencimento) : lido.vencimento || asaasPgHoje();
-  const dados = lido.forma === "pix_qr" ? { codigo: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor } : { linha: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor, taxa: lido.taxa };
+  // vencimento = o do próprio código: o agendamento nunca passa dele.
+  const dados = lido.forma === "pix_qr" ? { codigo: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor, vencimento: lido.vencimento } : { linha: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor, taxa: lido.taxa, vencimento: lido.vencimento };
   const id = asaasPgCriarRascunho(user.escritorioId, { id: null, tipo: req.body.tipo, nome, pix_tipo: lido.forma === "pix_qr" ? "QR" : "BOLETO", pix_chave: lido.forma === "pix_qr" ? `${lido.codigo.slice(0, 28)}…` : lido.codigo, forma: lido.forma, dados_json: JSON.stringify(dados) },
     valor, String(req.body?.descricao || "").trim() || lido.descricao || null, null, user.nome || user.email || "", vencimento);
+  res.json({ ok: true, id });
+});
+// ---- Recarga de celular (pedido 2026-12-21: "todas as formas de pagamento aqui dentro") ----
+// Primeiro consulta a operadora do número (e os valores que ela aceita); a recarga fica "A enviar" como qualquer
+// pagamento e só sai na confirmação (ou na aprovação pelo WhatsApp). Não agenda.
+const asaasPgCelular = (v: any) => String(v || "").replace(/\D/g, "").replace(/^55(?=\d{11}$)/, "");
+app.post("/api/financeiro/asaas-pagamentos/recarga/operadora", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const tel = asaasPgCelular(req.body?.telefone);
+  if (tel.length !== 11) return res.status(400).json({ error: "Informe o celular com DDD (11 dígitos)." });
+  try { res.json(await asaas.consultarOperadoraRecarga(tel, honAsaasCred((req as any).user.escritorioId))); }
+  catch (e: any) { res.status(400).json({ error: `O Asaas não achou a operadora deste número: ${String(e?.message || e).slice(0, 200)}` }); }
+});
+app.post("/api/financeiro/asaas-pagamentos/recarga", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  const tel = asaasPgCelular(req.body?.telefone);
+  if (tel.length !== 11) return res.status(400).json({ error: "Informe o celular com DDD (11 dígitos)." });
+  const valor = asaasValor(req.body?.valor);
+  if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor da recarga." });
+  const tipo = ASAAS_PG_TIPOS.includes(req.body?.tipo) ? String(req.body.tipo) : "fornecedor";
+  let op: asaas.OperadoraRecarga;
+  try { op = await asaas.consultarOperadoraRecarga(tel, honAsaasCred(user.escritorioId)); }
+  catch (e: any) { return res.status(400).json({ error: `O Asaas não achou a operadora deste número: ${String(e?.message || e).slice(0, 200)}` }); }
+  const telFmt = `(${tel.slice(0, 2)}) ${tel.slice(2, 7)}-${tel.slice(7)}`;
+  const nome = (String(req.body?.nome || "").trim() || `Recarga ${op.operadora || "de celular"}`).slice(0, 120);
+  const vencimento = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.vencimento || "")) ? String(req.body.vencimento) : asaasPgHoje();
+  const id = asaasPgCriarRascunho(user.escritorioId, { id: null, tipo, nome, pix_tipo: "RECARGA", pix_chave: `${telFmt}${op.operadora ? " · " + op.operadora : ""}`, forma: "recarga", dados_json: JSON.stringify({ telefone: tel, operadora: op.operadora }) },
+    valor, String(req.body?.descricao || "").trim() || `Recarga de celular ${telFmt}`, null, user.nome || user.email || "", vencimento);
   res.json({ ok: true, id });
 });
 // ---- Aprovação de pagamentos por WhatsApp (pedido 2026-12-19) ----
@@ -29285,7 +29343,7 @@ try { sqlite.exec(`ALTER TABLE asaas_pg_aprovacao_cfg ADD COLUMN ultimo_contato_
 for (const ddl of [`ALTER TABLE whatsapp_config ADD COLUMN webhook_ultimo_em TEXT`, `ALTER TABLE whatsapp_config ADD COLUMN webhook_ultima_assinatura TEXT`]) { try { sqlite.exec(ddl); } catch { /* já existe */ } }
 // Reinício no meio de uma aprovação: título ainda "Aguardando aprovação" de pedido que não está mais pendente nunca
 // chegou ao Asaas (o envio tira de 'aprovacao' antes de chamar) — volta pra "A enviar".
-sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = 'O sistema reiniciou durante a aprovação. Nada saiu da conta; envie de novo.'
+sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', agendar_para = NULL, erro = 'O sistema reiniciou durante a aprovação. Nada saiu da conta; envie de novo.'
   WHERE status = 'aprovacao' AND aprovacao_id NOT IN (SELECT id FROM asaas_pg_aprovacoes WHERE status = 'pendente')`).run();
 const ASAAS_PG_APROV_TEMPLATE = "aprovacao_pagamento";
 const ASAAS_PG_APROV_DIAS = 7;
@@ -29385,7 +29443,8 @@ function asaasPgTitulosItens(linhas: any[], limite: number): string[] {
   let tam = 0;
   for (let i = 0; i < linhas.length; i++) {
     const l = linhas[i], desc = asaasPgTxtLinha(l.descricao);
-    const p = `${i + 1}) ${asaasPgTxtLinha(l.nome).slice(0, 60)}${desc ? " — " + desc.slice(0, 70) : ""} — ${asaasPgBRL(l.valor)}`;
+    const ag = l.agendar_para && String(l.agendar_para) > asaasPgHoje() ? ` (agendado p/ ${String(l.agendar_para).slice(8, 10)}/${String(l.agendar_para).slice(5, 7)})` : "";
+    const p = `${i + 1}) ${asaasPgTxtLinha(l.nome).slice(0, 60)}${desc ? " — " + desc.slice(0, 70) : ""} — ${asaasPgBRL(l.valor)}${ag}`;
     if (itens.length && tam + p.length > limite) { itens.push(`… e mais ${linhas.length - i} título(s)`); break; }
     itens.push(p);
     tam += p.length + 2;
@@ -29406,7 +29465,7 @@ function asaasPgAprovacaoTextoLivre(a: any, linhas: any[], solicitante: string, 
 // Títulos do pedido (favorecido, descrição, valor), na ordem do pedido.
 function asaasPgAprovacaoLinhas(a: any): any[] {
   const ids: number[] = JSON.parse(a.ids_json || "[]");
-  return ids.map((id) => sqlite.prepare(`SELECT nome, descricao, valor FROM asaas_pagamentos WHERE id = ?`).get(id) as any).filter(Boolean);
+  return ids.map((id) => sqlite.prepare(`SELECT nome, descricao, valor, agendar_para FROM asaas_pagamentos WHERE id = ?`).get(id) as any).filter(Boolean);
 }
 const asaasPgAprovSolicitante = (a: any) => asaasPgTxtLinha(a.solicitante_nome).slice(0, 40) || "usuário";
 // Payload dos botões: o token aleatório do pedido é o que prova que a resposta veio da mensagem certa.
@@ -29495,7 +29554,7 @@ function asaasPgAprovacaoEncerrar(id: number, status: "recusado" | "cancelado" |
   sqlite.exec("BEGIN");
   try {
     const ok = sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET status = ?, decidido_em = datetime('now'), decidido_por = ?, decidido_via = ? WHERE id = ? AND status = 'pendente'`).run(status, quem, via, id).changes > 0;
-    if (ok) sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = ? WHERE aprovacao_id = ? AND status = 'aprovacao'`).run(avisoTitulos.slice(0, 300) || null, id);
+    if (ok) sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = ?, agendar_para = NULL WHERE aprovacao_id = ? AND status = 'aprovacao'`).run(avisoTitulos.slice(0, 300) || null, id);
     sqlite.exec("COMMIT");
     return ok;
   } catch (e) {
@@ -29507,20 +29566,24 @@ function asaasPgAprovacaoEncerrar(id: number, status: "recusado" | "cancelado" |
 // (statusOrigem → enviando) ANTES de chamar o Asaas: clique duplo, duas abas ou duas respostas de aprovação não pagam
 // duas vezes.
 async function asaasPgEnviarLinhas(escritorioId: number, linhas: any[], por: string, statusOrigem: "rascunho" | "aprovacao", cred: asaas.CredAsaas) {
-  const resultado = { enviados: 0, recusados: 0, verificar: 0, aguardandoAutorizacao: 0 };
+  const resultado = { enviados: 0, recusados: 0, verificar: 0, aguardandoAutorizacao: 0, agendados: 0 };
   for (const l of linhas) {
     if (!sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'enviando', enviado_por = ?, enviado_em = datetime('now'), erro = NULL WHERE id = ? AND escritorio_id = ? AND status = ?`).run(por, l.id, escritorioId, statusOrigem).changes) continue;
     try {
       const descricao = l.descricao || `Pagamento ${l.nome}`, referencia = `sc-pg-${l.id}`;
       let dados: any = {};
       try { dados = JSON.parse(l.dados_json || "{}"); } catch { /* sem dados extras */ }
+      // Agendado pro vencimento (escolha na hora de mandar pagar): só se a data ainda não chegou — aprovação que
+      // demorou e passou da data paga na hora.
+      const agendarPara = l.agendar_para && String(l.agendar_para) > asaasPgHoje() && l.forma !== "recarga" ? String(l.agendar_para) : undefined;
       let r: { ok: true; transferencia: asaas.TransferenciaAsaas; ref2?: string | null } | { ok: false; erro: string };
-      if (l.forma === "pix_qr") r = dados.codigo ? await asaas.pagarQrPix({ payload: dados.codigo, valor: l.valor, descricao }, cred) : { ok: false, erro: "Código Pix não encontrado neste pagamento." };
-      else if (l.forma === "boleto") r = dados.linha ? await asaas.pagarBoleto({ linha: dados.linha, valor: dados.podeAlterarValor ? l.valor : undefined, descricao, referencia }, cred) : { ok: false, erro: "Linha digitável não encontrada neste pagamento." };
-      else if (l.forma === "conta") r = dados.banco ? await asaas.criarTransferenciaConta({ valor: l.valor, conta: dados, descricao, referencia }, cred) : { ok: false, erro: "Dados bancários não encontrados neste pagamento." };
-      else r = await asaas.criarTransferenciaPix({ valor: l.valor, chave: l.pix_chave, tipoChave: l.pix_tipo, descricao, referencia }, cred);
-      if (r.ok) { asaasPgAplicar(l.id, r.transferencia, r.ref2); resultado.enviados++; if (!r.transferencia.autorizada) resultado.aguardandoAutorizacao++; }
-      else { sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = ?, enviado_por = NULL, enviado_em = NULL WHERE id = ?`).run(`Recusado pelo Asaas: ${r.erro}`.slice(0, 300), l.id); resultado.recusados++; }
+      if (l.forma === "pix_qr") r = dados.codigo ? await asaas.pagarQrPix({ payload: dados.codigo, valor: l.valor, descricao, agendarPara }, cred) : { ok: false, erro: "Código Pix não encontrado neste pagamento." };
+      else if (l.forma === "boleto") r = dados.linha ? await asaas.pagarBoleto({ linha: dados.linha, valor: dados.podeAlterarValor ? l.valor : undefined, descricao, referencia, agendarPara }, cred) : { ok: false, erro: "Linha digitável não encontrada neste pagamento." };
+      else if (l.forma === "conta") r = dados.banco ? await asaas.criarTransferenciaConta({ valor: l.valor, conta: dados, descricao, referencia, agendarPara }, cred) : { ok: false, erro: "Dados bancários não encontrados neste pagamento." };
+      else if (l.forma === "recarga") r = dados.telefone ? await asaas.fazerRecarga({ valor: l.valor, telefone: String(dados.telefone) }, cred) : { ok: false, erro: "Número do celular não encontrado nesta recarga." };
+      else r = await asaas.criarTransferenciaPix({ valor: l.valor, chave: l.pix_chave, tipoChave: l.pix_tipo, descricao, referencia, agendarPara }, cred);
+      if (r.ok) { asaasPgAplicar(l.id, r.transferencia, r.ref2); resultado.enviados++; if (asaasPgStatusDoAsaas(r.transferencia) === "agendado") resultado.agendados++; if (!r.transferencia.autorizada) resultado.aguardandoAutorizacao++; }
+      else { sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = ?, enviado_por = NULL, enviado_em = NULL, agendar_para = NULL WHERE id = ?`).run(`Recusado pelo Asaas: ${r.erro}`.slice(0, 300), l.id); resultado.recusados++; }
     } catch (e: any) {
       sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'verificar', erro = ? WHERE id = ?`).run(`Sem resposta do Asaas (${String(e?.message || e).slice(0, 160)}). Confira no Asaas se a transferência saiu ANTES de pagar de novo.`, l.id);
       resultado.verificar++;
@@ -29561,9 +29624,11 @@ async function asaasPgAprovacaoDecidir(aprovacaoId: number, escritorioId: number
   }
   let cred: asaas.CredAsaas;
   try { cred = honAsaasCred(escritorioId); } catch (e: any) { return { ok: false, mensagem: `Nada foi pago: ${e.message} O pedido nº ${a.id} continua aguardando.` }; }
+  // Saldo: confere só o que sai agora (o agendado precisa de saldo na data — o Asaas confere lá).
+  const totalJa = Math.round(linhas.filter((l) => !(l.agendar_para && String(l.agendar_para) > asaasPgHoje())).reduce((s, l) => s + l.valor, 0) * 100) / 100;
   try {
-    const saldo = await asaas.consultarSaldo(cred);
-    if (saldo + 0.005 < a.total) return { ok: false, mensagem: `Saldo insuficiente no Asaas: há ${asaasPgBRL(saldo)} e o total é ${asaasPgBRL(a.total)}. Nada foi pago. O pedido nº ${a.id} continua aguardando — depois de depositar, responda SIM de novo.` };
+    const saldo = totalJa > 0 ? await asaas.consultarSaldo(cred) : Number.POSITIVE_INFINITY;
+    if (saldo + 0.005 < totalJa) return { ok: false, mensagem: `Saldo insuficiente no Asaas: há ${asaasPgBRL(saldo)} e o total ${totalJa < a.total ? "que sai agora " : ""}é ${asaasPgBRL(totalJa)}. Nada foi pago. O pedido nº ${a.id} continua aguardando — depois de depositar, responda SIM de novo.` };
   } catch (e: any) {
     return { ok: false, mensagem: `Não consegui consultar o saldo no Asaas agora (${String(e?.message || e).slice(0, 120)}). Nada foi pago — o pedido nº ${a.id} continua aguardando; responda SIM de novo em alguns minutos.` };
   }
@@ -29575,6 +29640,7 @@ async function asaasPgAprovacaoDecidir(aprovacaoId: number, escritorioId: number
   sqlite.prepare(`UPDATE asaas_pg_aprovacoes SET resultado = ? WHERE id = ?`).run(JSON.stringify(r), a.id);
   console.log(`[aprovacao-pg] pedido ${a.id} APROVADO por ${quem} via ${via}: ${r.enviados} enviado(s), ${r.recusados} recusado(s), ${r.verificar} a verificar — total ${Number(a.total).toFixed(2)}`);
   const partes = [`✅ Pedido nº ${a.id} aprovado.`, `${r.enviados} pagamento(s) enviado(s) ao Asaas — total do pedido ${asaasPgBRL(a.total)}.`];
+  if (r.agendados) partes.push(`🗓️ ${r.agendados} agendado(s) no Asaas para a data de vencimento.`);
   if (r.recusados) partes.push(`⚠️ ${r.recusados} recusado(s) pelo Asaas: voltou para "A enviar" com o motivo.`);
   if (r.verificar) partes.push(`⚠️ ${r.verificar} sem resposta do Asaas: confira no Asaas antes de pagar de novo.`);
   if (r.aguardandoAutorizacao) partes.push(`🔐 ${r.aguardandoAutorizacao} aguardando a sua autorização no aplicativo do Asaas.`);
@@ -29989,6 +30055,10 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
   const total = Math.round(linhas.reduce((s, l) => s + l.valor, 0) * 100) / 100;
   // A tela manda o total que mostrou na confirmação: se alguém mudou um valor no meio, não sai nada.
   if (Math.abs(total - asaasValor(req.body?.totalConfirmado)) >= 0.005) return res.status(409).json({ error: "O total mudou desde a confirmação. Recarregue a tela e confira de novo." });
+  // "Agendar para o vencimento": cada um sai no seu vencimento (o que vence hoje ou já venceu sai na hora).
+  const agendar = req.body?.agendar === true;
+  for (const l of linhas) l.agendar_para = agendar ? asaasPgDataAgendada(l) : null;
+  const totalAgora = Math.round(linhas.filter((l) => !l.agendar_para).reduce((s, l) => s + l.valor, 0) * 100) / 100;
   let cred: asaas.CredAsaas;
   try { cred = honAsaasCred(user.escritorioId); } catch (e: any) { return res.status(400).json({ error: e.message }); }
   const por = user.nome || user.email || "";
@@ -30001,7 +30071,7 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
       aprovacaoId = Number(sqlite.prepare(`INSERT INTO asaas_pg_aprovacoes (escritorio_id, ids_json, quantidade, total, solicitante_user_id, solicitante_nome, aprovador_user_id, telefone, token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(user.escritorioId, JSON.stringify(linhas.map((l) => l.id)), linhas.length, total, user.id, por, aprov.aprovador!.id, aprov.cfg.telefone, crypto.randomBytes(16).toString("hex")).lastInsertRowid);
       for (const l of linhas) {
-        if (!sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'aprovacao', aprovacao_id = ?, erro = NULL WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).run(aprovacaoId, l.id, user.escritorioId).changes) throw new Error("mudou");
+        if (!sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'aprovacao', aprovacao_id = ?, erro = NULL, agendar_para = ? WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).run(aprovacaoId, l.agendar_para, l.id, user.escritorioId).changes) throw new Error("mudou");
       }
       sqlite.exec("COMMIT");
     } catch {
@@ -30013,10 +30083,14 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
     console.log(`[aprovacao-pg] ${por} pediu a aprovação nº ${aprovacaoId}: ${linhas.length} pagamento(s), total ${total.toFixed(2)}${a?.whatsapp_erro ? " — o WhatsApp falhou" : ""}`);
     return res.json({ ok: true, aprovacao: { id: aprovacaoId, aprovador: asaasPgNomesLista(asaasPgAprovadores(user.escritorioId).map((p) => p.nome)) || aprov.aprovador!.nome, whatsappErro: a?.whatsapp_erro || null } });
   }
-  try {
-    const saldo = await asaas.consultarSaldo(cred);
-    if (saldo + 0.005 < total) return res.status(400).json({ error: `Saldo insuficiente no Asaas: há ${saldo.toFixed(2).replace(".", ",")} e o total é ${total.toFixed(2).replace(".", ",")}. Nada foi enviado.` });
-  } catch (e: any) { return res.status(502).json({ error: `Não consegui consultar o saldo no Asaas (${e?.message || e}). Nada foi enviado.` }); }
+  // Saldo: só o que sai agora (o agendado precisa de saldo na data — o Asaas confere lá).
+  if (totalAgora > 0) {
+    try {
+      const saldo = await asaas.consultarSaldo(cred);
+      if (saldo + 0.005 < totalAgora) return res.status(400).json({ error: `Saldo insuficiente no Asaas: há ${saldo.toFixed(2).replace(".", ",")} e o total ${totalAgora < total ? "que sai agora " : ""}é ${totalAgora.toFixed(2).replace(".", ",")}. Nada foi enviado.` });
+    } catch (e: any) { return res.status(502).json({ error: `Não consegui consultar o saldo no Asaas (${e?.message || e}). Nada foi enviado.` }); }
+  }
+  for (const l of linhas) sqlite.prepare(`UPDATE asaas_pagamentos SET agendar_para = ? WHERE id = ? AND status = 'rascunho'`).run(l.agendar_para, l.id);
   const resultado = await asaasPgEnviarLinhas(user.escritorioId, linhas, por, "rascunho", cred);
   console.log(`[asaas-pagamentos] ${por} enviou ${resultado.enviados} pagamento(s), total pedido ${total.toFixed(2)} — recusados ${resultado.recusados}, a verificar ${resultado.verificar}`);
   res.json({ ok: true, ...resultado });
@@ -30032,11 +30106,21 @@ app.post("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("fin
     const nome = String(av.nome || "").trim();
     if (!nome) return res.status(400).json({ error: "Informe o nome de quem vai receber." });
     if (!ASAAS_PG_TIPOS.includes(av.tipo)) return res.status(400).json({ error: "Escolha o tipo: funcionário, fornecedor ou sócio." });
-    const pix = asaasPixNormalizar(String(av.pixTipo || ""), String(av.pixChave || ""));
-    if (pix.error) return res.status(400).json({ error: pix.error });
-    if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
-    f = { id: null, tipo: av.tipo, nome, pix_tipo: String(av.pixTipo), pix_chave: pix.chave, descricao_padrao: null };
-    if (av.salvar) f.id = Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave) VALUES (?, ?, ?, ?, ?)`).run(user.escritorioId, f.tipo, f.nome, f.pix_tipo, f.pix_chave).lastInsertRowid);
+    if (String(av.pixTipo) === "CONTA") {
+      // Agência e conta digitadas na hora (sem chave Pix): mesma validação do cadastro de favorecidos.
+      const c = asaasContaLer(av.conta, nome);
+      if (!c.conta) return res.status(400).json({ error: c.error });
+      if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
+      const contaJson = JSON.stringify(c.conta);
+      f = { id: null, tipo: av.tipo, nome, pix_tipo: "CONTA", pix_chave: asaasContaTexto(c.conta), conta_json: contaJson, descricao_padrao: null };
+      if (av.salvar) f.id = Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave, conta_json) VALUES (?, ?, ?, ?, ?, ?)`).run(user.escritorioId, f.tipo, f.nome, f.pix_tipo, f.pix_chave, contaJson).lastInsertRowid);
+    } else {
+      const pix = asaasPixNormalizar(String(av.pixTipo || ""), String(av.pixChave || ""));
+      if (pix.error) return res.status(400).json({ error: pix.error });
+      if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
+      f = { id: null, tipo: av.tipo, nome, pix_tipo: String(av.pixTipo), pix_chave: pix.chave, descricao_padrao: null };
+      if (av.salvar) f.id = Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave) VALUES (?, ?, ?, ?, ?)`).run(user.escritorioId, f.tipo, f.nome, f.pix_tipo, f.pix_chave).lastInsertRowid);
+    }
   } else {
     f = sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE id = ? AND escritorio_id = ? AND ativo = 1`).get(Number(req.body?.favorecidoId), user.escritorioId) as any;
     if (!f) return res.status(400).json({ error: "Escolha o favorecido." });
@@ -30063,6 +30147,28 @@ app.get("/api/financeiro/asaas-pagamentos/:id/comprovante", blockCliente, requir
   try { const h = new URL(url || "").hostname; ok = h === "asaas.com" || h.endsWith(".asaas.com"); } catch { /* endereço inválido */ }
   if (!url || !ok) return res.status(404).send("O Asaas ainda não gerou o comprovante desta transferência. Tente de novo em alguns minutos.");
   res.redirect(url);
+});
+// Cancela no Asaas um pagamento AGENDADO (ainda não saiu): volta pra "A enviar", pra mandar de novo (agora ou noutra
+// data) ou excluir. Só o Administrador. A validação de saque aprovada pro agendamento cancelado deixa de contar (senão
+// o reenvio seria recusado como "outra saída do mesmo pagamento").
+app.post("/api/financeiro/asaas-pagamentos/:id/cancelar-agendamento", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  if (user.perfil !== "Administrador") return res.status(403).json({ error: "Só o Administrador cancela um pagamento agendado." });
+  const l = sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ?`).get(Number(req.params.id), user.escritorioId) as any;
+  if (!l) return res.status(404).json({ error: "Pagamento não encontrado." });
+  if (l.status !== "agendado" || !l.asaas_transfer_id) return res.status(409).json({ error: "Este pagamento não está agendado. Recarregue a tela." });
+  let cred: asaas.CredAsaas;
+  try { cred = honAsaasCred(user.escritorioId); } catch (e: any) { return res.status(400).json({ error: e.message }); }
+  let r: { ok: true } | { ok: false; erro: string };
+  try { r = await asaas.cancelarNoAsaas(l.forma, l.asaas_transfer_id, cred); }
+  catch (e: any) { return res.status(502).json({ error: `Não consegui falar com o Asaas (${String(e?.message || e).slice(0, 120)}). Confira no Asaas se o agendamento foi cancelado.` }); }
+  if (!r.ok) return res.status(409).json({ error: `O Asaas não cancelou: ${r.erro}` });
+  const quem = user.nome || user.email || "";
+  sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', asaas_transfer_id = NULL, asaas_ref2 = NULL, asaas_status = 'CANCELLED', agendar_para = NULL, enviado_por = NULL, enviado_em = NULL, comprovante_url = NULL, erro = ?
+    WHERE id = ? AND status = 'agendado'`).run(`Agendamento cancelado em ${asaasPgHoje().split("-").reverse().join("/")} por ${quem}. Pode mandar pagar de novo ou excluir.`.slice(0, 300), l.id);
+  sqlite.prepare(`UPDATE asaas_saque_validacoes SET decisao = 'cancelado' WHERE pagamento_id = ? AND transfer_id = ? AND decisao = 'aprovado'`).run(l.id, l.asaas_transfer_id);
+  console.log(`[asaas-pagamentos] agendamento ${l.asaas_transfer_id} (pagamento ${l.id}) cancelado por ${quem}`);
+  res.json({ ok: true });
 });
 app.put("/api/financeiro/asaas-pagamentos/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const user = (req as any).user, id = Number(req.params.id);

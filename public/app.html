@@ -19211,9 +19211,19 @@ async function renderHonorariosAvulsas(){
 }
 // ---- Financeiro › Pagamentos (Asaas): salários, fornecedores e retiradas de sócio por Pix ----
 const PG_TIPOS = { funcionario:'Funcionário', fornecedor:'Fornecedor', socio:'Sócio' };
-const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória', CONTA:'Conta bancária', QR:'Pix copia e cola', BOLETO:'Boleto' };
+const PG_PIX = { CPF:'CPF', CNPJ:'CNPJ', EMAIL:'E-mail', PHONE:'Celular', EVP:'Chave aleatória', CONTA:'Conta bancária', QR:'Pix copia e cola', BOLETO:'Boleto', RECARGA:'Recarga de celular' };
 const PG_FAV_FORMAS = ['CPF','CNPJ','EMAIL','PHONE','EVP','CONTA']; // o que um favorecido pode ter; QR e boleto são sempre avulsos
-const PG_STATUS = { rascunho:['A enviar','warn'], aprovacao:['Aguardando aprovação','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
+const PG_STATUS = { rascunho:['A enviar','warn'], aprovacao:['Aguardando aprovação','warn'], enviando:['Enviando…','muted'], enviado:['Enviado','warn'], agendado:['Agendado','warn'], processando:['No banco','warn'], pago:['Pago','ok'], falhou:['Falhou','bad'], cancelado:['Cancelado','muted'], verificar:['Conferir no Asaas','bad'] };
+// "Agendar para o vencimento": a data em que sai (mesma regra do servidor, asaasPgDataAgendada). null = sai na hora.
+function pgDataAgendada(p){
+  if(p.forma==='recarga') return null;
+  let d = String(p.vencimento||'');
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(d)) return null;
+  let dd = {}; try{ dd = JSON.parse(p.dados_json||'{}'); }catch(_){ dd = {}; }
+  if((p.forma==='boleto'||p.forma==='pix_qr') && /^\d{4}-\d{2}-\d{2}$/.test(String(dd.vencimento||'')) && d > dd.vencimento) d = dd.vencimento;
+  if(p.forma==='boleto'){ const dt = new Date(d+'T12:00:00Z'), dia = dt.getUTCDay(); if(dia===6||dia===0){ dt.setUTCDate(dt.getUTCDate()-(dia===6?1:2)); d = dt.toISOString().slice(0,10); } }
+  return d > new Date(Date.now()-3*3600000).toISOString().slice(0,10) ? d : null;
+}
 let PG_FILTRO = 'todos';
 async function renderAsaasPagamentos(){
   const podeEditar = can('financeiro','editar');
@@ -19244,7 +19254,7 @@ async function renderAsaasPagamentos(){
       <div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">A enviar (${rascunhos.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(rascunhos.reduce((s,p)=>s+p.valor,0))}</div></div>
       ${emAprovacao.length?`<div class="card" style="padding:10px 16px; margin:0;"><div style="font-size:11.5px; color:var(--ink-soft);">Aguardando aprovação (${emAprovacao.length})</div><div style="font-size:19px; font-weight:700;">${fmtMoney(emAprovacao.reduce((s,p)=>s+p.valor,0))}</div></div>`:''}
       <div style="flex:1;"></div>
-      ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn" id="pgCodigo" title="Pix copia e cola (código do QR Code) ou linha digitável de boleto">Pagar por código</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
+      ${podeEditar?`<button class="btn" id="pgFolha">Gerar pagamentos do mês</button><button class="btn" id="pgRecarga" title="Recarga de celular pela conta Asaas">Recarga de celular</button><button class="btn" id="pgCodigo" title="Pix copia e cola (código do QR Code) ou linha digitável de boleto, conta de consumo ou imposto">Pagar por código</button><button class="btn primary" id="pgNovo">+ Novo pagamento</button>`:''}
     </div>
     ${d.podeEnviar?`<div class="card" style="padding:10px 14px; margin:0 0 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
       <div style="flex:1; min-width:260px; font-size:12.5px;"><b>Proteção de saque</b> — o Asaas pergunta ao site antes de soltar cada transferência pedida pela API; o site só aprova o que foi confirmado aqui.
@@ -19256,7 +19266,7 @@ async function renderAsaasPagamentos(){
         <div style="color:var(--ink-soft); margin-top:2px;">${ap.ativa?(ap.souAprovador?`Você é o aprovador${variosAprov?' principal':''}: o que você mandar pagar sai direto.`:'O que você mandar pagar fica "Aguardando aprovação" até a resposta.'):'Ligada, quem tem acesso de edição ao Financeiro também pode mandar pagar — e cada envio pede a aprovação no WhatsApp do aprovador.'}</div></div>
       ${ap.podeConfigurar?'<button class="btn small" id="pgAprovCfg">Configurar aprovação</button>':''}
     </div>`:''}
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem da conta Asaas do escritório de quatro formas: Pix por chave, transferência para agência e conta (cadastradas no favorecido), Pix copia e cola e boleto (botão "Pagar por código"). Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma.${ap.ativa?` Com a aprovação por WhatsApp ligada, o que outro usuário mandar pagar só sai depois que ${esc(nomesAprov||'o aprovador')} ${variosAprov?'aprovarem':'aprovar'}.`:''} Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o pagamento sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 14px;">Os pagamentos saem da conta Asaas do escritório por Pix por chave, transferência para agência e conta, Pix copia e cola, boleto, conta de consumo ou imposto com código de barras (botão "Pagar por código") e recarga de celular — na hora ou agendados para o vencimento (escolha na confirmação; o agendado pode ser cancelado até a data). Primeiro ficam como "A enviar"; só saem quando o Administrador marca, confere o total e confirma.${ap.ativa?` Com a aprovação por WhatsApp ligada, o que outro usuário mandar pagar só sai depois que ${esc(nomesAprov||'o aprovador')} ${variosAprov?'aprovarem':'aprovar'}.`:''} Cada pagamento preparado já aparece em A Pagar e nas provisões dos relatórios (salário, fornecedor ou retirada, conforme o tipo do favorecido); quando o pagamento sai, o mesmo título recebe a baixa na conta do Asaas e o saldo é atualizado. Favorecido marcado como "todo mês" sobe sozinho para cá quando o mês vira.</p>
     ${(ap.pendentes||[]).map(a=>`<div class="card" data-aprov="${a.id}" style="padding:10px 14px; margin:0 0 10px; border-left:4px solid #e0a100; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
       <div style="flex:1; min-width:260px; font-size:13px;"><b>Pedido nº ${a.id} aguardando aprovação</b> — ${a.quantidade} título(s) · <b style="white-space:nowrap;">${fmtMoney(a.total)}</b>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">Pedido por ${esc(a.solicitante_nome||'')} em ${dataHora(a.criado_em)} · aprovação de ${esc(nomesAprov||'aprovador')} pelo WhatsApp${variosAprov?' (todos precisam aprovar)':''}</div>
@@ -19268,7 +19278,7 @@ async function renderAsaasPagamentos(){
     <div class="row" style="align-items:flex-end; gap:12px; margin-bottom:8px; flex-wrap:wrap;">
       <h3 style="margin:0;">Pagamentos</h3>
       <div class="field" style="margin:0; min-width:170px;"><label>Situação</label><select id="pgFiltro">
-        <option value="todos">Todas</option><option value="rascunho">A enviar</option><option value="aprovacao">Aguardando aprovação</option><option value="andamento">Enviados / no banco</option><option value="pago">Pagos</option><option value="problema">Com problema</option></select></div>
+        <option value="todos">Todas</option><option value="rascunho">A enviar</option><option value="aprovacao">Aguardando aprovação</option><option value="andamento">Enviados / agendados / no banco</option><option value="pago">Pagos</option><option value="problema">Com problema</option></select></div>
       <div style="flex:1;"></div>
       <button class="btn small" id="pgAtualizar">🔄 Atualizar situação</button>
       ${podePagar?`<button class="btn primary" id="pgEnviar" disabled>${viaAprovacao?'Enviar para aprovação':'Pagar selecionados'}</button>`:''}
@@ -19297,7 +19307,7 @@ async function renderAsaasPagamentos(){
       </table>
     </div>`;
   const filtroSel = document.getElementById('pgFiltro'); filtroSel.value = PG_FILTRO;
-  const noFiltro = p => PG_FILTRO==='todos' || (PG_FILTRO==='rascunho'&&p.status==='rascunho') || (PG_FILTRO==='aprovacao'&&p.status==='aprovacao') || (PG_FILTRO==='andamento'&&['enviando','enviado','processando'].includes(p.status)) || (PG_FILTRO==='pago'&&p.status==='pago') || (PG_FILTRO==='problema'&&['falhou','verificar','cancelado'].includes(p.status));
+  const noFiltro = p => PG_FILTRO==='todos' || (PG_FILTRO==='rascunho'&&p.status==='rascunho') || (PG_FILTRO==='aprovacao'&&p.status==='aprovacao') || (PG_FILTRO==='andamento'&&['enviando','enviado','agendado','processando'].includes(p.status)) || (PG_FILTRO==='pago'&&p.status==='pago') || (PG_FILTRO==='problema'&&['falhou','verificar','cancelado'].includes(p.status));
   const btnEnviar = document.getElementById('pgEnviar');
   const marcados = ()=>[...document.querySelectorAll('.pgChk:checked')].map(c=>pgs.find(p=>p.id===Number(c.value))).filter(Boolean);
   const rotuloEnviar = viaAprovacao?'Enviar para aprovação':'Pagar selecionados';
@@ -19312,10 +19322,11 @@ async function renderAsaasPagamentos(){
         <td style="white-space:normal; min-width:180px;">${esc(p.descricao||'')}</td>
         <td style="font-size:12px;">${chaveFmt(p)}</td>
         <td style="white-space:nowrap; font-weight:600;">${fmtMoney(p.valor)}</td>
-        <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.status==='aprovacao'&&p.aprovacao_id?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">pedido nº ${p.aprovacao_id}</div>`:''}${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
+        <td style="white-space:normal; max-width:300px;"><span class="tag ${st[1]}">${st[0]}</span>${p.agendar_para&&['aprovacao','agendado'].includes(p.status)?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">${p.status==='agendado'?'sai em':'agendar para'} ${dataBr(p.agendar_para)}</div>`:''}${p.status==='aprovacao'&&p.aprovacao_id?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">pedido nº ${p.aprovacao_id}</div>`:''}${p.enviado_em&&p.status!=='rascunho'?`<div style="font-size:10.5px; color:var(--ink-soft); margin-top:2px;">enviado em ${dataBr(p.enviado_em)}${p.enviado_por?' por '+esc(p.enviado_por):''}${p.efetivado_em?' · pago em '+dataBr(p.efetivado_em):''}</div>`:''}${p.erro?`<div style="font-size:11px; color:#d64545; margin-top:2px;">${esc(p.erro)}</div>`:''}</td>
         <td><div style="display:flex; gap:4px; justify-content:flex-end; flex-wrap:nowrap; white-space:nowrap;">
           ${p.comprovante_url||(p.status==='pago'&&p.asaas_transfer_id)?`<a class="btn small" href="/api/financeiro/asaas-pagamentos/${p.id}/comprovante" target="_blank" rel="noopener" title="Comprovante da transferência" aria-label="Comprovante da transferência" style="padding:4px 8px;">📎</a>`:''}
           ${p.status==='verificar'&&d.podeEnviar?`<button class="btn small" data-pg-act="saiu">Saiu no Asaas</button><button class="btn small" data-pg-act="naosaiu">Não saiu</button>`:''}
+          ${p.status==='agendado'&&d.podeEnviar?`<button class="btn small" data-pg-act="cancelarag" title="Cancela no Asaas; o pagamento volta para &quot;A enviar&quot;">Cancelar agendamento</button>`:''}
           ${p.status==='rascunho'&&podeEditar?`<button class="btn small" data-pg-act="edit">Editar</button><button class="btn small danger" data-pg-act="del">Excluir</button>`:''}
         </div></td>
       </tr>`; }).join(''):`<tr><td colspan="7"><div class="empty-state">Nenhum pagamento nesta situação.</div></td></tr>`;
@@ -19327,6 +19338,7 @@ async function renderAsaasPagamentos(){
         if(act==='edit') return pgPagamentoModal(favs, p, recarregar);
         if(act==='del'){ if(!confirmar(`Excluir o pagamento de ${fmtMoney(p.valor)} para ${p.nome}? Ele ainda não foi enviado.`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'DELETE' }); toast('Pagamento excluído.','ok'); }
         else if(act==='saiu'){ if(!confirmar(`Você conferiu no Asaas e a transferência de ${fmtMoney(p.valor)} para ${p.nome} SAIU? Ela fica marcada como paga.`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'PUT', body:{ resolver:'saiu' } }); }
+        else if(act==='cancelarag'){ if(!confirmar(`Cancelar o agendamento de ${fmtMoney(p.valor)} para ${p.nome}${p.agendar_para?` (sairia em ${dataBr(p.agendar_para)})`:''}? Ele volta para "A enviar".`)) return; await api('/financeiro/asaas-pagamentos/'+p.id+'/cancelar-agendamento', { method:'POST', body:{} }); toast('Agendamento cancelado. O pagamento voltou para "A enviar".','ok'); }
         else if(act==='naosaiu'){ if(!confirmar(`Você conferiu no Asaas e a transferência de ${fmtMoney(p.valor)} para ${p.nome} NÃO saiu? Ela volta para "A enviar".`)) return; await api('/financeiro/asaas-pagamentos/'+p.id, { method:'PUT', body:{ resolver:'naosaiu' } }); }
         recarregar();
       }catch(e){ toast(e.message,'err'); }
@@ -19364,6 +19376,7 @@ async function renderAsaasPagamentos(){
     document.getElementById('pgNovo').addEventListener('click', ()=>pgPagamentoModal(favs, null, recarregar));
     document.getElementById('pgFolha').addEventListener('click', ()=>pgFolhaModal(mesAtual, recarregar));
     document.getElementById('pgCodigo').addEventListener('click', ()=>{ if(!d.conectada) return toast('Conecte primeiro a conta Asaas do escritório.','err'); pgCodigoModal(recarregar); });
+    document.getElementById('pgRecarga').addEventListener('click', ()=>{ if(!d.conectada) return toast('Conecte primeiro a conta Asaas do escritório.','err'); pgRecargaModal(recarregar); });
     document.querySelectorAll('[data-fav-act]').forEach(b=>b.addEventListener('click', async ()=>{
       const f = favs.find(x=>x.id===Number(b.closest('tr').dataset.fav)); if(!f) return;
       if(b.dataset.favAct==='edit') return pgFavorecidoModal(f, recarregar);
@@ -19387,35 +19400,56 @@ async function renderAsaasPagamentos(){
   if(btnEnviar) btnEnviar.addEventListener('click', ()=>{
     const m = marcados(); if(!m.length) return;
     const total = Math.round(m.reduce((s,p)=>s+p.valor,0)*100)/100;
-    const falta = d.saldo!=null && d.saldo < total;
+    const algumAgendavel = m.some(p=>pgDataAgendada(p));
     openModal(`
       <h3>${viaAprovacao?'Enviar para aprovação':'Confirmar pagamentos pelo Asaas'}</h3>
       <p style="font-size:13px; margin:0 0 10px;">${viaAprovacao
         ? `Confira nome, forma e valor de cada um. Ao enviar, <b>${esc(nomesAprov||'o aprovador')}</b> ${variosAprov?'recebem':'recebe'} a lista no WhatsApp e ${variosAprov?'respondem':'responde'} <b>SIM</b> para pagar ou <b>NÃO</b> para recusar.${variosAprov?' O pagamento só sai quando <b>todos</b> aprovarem; se qualquer um recusar, os títulos voltam para "A enviar".':''} Até lá os títulos ficam "Aguardando aprovação" (sem editar nem excluir): nada sai da conta antes da aprovação.`
-        : 'Confira nome, forma e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>não tem como desfazer</b>.'}</p>
+        : 'Confira nome, forma e valor de cada um. Ao confirmar, o dinheiro sai da conta Asaas do escritório e <b>não tem como desfazer</b> (o agendado dá para cancelar até a data).'}</p>
+      <div style="margin:0 0 10px;">
+        <div style="font-size:12.5px; font-weight:600; margin:0 0 2px;">Quando pagar</div>
+        <div style="display:flex; gap:20px; flex-wrap:wrap;">
+          <label class="checkbox-row" style="cursor:pointer;"><input type="radio" name="pgQuando" value="agora" checked> Agora</label>
+          <label class="checkbox-row" style="cursor:${algumAgendavel?'pointer':'not-allowed'};${algumAgendavel?'':' opacity:.55;'}" title="${algumAgendavel?'Cada um sai no seu vencimento; o que vence hoje ou já venceu sai agora.':'Nenhum dos marcados vence depois de hoje.'}"><input type="radio" name="pgQuando" value="venc" ${algumAgendavel?'':'disabled'}> Agendar cada um para o vencimento</label>
+        </div></div>
       <div style="max-height:320px; overflow:auto; border:1px solid var(--line,#e3e6ea); border-radius:8px;">
-        <table class="data-table"><thead><tr><th>Favorecido</th><th>Forma / chave</th><th style="text-align:right;">Valor</th></tr></thead>
-        <tbody>${m.map(p=>`<tr><td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${esc(p.descricao||'')}</div></td><td style="font-size:12px;">${chaveFmt(p)}</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(p.valor)}</td></tr>`).join('')}</tbody></table>
+        <table class="data-table"><thead><tr><th>Favorecido</th><th>Forma / chave</th><th>Quando</th><th style="text-align:right;">Valor</th></tr></thead>
+        <tbody>${m.map(p=>`<tr><td>${esc(p.nome)}<div style="font-size:11px; color:var(--ink-soft);">${esc(p.descricao||'')}</div></td><td style="font-size:12px;">${chaveFmt(p)}</td><td style="font-size:12px; white-space:nowrap;" data-quando="${p.id}">agora</td><td style="text-align:right; white-space:nowrap;">${fmtMoney(p.valor)}</td></tr>`).join('')}</tbody></table>
       </div>
       <div style="display:flex; justify-content:space-between; margin:12px 0 4px; font-size:15px;"><span>${m.length} pagamento(s)</span><b>Total: ${fmtMoney(total)}</b></div>
-      <div style="font-size:12.5px; color:${falta?'#d64545':'var(--ink-soft)'};">Saldo no Asaas: ${d.saldo==null?'não consegui consultar':fmtMoney(d.saldo)}${falta?' — não cobre o total.':''}</div>
+      <div id="pgConfSaldo" style="font-size:12.5px;"></div>
       <label class="checkbox-row" style="margin-top:12px;"><input type="checkbox" id="pgConfChk"> Conferi os favorecidos, as formas de pagamento e os valores.</label>
       <div class="modal-actions">
         <button class="btn" onclick="closeModal()">Cancelar</button>
         <button class="btn primary" id="pgConfOk" disabled>${viaAprovacao?`Enviar para aprovação — ${fmtMoney(total)}`:`Pagar ${fmtMoney(total)}`}</button>
       </div>`, 640);
     const ok = document.getElementById('pgConfOk');
+    const agendarSel = ()=>(document.querySelector('input[name="pgQuando"]:checked')||{}).value==='venc';
+    // Cada linha mostra quando sai; o saldo confere só o que sai agora.
+    const atualizarQuando = ()=>{
+      const ag = agendarSel();
+      let agora = 0, agendado = 0;
+      m.forEach(p=>{ const dt = ag ? pgDataAgendada(p) : null; const c = document.querySelector(`[data-quando="${p.id}"]`); if(c) c.textContent = dt ? `agendado — ${dt.split('-').reverse().join('/')}` : 'agora'; if(dt) agendado += p.valor; else agora += p.valor; });
+      agora = Math.round(agora*100)/100; agendado = Math.round(agendado*100)/100;
+      const falta = d.saldo!=null && d.saldo < agora;
+      const el = document.getElementById('pgConfSaldo');
+      el.style.color = falta ? '#d64545' : 'var(--ink-soft)';
+      el.innerHTML = `${agendado?`Sai agora: <b>${fmtMoney(agora)}</b> · agendado: <b>${fmtMoney(agendado)}</b> (na data, a conta precisa ter saldo). `:''}Saldo no Asaas: ${d.saldo==null?'não consegui consultar':fmtMoney(d.saldo)}${falta?` — não cobre ${agendado?'o que sai agora':'o total'}.`:''}`;
+      if(!viaAprovacao) ok.textContent = agora ? `Pagar ${fmtMoney(total)}` : `Agendar ${fmtMoney(total)}`;
+    };
+    document.querySelectorAll('input[name="pgQuando"]').forEach(r=>r.addEventListener('change', atualizarQuando));
+    atualizarQuando();
     document.getElementById('pgConfChk').addEventListener('change', ev=>{ ok.disabled = !ev.target.checked; });
     ok.addEventListener('click', async ()=>{
       ok.disabled = true; ok.textContent = 'Enviando… não feche';
       try{
-        const r = await api('/financeiro/asaas-pagamentos/enviar', { method:'POST', body:{ ids:m.map(p=>p.id), totalConfirmado:total } });
+        const r = await api('/financeiro/asaas-pagamentos/enviar', { method:'POST', body:{ ids:m.map(p=>p.id), totalConfirmado:total, agendar:agendarSel() } });
         closeModal();
         if(r.aprovacao){
           if(r.aprovacao.whatsappErro) toast(`Pedido nº ${r.aprovacao.id} criado, mas o WhatsApp falhou: ${r.aprovacao.whatsappErro} ${r.aprovacao.aprovador} pode decidir pela tela.`, 'err');
           else toast(`Pedido nº ${r.aprovacao.id} enviado para aprovação de ${r.aprovacao.aprovador} pelo WhatsApp.`, 'ok');
         } else {
-          const partes = [`${r.enviados} enviado(s)`]; if(r.recusados) partes.push(`${r.recusados} recusado(s) pelo Asaas`); if(r.verificar) partes.push(`${r.verificar} para conferir no Asaas`);
+          const partes = [`${r.enviados} enviado(s)`]; if(r.agendados) partes.push(`${r.agendados} agendado(s) para o vencimento`); if(r.recusados) partes.push(`${r.recusados} recusado(s) pelo Asaas`); if(r.verificar) partes.push(`${r.verificar} para conferir no Asaas`);
           toast(partes.join(' · ')+'.', r.recusados||r.verificar?'err':'ok');
         }
       }catch(e){ closeModal(); toast(e.message,'err'); }
@@ -19654,6 +19688,8 @@ function pgCodigoModal(aoSalvar){
       elValor.value = r.valor>0?fmtMoedaCampo(r.valor):''; elValor.dispatchEvent(new Event('input'));
       elValor.disabled = !r.podeAlterarValor;
       if(r.descricao && !document.getElementById('pgcDesc').value) document.getElementById('pgcDesc').value = r.descricao.slice(0,120);
+      // Vencimento: o do próprio código (dá pra mudar; o agendamento nunca passa do vencimento do código).
+      if(/^\d{4}-\d{2}-\d{2}$/.test(String(r.vencimento||''))){ const hv = document.getElementById('pgcVenc'); hv.value = r.vencimento; if(hv._syncText) hv._syncText(); }
       elSalvar.disabled = !r.podePagar;
     }catch(e){
       elMsg.style.color = '#d64545'; elMsg.textContent = e.message;
@@ -19715,11 +19751,72 @@ function pgCodigoModal(aoSalvar){
     }catch(e){ toast(e.message,'err'); elSalvar.disabled = false; }
   });
 }
+// Recarga de celular: consulta a operadora do número no Asaas e os valores que ela aceita; a recarga fica "A enviar"
+// como qualquer pagamento (sai na confirmação ou na aprovação pelo WhatsApp).
+function pgRecargaModal(aoSalvar){
+  openModal(`
+    <h3>Recarga de celular</h3>
+    <div class="row" style="gap:12px; align-items:flex-end;">
+      <div class="field" style="flex:1;"><label>Celular (DDD + número)</label><input id="pgrTel" data-mask="tel" inputmode="numeric" placeholder="(00) 00000-0000" autocomplete="off"></div>
+      <button class="btn" id="pgrConsultar" style="margin-bottom:14px;">Consultar operadora</button>
+    </div>
+    <div id="pgrInfo" style="font-size:12.5px; color:var(--ink-soft); margin:-4px 0 10px;">Consulte a operadora para ver os valores aceitos.</div>
+    <div id="pgrDados" style="display:none;">
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:1;"><label>Valor (R$)</label><input id="pgrValor" inputmode="decimal"></div>
+        <div class="field" style="flex:1;"><label>Tipo</label><select id="pgrTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${k==='fornecedor'?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
+      </div>
+      <div class="row" style="gap:12px;">
+        <div class="field" style="flex:2;"><label>Descrição</label><input id="pgrDesc" maxlength="120" placeholder="Ex.: Celular da recepção"></div>
+        <div class="field" style="flex:1;"><label>Vencimento</label>${dateInputHtml('pgrVenc', new Date(Date.now()-3*3600000).toISOString().slice(0,10))}</div>
+      </div>
+      <div style="font-size:12px; color:var(--ink-soft);">Fica como "A enviar" e já entra em A Pagar. A recarga só sai quando o Administrador marcar, conferir e confirmar (não dá para agendar).</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary" id="pgrSalvar" disabled>Preparar recarga</button>
+    </div>`, 600);
+  const elTel = document.getElementById('pgrTel'), elInfo = document.getElementById('pgrInfo'), elValor = document.getElementById('pgrValor'), elSalvar = document.getElementById('pgrSalvar');
+  ligarMascaraMoeda(elValor, 'R$ ');
+  setupDatePicker('pgrVenc','pgrVenc_text');
+  let operadora = null;
+  const limpar = ()=>{ operadora = null; elSalvar.disabled = true; document.getElementById('pgrDados').style.display = 'none'; };
+  elTel.addEventListener('input', ()=>{ if(operadora){ limpar(); elInfo.style.color = 'var(--ink-soft)'; elInfo.textContent = 'Consulte a operadora de novo.'; } });
+  elValor.addEventListener('input', ()=>{ elSalvar.disabled = !operadora || !(moedaInputParaNumero(elValor) > 0); });
+  document.getElementById('pgrConsultar').addEventListener('click', async ev=>{
+    const b = ev.currentTarget, tel = elTel.value.replace(/\D/g,'');
+    if(tel.length!==11){ elTel.style.borderColor = '#d64545'; elTel.focus(); elInfo.style.color = '#d64545'; elInfo.textContent = 'Informe o celular com DDD (11 dígitos).'; return; }
+    elTel.style.borderColor = ''; b.disabled = true; limpar(); elInfo.style.color = 'var(--ink-soft)'; elInfo.textContent = 'Consultando o Asaas…';
+    try{
+      const r = await api('/financeiro/asaas-pagamentos/recarga/operadora', { method:'POST', body:{ telefone:tel } });
+      operadora = r;
+      // Pacotes da operadora: o que tem valor no nome ("R$ 15,00") vira atalho que preenche o valor.
+      const valorDoNome = s=>{ const mm = /R\$\s*([\d.]+,\d{2})/.exec(String(s||'')); return mm ? Number(mm[1].replace(/\./g,'').replace(',','.')) : null; };
+      elInfo.style.color = 'var(--ink)';
+      elInfo.innerHTML = `Operadora: <b>${esc(r.operadora||'não informada')}</b>${(r.valores||[]).length?`<div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">${r.valores.map((v,i)=>{ const vv = valorDoNome(v.nome) ?? (v.min!=null&&v.min===v.max?v.min:null); return `<button type="button" class="btn small" data-pgr-valor="${vv==null?'':vv}" title="${esc([v.descricao, v.bonus?('Bônus: '+v.bonus):''].filter(Boolean).join(' · '))}">${esc(v.nome||(vv!=null?fmtMoney(vv):'Valor '+(i+1)))}</button>`; }).join('')}</div>`:''}`;
+      elInfo.querySelectorAll('[data-pgr-valor]').forEach(x=>x.addEventListener('click', ()=>{ const v = Number(x.dataset.pgrValor); if(v>0){ elValor.value = fmtMoedaCampo(v); elValor.dispatchEvent(new Event('input')); } }));
+      document.getElementById('pgrDados').style.display = '';
+      elSalvar.disabled = !(moedaInputParaNumero(elValor) > 0);
+      elValor.focus();
+    }catch(e){ elInfo.style.color = '#d64545'; elInfo.textContent = e.message; }
+    b.disabled = false;
+  });
+  elSalvar.addEventListener('click', async ()=>{
+    if(!operadora) return;
+    const valor = moedaInputParaNumero(elValor);
+    if(!(valor > 0)){ elValor.style.borderColor = '#d64545'; elValor.focus(); return toast('Informe o valor da recarga.','err'); }
+    elSalvar.disabled = true;
+    try{
+      await api('/financeiro/asaas-pagamentos/recarga', { method:'POST', body:{ telefone:elTel.value.replace(/\D/g,''), valor, tipo:document.getElementById('pgrTipo').value, descricao:document.getElementById('pgrDesc').value.trim(), vencimento:document.getElementById('pgrVenc').value } });
+      closeModal(); toast('Recarga preparada. Marque e confirme em "Pagar selecionados".','ok'); aoSalvar();
+    }catch(e){ toast(e.message,'err'); elSalvar.disabled = false; }
+  });
+}
 function pgPagamentoModal(favs, p, aoSalvar, favInicial){
   openModal(`
     <h3>${p?'Editar pagamento':'Novo pagamento'}</h3>
     ${p?`<div class="field"><label>Favorecido</label><input value="${esc(p.nome)}" disabled></div>`:`
-    <div class="field"><label>Para quem</label><select id="pgpModo"><option value="fav">Buscar nos favorecidos</option><option value="novo">Digitar a chave Pix agora</option></select></div>
+    <div class="field"><label>Para quem</label><select id="pgpModo"><option value="fav">Buscar nos favorecidos</option><option value="novo">Digitar os dados agora (chave Pix ou agência e conta)</option></select></div>
     <div id="pgpBlocoFav" class="field"><label>Favorecido</label>${comboSelectHtml('pgpFav','Buscar favorecido…')}</div>
     <div id="pgpBlocoNovo" style="display:none;">
       <div class="row" style="gap:12px;">
@@ -19727,8 +19824,21 @@ function pgPagamentoModal(favs, p, aoSalvar, favInicial){
         <div class="field" style="flex:1;"><label>Tipo</label><select id="pgpTipo">${Object.keys(PG_TIPOS).map(k=>`<option value="${k}" ${k==='fornecedor'?'selected':''}>${PG_TIPOS[k]}</option>`).join('')}</select></div>
       </div>
       <div class="row" style="gap:12px;">
-        <div class="field" style="flex:1;"><label>Tipo da chave Pix</label><select id="pgpPixTipo">${['CPF','CNPJ','EMAIL','PHONE','EVP'].map(k=>`<option value="${k}">${PG_PIX[k]}</option>`).join('')}</select></div>
-        <div class="field" style="flex:2;"><label>Chave Pix</label><input id="pgpPixChave" maxlength="120" autocomplete="off"></div>
+        <div class="field" style="flex:1;"><label>Forma</label><select id="pgpPixTipo">${PG_FAV_FORMAS.map(k=>`<option value="${k}">${k==='CONTA'?'Agência e conta (sem chave Pix)':'Pix — '+PG_PIX[k]}</option>`).join('')}</select></div>
+        <div class="field" style="flex:2;" id="pgpChaveBox"><label>Chave Pix</label><input id="pgpPixChave" maxlength="120" autocomplete="off"></div>
+      </div>
+      <div id="pgpContaBox" style="display:none;">
+        <div class="row" style="gap:12px;">
+          <div class="field" style="flex:1;"><label>Banco (código)</label><input id="pgpBanco" inputmode="numeric" maxlength="3" placeholder="Ex.: 237"></div>
+          <div class="field" style="flex:1;"><label>Agência (sem dígito)</label><input id="pgpAgencia" inputmode="numeric" maxlength="6"></div>
+          <div class="field" style="flex:1.4;"><label>Conta</label><input id="pgpConta" inputmode="numeric" maxlength="14"></div>
+          <div class="field" style="flex:0.7;"><label>Dígito</label><input id="pgpDigito" maxlength="2"></div>
+        </div>
+        <div class="row" style="gap:12px;">
+          <div class="field" style="flex:1;"><label>Tipo de conta</label><select id="pgpTipoConta"><option value="CONTA_CORRENTE">Corrente</option><option value="CONTA_POUPANCA">Poupança</option></select></div>
+          <div class="field" style="flex:2;"><label>Titular da conta</label><input id="pgpTitular" maxlength="120" placeholder="Em branco = o nome acima"></div>
+          <div class="field" style="flex:1.2;"><label>CPF/CNPJ do titular</label><input id="pgpDocTitular" data-mask="doc" inputmode="numeric" maxlength="18"></div>
+        </div>
       </div>
       <label class="checkbox-row" style="margin-bottom:12px;"><input type="checkbox" id="pgpSalvarFav"> Salvar também nos favorecidos</label>
     </div>`}
@@ -19750,6 +19860,8 @@ function pgPagamentoModal(favs, p, aoSalvar, favInicial){
     setupComboSelect('pgpFav', favs.map(f=>({ id:f.id, label:`${f.nome} — ${PG_TIPOS[f.tipo]}` })), id=>preencher(favs.find(f=>f.id===Number(id))));
     const elModo = document.getElementById('pgpModo');
     const trocarModo = ()=>{ const novo = elModo.value==='novo'; document.getElementById('pgpBlocoFav').style.display = novo?'none':''; document.getElementById('pgpBlocoNovo').style.display = novo?'':'none'; if(novo) document.getElementById('pgpNome').focus(); };
+    const trocarForma = ()=>{ const conta = document.getElementById('pgpPixTipo').value==='CONTA'; document.getElementById('pgpContaBox').style.display = conta?'':'none'; document.getElementById('pgpChaveBox').style.display = conta?'none':''; };
+    document.getElementById('pgpPixTipo').addEventListener('change', trocarForma); trocarForma();
     elModo.addEventListener('change', trocarModo);
     if(!favs.length && !favInicial){ elModo.value = 'novo'; trocarModo(); }
     if(favInicial){ document.querySelector('#pgpFav .combo-value').value = favInicial.id; document.querySelector('#pgpFav .combo-input').value = `${favInicial.nome} — ${PG_TIPOS[favInicial.tipo]}`; preencher(favInicial); }
@@ -19757,7 +19869,11 @@ function pgPagamentoModal(favs, p, aoSalvar, favInicial){
   document.getElementById('pgpSalvar').addEventListener('click', async ev=>{
     const body = { valor:moedaInputParaNumero(elValor), descricao:elDesc.value.trim(), vencimento:document.getElementById('pgpVenc').value };
     if(!p){
-      if(document.getElementById('pgpModo').value==='novo') body.avulso = { nome:document.getElementById('pgpNome').value.trim(), tipo:document.getElementById('pgpTipo').value, pixTipo:document.getElementById('pgpPixTipo').value, pixChave:document.getElementById('pgpPixChave').value.trim(), salvar:document.getElementById('pgpSalvarFav').checked };
+      if(document.getElementById('pgpModo').value==='novo'){
+        const gv = id=>document.getElementById(id).value.trim();
+        body.avulso = { nome:gv('pgpNome'), tipo:gv('pgpTipo'), pixTipo:gv('pgpPixTipo'), pixChave:gv('pgpPixChave'), salvar:document.getElementById('pgpSalvarFav').checked,
+          conta:{ banco:gv('pgpBanco'), agencia:gv('pgpAgencia'), conta:gv('pgpConta'), digito:gv('pgpDigito'), tipoConta:gv('pgpTipoConta'), titular:gv('pgpTitular'), cpfCnpj:gv('pgpDocTitular') } };
+      }
       else body.favorecidoId = Number(document.querySelector('#pgpFav .combo-value').value)||null;
     }
     const btn = ev.currentTarget; btn.disabled = true;
