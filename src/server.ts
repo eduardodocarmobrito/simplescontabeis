@@ -27719,8 +27719,13 @@ function licencaCobrancaPendenteDaEmpresa(empresaId: number) {
 function clienteTemEmpresa(userId: number, empresaId: number): boolean {
   return !!sqlite.prepare(`SELECT 1 FROM cliente_empresas WHERE user_id = ? AND empresa_id = ?`).get(userId, empresaId);
 }
+// Módulo do catálogo → aba do cliente. Usuário com abas marcadas em Usuários só vê na Assinatura os
+// módulos das abas marcadas pra ele (pedido 2026-12-22: cortesia de módulo não marcado não aparece).
+const MODULO_ABA_CLIENTE: Record<string, string> = { financeiro: "minha-financeiro", nfse: "minha-nfse", nfse_automatica: "minha-nfse", envio_notas_email: "minha-nfse", envio_notas_whatsapp: "minha-nfse", "nfe-busca": "notas-entrada", reforma: "minha-reforma", webdfe: "minha-webdfe", open_finance: "minha-conciliacao" };
 function assinaturaItensDoCliente(user: any) {
-  return nfseModulosDaEmpresa(user.empresaId).filter(moduloVisivelProCliente).map((m) => {
+  const abas = (sqlite.prepare(`SELECT pagina FROM cliente_paginas_visiveis WHERE user_id = ?`).all(user.id) as any[]).map((r) => r.pagina);
+  const abaMarcada = (chave: string) => !abas.length || !MODULO_ABA_CLIENTE[chave] || abas.includes(MODULO_ABA_CLIENTE[chave]);
+  return nfseModulosDaEmpresa(user.empresaId).filter(moduloVisivelProCliente).filter((m) => abaMarcada(m.chave)).map((m) => {
     if (!m.pagadorId) return m;
     const pagadora = sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(m.pagadorId) as any;
     const la = nfseModulosDaEmpresa(m.pagadorId).find((x) => x.chave === m.chave);
