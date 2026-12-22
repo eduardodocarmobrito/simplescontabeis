@@ -27672,6 +27672,7 @@ function mctMontarTabela(box, lista, { mostrarCliente=true, aoSalvar }={}){
               <button class="btn small primary mctSalvar" disabled>Salvar</button>
               ${(i.valorPersonalizado!=null||i.implantacaoPersonalizada!=null)?'<button class="btn small mctPadrao" title="Voltar aos valores padrão (mensal e implantação)">Usar padrão</button>':''}
               ${i.tipo!=='escritorio' && i.situacao!=='isento' ? (i.situacao==='vitalicio' ? '<button class="btn small mctCortesia" data-ativo="0" title="Tira a cortesia — o acesso a este módulo encerra agora">Tirar cortesia</button>' : '<button class="btn small mctCortesia" data-ativo="1" title="Libera este módulo pro cliente sem cobrança">Dar cortesia</button>') : ''}
+              ${i.situacao==='ativo' && !i.id?.toString().includes('~') ? '<button class="btn small danger mctCancelar" title="Encerra a assinatura agora (ex.: pagamento devolvido) — o módulo volta a pague para usar">Cancelar assinatura</button>' : ''}
             </td>
           </tr>`;
         }).join('')}
@@ -27707,6 +27708,14 @@ function mctMontarTabela(box, lista, { mostrarCliente=true, aoSalvar }={}){
       try{
         await api(`/super/modulos-contratos/${tr.dataset.tipo}/${encodeURIComponent(tr.dataset.id)}/cortesia`, { method:'PUT', body:{ ativo } });
         toast(ativo ? 'Cortesia liberada.' : 'Cortesia removida.', 'ok');
+        if(aoSalvar) await aoSalvar();
+      }catch(err){ toast(err.message,'err'); }
+    });
+    tr.querySelector('.mctCancelar')?.addEventListener('click', async ()=>{
+      if(!confirmar('Cancelar a assinatura deste módulo? O cliente perde o acesso agora e o módulo volta a "pague para usar" (sem novo teste grátis).')) return;
+      try{
+        await api(`/super/modulos-contratos/${tr.dataset.tipo}/${encodeURIComponent(tr.dataset.id)}/cancelar`, { method:'PUT', body:{} });
+        toast('Assinatura cancelada.', 'ok');
         if(aoSalvar) await aoSalvar();
       }catch(err){ toast(err.message,'err'); }
     });

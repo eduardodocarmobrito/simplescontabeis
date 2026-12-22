@@ -28100,6 +28100,26 @@ app.put("/api/super/modulos-contratos/:tipo/:id/cortesia", requireSuperAdmin, (r
       .run(id);
   res.json({ ok: true });
 });
+// Cancela a assinatura paga de um módulo (ex.: pagamento devolvido ao cliente): o acesso encerra agora
+// e o módulo volta a "pague para usar" — sem reabrir teste grátis. Empresas do mesmo contrato em grupo
+// (pagas por esta) perdem o acesso junto.
+app.put("/api/super/modulos-contratos/:tipo/:id/cancelar", requireSuperAdmin, (req, res) => {
+  const tabela = req.params.tipo === "escritorio" ? "escritorio_modulos" : req.params.tipo === "empresa" ? "empresa_modulos" : null;
+  if (!tabela) return res.status(400).json({ error: "Tipo inválido." });
+  const id = Number(req.params.id);
+  const row = sqlite.prepare(`SELECT * FROM ${tabela} WHERE id = ?`).get(id) as any;
+  if (!row) return res.status(404).json({ error: "Contrato não encontrado." });
+  const agora = `datetime('now')`;
+  sqlite
+    .prepare(`UPDATE ${tabela} SET assinatura_ativa_ate = ${agora}, trial_fim = MIN(trial_fim, ${agora}) WHERE id = ?`)
+    .run(id);
+  if (tabela === "empresa_modulos")
+    sqlite
+      .prepare(`UPDATE empresa_modulos SET assinatura_ativa_ate = ${agora}, trial_fim = MIN(trial_fim, ${agora}) WHERE grupo_pagador_empresa_id = ? AND modulo_chave = ? AND (assinatura_ativa_ate IS NULL OR assinatura_ativa_ate < '2099-01-01')`)
+      .run(row.empresa_id, row.modulo_chave);
+  console.log(`[assinatura] contrato ${tabela}#${id} (${row.modulo_chave}) cancelado pelo admin`);
+  res.json({ ok: true });
+});
 function moduloStatusParaEscritorio(catalogo: any, contratado: any) {
   const agora = new Date().toISOString().replace("T", " ").slice(0, 19);
   if (!contratado) return { status: "nao_contratado", acesso: false };
