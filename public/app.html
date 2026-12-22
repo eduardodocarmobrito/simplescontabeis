@@ -2482,6 +2482,7 @@ const PAGINAS_CLIENTE_TODAS = [
   { id:'minha-empresa-config', label:'Empresa (cadastro da própria empresa)', optin:true },
 ];
 // Página do perfil Cliente → módulo do escritório que precisa estar liberado pra ela aparecer.
+const USR_MODULO_PAGO = { 'minha-reforma':'reforma', 'notas-entrada':'nfe-busca' };
 const PAGINA_CLIENTE_MODULO = { 'minha-nfse':'nfse', 'minha-clientes':'nfse', 'minha-financeiro':'financeiro', 'minha-webdfe':'webdfe', 'notas-entrada':'nfe-busca', 'minha-reforma':'reforma', 'minha-conciliacao':'open_finance' };
 // Módulos que, para clientes, exigem assinatura ativa em empresa_modulos para aparecer no nav/conteúdo.
 // Diferente dos demais (nfse, financeiro) onde escritorioTemFuncionalidade é suficiente para o nav.
@@ -9290,11 +9291,6 @@ function nfseEmpresaConfigModal(e){
           </div>
           <div class="row" style="gap:6px; align-items:flex-end;">
             ${m.status==='teste'&&!m.trialProrrogado?`<button class="btn small" data-acao="prorrogar" data-chave="${m.chave}">Conceder +3 dias</button>`:''}
-            ${m.status!=='ativo'&&m.status!=='isento'?`
-              <div class="field" style="margin:0; width:92px;"><label style="font-size:11px;">Dias de teste</label><input type="number" min="1" max="365" value="20" data-dias="${m.chave}"></div>
-              <button class="btn small" data-acao="liberar-teste" data-chave="${m.chave}">${m.status==='teste'?'Redefinir teste':'Liberar teste'}</button>
-              ${m.status==='teste'?`<button class="btn small" data-acao="encerrar-teste" data-chave="${m.chave}">Encerrar teste</button>`:''}
-            `:''}
           </div>
         </div>
       `).join('') || `<div class="empty-state">Nenhum módulo no catálogo ainda.</div>`;
@@ -9302,16 +9298,6 @@ function nfseEmpresaConfigModal(e){
         try{
           await api('/nfse/empresas/'+e.id+'/modulos/'+b.dataset.chave+'/prorrogar', { method:'POST' });
           toast('Teste prorrogado por mais 3 dias.','ok');
-          nfseEmpresaConfigModal(e);
-        }catch(err){ toast(err.message,'err'); }
-      }));
-      wrap.querySelectorAll('[data-acao="liberar-teste"],[data-acao="encerrar-teste"]').forEach(b=>b.addEventListener('click', async ()=>{
-        const encerrar = b.dataset.acao==='encerrar-teste';
-        const dias = encerrar ? 0 : Number(wrap.querySelector(`[data-dias="${b.dataset.chave}"]`)?.value);
-        if(!encerrar && !(dias>=1 && dias<=365)){ toast('Informe de 1 a 365 dias.','err'); return; }
-        try{
-          await api('/nfse/empresas/'+e.id+'/modulos/'+b.dataset.chave+'/liberar-teste', { method:'POST', body:{ dias } });
-          toast(encerrar ? 'Teste encerrado — acesso bloqueado.' : `Teste liberado por ${dias} dia(s); depois disso o acesso bloqueia sozinho.`,'ok');
           nfseEmpresaConfigModal(e);
         }catch(err){ toast(err.message,'err'); }
       }));
@@ -26757,6 +26743,7 @@ async function usuarioModal(u){
         <div class="checkbox-grid" style="grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); row-gap:2px;">${PAGINAS_CLIENTE_TODAS.filter(p=>!p.optin).map(p=>`<label class="checkbox-row"><input type="checkbox" class="usPaginaCliente" value="${p.id}"> ${esc(p.label)}</label>`).join('')}</div>
         <div style="font-size:11px; font-weight:700; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.04em; margin:13px 0 5px;">Abas de módulo <span style="font-weight:500; text-transform:none; letter-spacing:0;">— só aparecem se marcadas</span></div>
         <div class="checkbox-grid" style="grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); row-gap:2px;">${PAGINAS_CLIENTE_TODAS.filter(p=>p.optin).map(p=>`<label class="checkbox-row"><input type="checkbox" class="usPaginaCliente" value="${p.id}"> ${esc(p.label)}</label>`).join('')}</div>
+        <div id="usTesteModulos" style="margin-top:10px;"></div>
       </div>` : ''}
     </div>
     ${u? `<label class="checkbox-row"><input type="checkbox" id="usAtivo" ${u.ativo?'checked':''}> Ativo</label>`:''}
@@ -26903,6 +26890,31 @@ async function usuarioModal(u){
     ]);
     document.querySelectorAll('.usCliEmpCheck').forEach(c=>{ c.checked = empresaIds.includes(Number(c.value)); });
     document.querySelectorAll('.usPaginaCliente').forEach(c=>{ c.checked = paginasCliente.includes(c.value); });
+    // Aba de módulo pago marcada (Reforma, Notas de Entradas/Saídas) numa empresa que não contratou:
+    // abre o campo "dias de teste". Ao salvar, libera o teste na empresa; no fim do prazo bloqueia sozinho.
+    const statusCache = {};
+    const desenhaTeste = async ()=>{
+      const box = document.getElementById('usTesteModulos'); if(!box) return;
+      const emps = [...document.querySelectorAll('.usCliEmpCheck:checked')].map(c=>({ id:Number(c.value), nome:c.closest('label')?.textContent.trim()||'' }));
+      const paginas = [...document.querySelectorAll('.usPaginaCliente:checked')].map(c=>c.value).filter(p=>USR_MODULO_PAGO[p]);
+      const linhas = [];
+      for(const p of paginas){
+        const chave = USR_MODULO_PAGO[p], label = PAGINAS_CLIENTE_TODAS.find(x=>x.id===p)?.label||p;
+        for(const e of emps){
+          try{ statusCache[e.id] = statusCache[e.id] || (await api('/nfse/empresas/'+e.id+'/modulos')).items; }catch(_){ continue; }
+          const m = statusCache[e.id].find(i=>i.chave===chave); if(!m || m.status==='ativo' || m.status==='isento') continue;
+          const situacao = m.status==='teste' ? `em teste até ${fmtDateHora(m.trialFim)}` : (m.status==='nao_contratado' ? 'não contratado' : 'teste/assinatura vencidos');
+          const valorAnt = box.querySelector(`[data-teste="${chave}:${e.id}"]`)?.value;
+          linhas.push(`<div class="row" style="gap:10px; align-items:flex-end; padding:6px 10px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px;">
+            <div style="flex:1; font-size:12.5px;"><b>${esc(label)}</b> — ${esc(e.nome)}<div style="font-size:11.5px; color:var(--ink-soft);">${esc(situacao)}. ${m.status==='teste'?'Preencha só se quiser trocar o prazo.':'Informe os dias para liberar o teste; sem isso a aba fica bloqueada para o cliente.'}</div></div>
+            <div class="field" style="margin:0; width:130px;"><label style="font-size:11px;">Dias de teste</label><input type="number" min="1" max="365" class="usTesteDias" data-teste="${chave}:${e.id}" placeholder="ex.: 20" value="${valorAnt??''}"></div>
+          </div>`);
+        }
+      }
+      box.innerHTML = linhas.join('');
+    };
+    document.querySelectorAll('.usPaginaCliente, .usCliEmpCheck').forEach(c=>c.addEventListener('change', desenhaTeste));
+    await desenhaTeste();
   }
 
   // Salvar só habilita quando algo mudou de verdade em relação a como o modal abriu (padrão do site);
@@ -26912,6 +26924,7 @@ async function usuarioModal(u){
   const usEstado = ()=> JSON.stringify([
     ...['usNome','usEmail','usSenha','usTelefone','usPerfil'].map(id=>{ const el=document.getElementById(id); return el? el.value : null; }),
     ...['usAtivo','usIsentoAssinatura','usPainelTv','usAcessoTodas'].map(id=>{ const el=document.getElementById(id); return el? el.checked : null; }),
+    ...[...document.querySelectorAll('#modalBody .usTesteDias')].map(c=>c.value && c.value!==c.defaultValue ? c.dataset.teste+'='+c.value : ''),
     ...[...document.querySelectorAll('#modalBody .usCliEmpCheck, #modalBody .usPaginaCliente, #modalBody .usTvPagina, #modalBody .usColabEmpCheck, #modalBody .pv, #modalBody .pp, #modalBody .pe, #modalBody .usPermEsp, #modalBody .usConfigAba, #modalBody .usRelAba')].map(c=>c.checked?1:0),
   ]);
   const usBaseline = usEstado();
@@ -26990,6 +27003,13 @@ async function usuarioModal(u){
         if(u){
           const paginasCliente = [...document.querySelectorAll('.usPaginaCliente:checked')].map(c=>c.value);
           await api('/users/'+userId+'/paginas-cliente', { method:'PUT', body:{ paginas: paginasCliente } });
+          for(const inp of document.querySelectorAll('#modalBody .usTesteDias')){
+            const dias = Number(inp.value); if(!inp.value) continue;
+            if(!(dias>=1 && dias<=365)){ toast('Dias de teste: de 1 a 365.','err'); return; }
+            const [chave, empId] = inp.dataset.teste.split(':');
+            await api('/nfse/empresas/'+empId+'/modulos/'+chave+'/liberar-teste', { method:'POST', body:{ dias } });
+            toast(`Teste liberado por ${dias} dia(s); no fim do prazo a aba bloqueia sozinha.`,'ok');
+          }
         }
       }
       closeModal(); pageUsuarios();
