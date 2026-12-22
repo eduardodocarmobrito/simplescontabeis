@@ -9288,13 +9288,30 @@ function nfseEmpresaConfigModal(e){
             ${m.status==='teste'?`<div style="font-size:11.5px; color:var(--ink-soft);">Até ${fmtDateHora(m.trialFim)}${m.trialProrrogado?' (já prorrogado)':''}</div>`:''}
             ${m.status==='ativo'?`<div style="font-size:11.5px; color:var(--ink-soft);">${(new Date(String(m.assinaturaAtivaAte||'').replace(' ','T')).getTime()-Date.now())>1000*60*60*24*365*3?'Acesso liberado (conta legada, sem vencimento)':'Até '+fmtDateIso(String(m.assinaturaAtivaAte||'').slice(0,10))}</div>`:''}
           </div>
-          ${m.status==='teste'&&!m.trialProrrogado?`<button class="btn small" data-acao="prorrogar" data-chave="${m.chave}">Conceder +3 dias</button>`:''}
+          <div class="row" style="gap:6px; align-items:flex-end;">
+            ${m.status==='teste'&&!m.trialProrrogado?`<button class="btn small" data-acao="prorrogar" data-chave="${m.chave}">Conceder +3 dias</button>`:''}
+            ${m.status!=='ativo'&&m.status!=='isento'?`
+              <div class="field" style="margin:0; width:92px;"><label style="font-size:11px;">Dias de teste</label><input type="number" min="1" max="365" value="20" data-dias="${m.chave}"></div>
+              <button class="btn small" data-acao="liberar-teste" data-chave="${m.chave}">${m.status==='teste'?'Redefinir teste':'Liberar teste'}</button>
+              ${m.status==='teste'?`<button class="btn small" data-acao="encerrar-teste" data-chave="${m.chave}">Encerrar teste</button>`:''}
+            `:''}
+          </div>
         </div>
       `).join('') || `<div class="empty-state">Nenhum módulo no catálogo ainda.</div>`;
       wrap.querySelectorAll('[data-acao="prorrogar"]').forEach(b=>b.addEventListener('click', async ()=>{
         try{
           await api('/nfse/empresas/'+e.id+'/modulos/'+b.dataset.chave+'/prorrogar', { method:'POST' });
           toast('Teste prorrogado por mais 3 dias.','ok');
+          nfseEmpresaConfigModal(e);
+        }catch(err){ toast(err.message,'err'); }
+      }));
+      wrap.querySelectorAll('[data-acao="liberar-teste"],[data-acao="encerrar-teste"]').forEach(b=>b.addEventListener('click', async ()=>{
+        const encerrar = b.dataset.acao==='encerrar-teste';
+        const dias = encerrar ? 0 : Number(wrap.querySelector(`[data-dias="${b.dataset.chave}"]`)?.value);
+        if(!encerrar && !(dias>=1 && dias<=365)){ toast('Informe de 1 a 365 dias.','err'); return; }
+        try{
+          await api('/nfse/empresas/'+e.id+'/modulos/'+b.dataset.chave+'/liberar-teste', { method:'POST', body:{ dias } });
+          toast(encerrar ? 'Teste encerrado — acesso bloqueado.' : `Teste liberado por ${dias} dia(s); depois disso o acesso bloqueia sozinho.`,'ok');
           nfseEmpresaConfigModal(e);
         }catch(err){ toast(err.message,'err'); }
       }));

@@ -22937,6 +22937,28 @@ app.post("/api/nfse/empresas/:id/modulos/:chave/prorrogar", blockCliente, requir
     .run(empresaId, chave);
   res.json({ ok: true, items: nfseModulosDaEmpresa(empresaId) });
 });
+// Teste com prazo escolhido pelo escritório (ex.: 20 dias de Reforma pra MSM). Vale também pra quem
+// nunca teve o módulo ou cujo teste já venceu; ao fim do prazo o acesso bloqueia sozinho
+// (moduloStatusParaEmpresa). dias = 0 encerra o teste agora. Não mexe em assinatura paga em vigor.
+app.post("/api/nfse/empresas/:id/modulos/:chave/liberar-teste", blockCliente, requirePermissao("nfse", "editar"), (req, res) => {
+  const empresaId = Number(req.params.id);
+  if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const chave = String(req.params.chave);
+  if (!sqlite.prepare(`SELECT 1 FROM modulos_catalogo WHERE chave = ?`).get(chave)) return res.status(404).json({ error: "Módulo não encontrado." });
+  const dias = Math.floor(Number(req.body?.dias));
+  if (!Number.isFinite(dias) || dias < 0 || dias > 365) return res.status(400).json({ error: "Informe de 0 a 365 dias." });
+  const agora = new Date().toISOString().replace("T", " ").slice(0, 19);
+  const contratado = sqlite.prepare(`SELECT * FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ?`).get(empresaId, chave) as any;
+  if (contratado?.assinatura_ativa_ate && contratado.assinatura_ativa_ate >= agora) return res.status(409).json({ error: "Esta empresa já tem esse módulo ativo (assinatura ou cortesia)." });
+  const fim = new Date(dias === 0 ? Date.now() - 1000 : Date.now() + dias * 86400000).toISOString().replace("T", " ").slice(0, 19);
+  if (contratado) {
+    sqlite.prepare(`UPDATE empresa_modulos SET trial_inicio = CASE WHEN ? > 0 THEN ? ELSE trial_inicio END, trial_fim = ?, trial_prorrogado = 1 WHERE id = ?`).run(dias, agora, fim, contratado.id);
+  } else {
+    if (dias === 0) return res.status(409).json({ error: "Esta empresa não está em teste desse módulo." });
+    sqlite.prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, trial_prorrogado, criado_em) VALUES (?, ?, ?, ?, 1, ?)`).run(empresaId, chave, agora, fim, agora);
+  }
+  res.json({ ok: true, items: nfseModulosDaEmpresa(empresaId) });
+});
 // Catálogo de módulos vendáveis pras EMPRESAS-CLIENTE (Financeiro, NFS-e) — compartilhado entre
 // todos os escritórios da plataforma, por isso só o SuperAdmin edita (não o Administrador de um
 // escritório específico). Ver também /api/super/modulos-catalogo, que é o catálogo irmão vendido
