@@ -442,7 +442,7 @@ export function registerFerias(app: express.Express, d: Deps) {
         SUM(CASE WHEN f.status='vencida' THEN 1 ELSE 0 END) as vencidas,
         SUM(CASE WHEN f.status='proxima' THEN 1 ELSE 0 END) as proximas
       FROM ferias_funcionarios f JOIN empresas e ON e.id = f.empresa_id
-      WHERE f.status IN ('vencida','proxima')`;
+      WHERE f.status IN ('vencida','proxima') AND e.ativo = 1`;
     const params: any[] = [];
     if (visiveis !== null) {
       if (!visiveis.length) return res.json({ empresas: [], ...base });
@@ -457,7 +457,7 @@ export function registerFerias(app: express.Express, d: Deps) {
   app.get("/api/ferias/exportar-pdf", d.blockCliente, d.requirePermissao("dprh", "visualizar"), async (req, res) => {
     const user = (req as any).user;
     const visiveis = d.empresasVisiveis(user);
-    let sql = `SELECT DISTINCT e.id, e.nome FROM ferias_funcionarios f JOIN empresas e ON e.id = f.empresa_id WHERE f.status IN ('vencida','proxima')`;
+    let sql = `SELECT DISTINCT e.id, e.nome FROM ferias_funcionarios f JOIN empresas e ON e.id = f.empresa_id WHERE f.status IN ('vencida','proxima') AND e.ativo = 1`;
     const params: any[] = [];
     if (visiveis !== null) {
       if (!visiveis.length) return res.status(400).json({ error: "Nenhuma pendência de férias pra exportar." });

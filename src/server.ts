@@ -22176,7 +22176,7 @@ app.get("/api/relatorios/pesquisa-pagamento", blockCliente, requirePermissao("re
   let sql = `SELECT p.id, p.empresa_id as empresaId, e.nome as empresaNome, p.tipo, p.periodo_apuracao as periodoApuracao,
                     p.enviada_em as enviadaEm, p.resposta, p.respondida_em as respondidaEm, p.encerrada
              FROM integracontador_pesquisas_pagamento p JOIN empresas e ON e.id = p.empresa_id
-             WHERE p.escritorio_id = ?`;
+             WHERE p.escritorio_id = ? AND e.ativo = 1`;
   const params: any[] = [user.escritorioId];
   if (tipo) { sql += ` AND p.tipo = ?`; params.push(tipo); }
   if (resposta === "pendente") sql += ` AND p.resposta IS NULL`;
@@ -27894,7 +27894,8 @@ app.get("/api/super/modulos-contratos", requireSuperAdmin, (req, res) => {
       `SELECT em.*, c.nome as modulo_nome, c.valor_mensal as valor_padrao, c.valor_implantacao as implantacao_padrao, e.nome as cliente_nome, e.isento_assinatura
          FROM escritorio_modulos em
          JOIN modulos_escritorio_catalogo c ON c.chave = em.modulo_chave
-         JOIN escritorios e ON e.id = em.escritorio_id`
+         JOIN escritorios e ON e.id = em.escritorio_id
+        WHERE e.ativo = 1`
     )
     .all() as any[];
   const assentosPorEscritorio = new Map<number, number>();
@@ -27933,7 +27934,8 @@ app.get("/api/super/modulos-contratos", requireSuperAdmin, (req, res) => {
          FROM empresa_modulos em
          JOIN modulos_catalogo c ON c.chave = em.modulo_chave
          JOIN empresas e ON e.id = em.empresa_id
-         LEFT JOIN escritorios o ON o.id = e.escritorio_id`
+         LEFT JOIN escritorios o ON o.id = e.escritorio_id
+        ${soEmpresaId ? "" : "WHERE e.ativo = 1"}`
     )
     .all() as any[];
   const itensEmp = emp.map((r) => {
@@ -27965,7 +27967,8 @@ app.get("/api/super/modulos-contratos", requireSuperAdmin, (req, res) => {
   const previos = sqlite
     .prepare(
       `SELECT p.*, e.nome as cliente_nome, e.isento_assinatura, o.nome as escritorio_nome
-         FROM empresa_modulos_preco_previo p JOIN empresas e ON e.id = p.empresa_id LEFT JOIN escritorios o ON o.id = e.escritorio_id`
+         FROM empresa_modulos_preco_previo p JOIN empresas e ON e.id = p.empresa_id LEFT JOIN escritorios o ON o.id = e.escritorio_id
+        ${soEmpresaId ? "" : "WHERE e.ativo = 1"}`
     )
     .all() as any[];
   const previoPorChave = new Map(previos.map((p) => [`${p.empresa_id}:${p.modulo_chave}`, p]));
@@ -28575,7 +28578,7 @@ app.get("/api/super/revendas", requireSuperAdmin, (_req, res) => {
     .prepare(
       `SELECT r.*, e.nome as empresa_nome, o.nome as escritorio_nome, c.nome as modulo_nome
          FROM escritorio_revendas r JOIN empresas e ON e.id = r.empresa_id JOIN escritorios o ON o.id = r.escritorio_id
-         LEFT JOIN modulos_escritorio_catalogo c ON c.chave = r.modulo_chave ORDER BY o.nome, e.nome`
+         LEFT JOIN modulos_escritorio_catalogo c ON c.chave = r.modulo_chave WHERE e.ativo = 1 ORDER BY o.nome, e.nome`
     )
     .all() as any[];
   res.json({
