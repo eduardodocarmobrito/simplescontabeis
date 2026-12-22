@@ -26902,11 +26902,11 @@ async function usuarioModal(u){
         const chave = USR_MODULO_PAGO[p], label = PAGINAS_CLIENTE_TODAS.find(x=>x.id===p)?.label||p;
         for(const e of emps){
           try{ statusCache[e.id] = statusCache[e.id] || (await api('/nfse/empresas/'+e.id+'/modulos')).items; }catch(_){ continue; }
-          const m = statusCache[e.id].find(i=>i.chave===chave); if(!m || m.status==='ativo' || m.status==='isento') continue;
-          const situacao = m.status==='teste' ? `em teste até ${fmtDateHora(m.trialFim)}` : (m.status==='nao_contratado' ? 'não contratado' : 'teste/assinatura vencidos');
+          const m = statusCache[e.id].find(i=>i.chave===chave); if(!m || m.status==='ativo') continue;
+          const situacao = m.status==='teste' ? `em teste até ${fmtDateHora(m.trialFim)}` : (m.status==='nao_contratado' ? 'não contratado' : (m.status==='isento' ? 'empresa isenta (cortesia): hoje liberado sem prazo — com dias de teste passa a valer só pelo período' : 'teste/assinatura vencidos'));
           const valorAnt = box.querySelector(`[data-teste="${chave}:${e.id}"]`)?.value;
           linhas.push(`<div class="row" style="gap:10px; align-items:flex-end; padding:6px 10px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px;">
-            <div style="flex:1; font-size:12.5px;"><b>${esc(label)}</b> — ${esc(e.nome)}<div style="font-size:11.5px; color:var(--ink-soft);">${esc(situacao)}. ${m.status==='teste'?'Preencha só se quiser trocar o prazo.':'Informe os dias para liberar o teste; sem isso a aba fica bloqueada para o cliente.'}</div></div>
+            <div style="flex:1; font-size:12.5px;"><b>${esc(label)}</b> — ${esc(e.nome)}<div style="font-size:11.5px; color:var(--ink-soft);">${esc(situacao)}. ${m.status==='teste'?'Preencha só se quiser trocar o prazo.':(m.status==='isento'?'Deixe em branco para manter a cortesia.':'Informe os dias para liberar o teste; sem isso a aba fica bloqueada para o cliente.')}</div></div>
             <div class="field" style="margin:0; width:130px;"><label style="font-size:11px;">Dias de teste</label><input type="number" min="1" max="365" class="usTesteDias" data-teste="${chave}:${e.id}" placeholder="ex.: 20" value="${valorAnt??''}"></div>
           </div>`);
         }

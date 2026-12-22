@@ -2375,7 +2375,7 @@ function empresaModuloPrecoLinha(empresaId: number, chave: string): any {
 //    libera 1 mês e a última completa os 12 (à vista = 12 de uma vez). "meses" fica gravado no item.
 {
   const cols = sqlite.prepare(`PRAGMA table_info(empresa_modulos)`).all() as any[];
-  for (const [col, tipo] of [["grupo_pagador_empresa_id", "INTEGER"], ["plano_anual", "INTEGER NOT NULL DEFAULT 0"], ["anual_desconto_pct", "REAL NOT NULL DEFAULT 0"], ["anual_parcelas", "INTEGER NOT NULL DEFAULT 1"], ["anual_parcelas_pagas", "INTEGER NOT NULL DEFAULT 0"]])
+  for (const [col, tipo] of [["grupo_pagador_empresa_id", "INTEGER"], ["plano_anual", "INTEGER NOT NULL DEFAULT 0"], ["anual_desconto_pct", "REAL NOT NULL DEFAULT 0"], ["anual_parcelas", "INTEGER NOT NULL DEFAULT 1"], ["anual_parcelas_pagas", "INTEGER NOT NULL DEFAULT 0"], ["teste_escritorio", "INTEGER NOT NULL DEFAULT 0"]])
     if (!cols.some((c) => c.name === col)) sqlite.exec(`ALTER TABLE empresa_modulos ADD COLUMN ${col} ${tipo}`);
   const itens = sqlite.prepare(`PRAGMA table_info(financeiro_licenca_cobranca_itens)`).all() as any[];
   if (!itens.some((c) => c.name === "meses")) sqlite.exec(`ALTER TABLE financeiro_licenca_cobranca_itens ADD COLUMN meses INTEGER NOT NULL DEFAULT 1`);
@@ -22952,10 +22952,10 @@ app.post("/api/nfse/empresas/:id/modulos/:chave/liberar-teste", blockCliente, re
   if (contratado?.assinatura_ativa_ate && contratado.assinatura_ativa_ate >= agora) return res.status(409).json({ error: "Esta empresa já tem esse módulo ativo (assinatura ou cortesia)." });
   const fim = new Date(dias === 0 ? Date.now() - 1000 : Date.now() + dias * 86400000).toISOString().replace("T", " ").slice(0, 19);
   if (contratado) {
-    sqlite.prepare(`UPDATE empresa_modulos SET trial_inicio = CASE WHEN ? > 0 THEN ? ELSE trial_inicio END, trial_fim = ?, trial_prorrogado = 1 WHERE id = ?`).run(dias, agora, fim, contratado.id);
+    sqlite.prepare(`UPDATE empresa_modulos SET trial_inicio = CASE WHEN ? > 0 THEN ? ELSE trial_inicio END, trial_fim = ?, trial_prorrogado = 1, teste_escritorio = 1 WHERE id = ?`).run(dias, agora, fim, contratado.id);
   } else {
     if (dias === 0) return res.status(409).json({ error: "Esta empresa não está em teste desse módulo." });
-    sqlite.prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, trial_prorrogado, criado_em) VALUES (?, ?, ?, ?, 1, ?)`).run(empresaId, chave, agora, fim, agora);
+    sqlite.prepare(`INSERT INTO empresa_modulos (empresa_id, modulo_chave, trial_inicio, trial_fim, trial_prorrogado, criado_em, teste_escritorio) VALUES (?, ?, ?, ?, 1, ?, 1)`).run(empresaId, chave, agora, fim, agora);
   }
   res.json({ ok: true, items: nfseModulosDaEmpresa(empresaId) });
 });
@@ -24035,6 +24035,12 @@ function requireCliente(req: express.Request, res: express.Response, next: expre
 // Cliente, como Meus Documentos, não passam por aqui — só NFS-e e Financeiro, que são pagos).
 function empresaTemAcessoModulo(empresaId: number, chave: string): boolean {
   const empresa = sqlite.prepare(`SELECT isento_assinatura FROM empresas WHERE id = ?`).get(empresaId) as any;
+  // Teste com prazo definido pelo escritório (Usuários › dias de teste) vale até em empresa isenta.
+  const rowTeste = sqlite.prepare(`SELECT assinatura_ativa_ate, trial_fim FROM empresa_modulos WHERE empresa_id = ? AND modulo_chave = ? AND teste_escritorio = 1`).get(empresaId, chave) as any;
+  if (rowTeste) {
+    const agora = new Date().toISOString().replace("T", " ").slice(0, 19);
+    return (!!rowTeste.assinatura_ativa_ate && agora <= rowTeste.assinatura_ativa_ate) || agora <= rowTeste.trial_fim;
+  }
   if (empresa?.isento_assinatura) return true;
   // Revenda do escritório (ex.: NFS-e) paga e em dia libera o módulo — só soma acesso, nunca tira.
   if (revendaClienteAtiva(empresaId, chave)) return true;
@@ -27640,9 +27646,9 @@ function nfseModulosDaEmpresa(empresaId: number) {
     // o escritório continua vendo e podendo tirar. Volta a aparecer se a empresa contratar NFS-e.
     .map((m) => {
     const contratado = porChave.get(m.chave);
-    let { status, acesso } = isento ? { status: "isento", acesso: true } : moduloStatusParaEmpresa(m, contratado);
+    let { status, acesso } = isento && !contratado?.teste_escritorio ? { status: "isento", acesso: true } : moduloStatusParaEmpresa(m, contratado);
     const acessoProprio = acesso;
-    const revenda = isento ? null : revendaClienteAtiva(empresaId, m.chave);
+    const revenda = isento && !contratado?.teste_escritorio ? null : revendaClienteAtiva(empresaId, m.chave);
     if (revenda && !acesso) { status = "ativo"; acesso = true; }
     return {
       chave: m.chave,
