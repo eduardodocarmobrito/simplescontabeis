@@ -18979,11 +18979,21 @@ setInterval(() => {
 }, 12 * 60 * 60 * 1000);
 // Agendador municipal (portal de Redenção, gratuito): 1x/hora, todos os escritórios —
 // salta empresas cuja certidão ainda está válida (somenteDevidas=true).
+// Rodada inteira falhando (ex.: desde 12/2026 o portal devolve 403 pro IP do servidor) = pausa 24 h, em vez de abrir
+// o navegador pra cada empresa toda hora; o motivo vai pro log.
+const cndMunicipalPausaAte = new Map<number, number>();
 setInterval(() => {
   const escritorios = sqlite.prepare(`SELECT id FROM escritorios`).all() as any[];
   for (const { id } of escritorios) {
+    if ((cndMunicipalPausaAte.get(id) || 0) > Date.now()) continue;
     cndMunicipalConsultarTodas(id, { somenteDevidas: true })
-      .then((r) => { if (r.consultadas) console.log(`[cnd municipal] escritório ${id}: ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); })
+      .then((r) => {
+        if (r.consultadas) console.log(`[cnd municipal] escritório ${id}: ${r.ok}/${r.consultadas} (${r.puladas} válidas)`);
+        if (r.consultadas >= 2 && r.ok === 0) {
+          cndMunicipalPausaAte.set(id, Date.now() + 24 * 3600_000);
+          console.error(`[cnd municipal] escritório ${id}: todas falharam — pausado por 24 h. Ex.: ${r.erros[0]?.erro || "?"}`);
+        }
+      })
       .catch((e: any) => console.error(`[cnd municipal] escritório ${id}:`, e.message));
   }
 }, 60 * 60_000);
@@ -32284,6 +32294,11 @@ sqlite.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_regularize_avisos_empresa ON regularize_avisos(escritorio_id, empresa_id);
 `);
+// relido_em: aviso sem contribuinte identificado é relido no máximo 1x/dia (antes era baixado de novo a cada 15 min
+// e contado como "novo" toda vez — achado na revisão de rotinas de 2026-12-21).
+if (!(sqlite.prepare(`PRAGMA table_info(regularize_avisos)`).all() as any[]).some((c: any) => c.name === "relido_em")) {
+  sqlite.exec(`ALTER TABLE regularize_avisos ADD COLUMN relido_em TEXT`);
+}
 const regularizeEmAndamento = new Set<number>();
 function regularizeAcharEmpresa(escritorioId: number, doc: string): number | null {
   if (!doc) return null;
@@ -32319,19 +32334,24 @@ async function regularizeSincronizar(escritorioId: number): Promise<{ novos: num
       const uids = ((await client.search({ from: "regularize", since: desde }, { uid: true })) || []) as number[];
       if (!uids.length) return { novos: 0 };
       // Aviso já gravado mas sem contribuinte identificado: lê de novo (o padrão de leitura pode ter melhorado).
-      const existe = sqlite.prepare(`SELECT 1 FROM regularize_avisos WHERE escritorio_id = ? AND message_id = ? AND documento IS NOT NULL`);
+      const existe = sqlite.prepare(`SELECT documento, relido_em FROM regularize_avisos WHERE escritorio_id = ? AND message_id = ?`);
       const pendentes: number[] = [];
       for await (const m of client.fetch(uids.join(","), { envelope: true }, { uid: true })) {
         const mid = m.envelope?.messageId || `uid-${m.uid}`;
         const de = (m.envelope?.from || []).map((f: any) => f.address || "").join(" ");
         if (!/pgfn\.gov\.br/i.test(de)) continue;
-        if (!existe.get(escritorioId, mid)) pendentes.push(m.uid);
+        // Código de verificação de cadastro não é aviso de contribuinte.
+        if (/c[óo]digo de verifica/i.test(String(m.envelope?.subject || ""))) continue;
+        const ja = existe.get(escritorioId, mid) as any;
+        if (ja && (ja.documento || (ja.relido_em && Date.now() - Date.parse(String(ja.relido_em).replace(" ", "T") + "Z") < 86400_000))) continue;
+        pendentes.push(m.uid);
       }
       const inserir = sqlite.prepare(
         `INSERT INTO regularize_avisos (escritorio_id, message_id, empresa_id, documento, nome, assunto, recebido_em) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(escritorio_id, message_id) DO UPDATE SET empresa_id = excluded.empresa_id, documento = excluded.documento, nome = excluded.nome
+         ON CONFLICT(escritorio_id, message_id) DO UPDATE SET empresa_id = excluded.empresa_id, documento = excluded.documento, nome = excluded.nome, relido_em = datetime('now')
          WHERE regularize_avisos.documento IS NULL`
       );
+      const jaTinha = sqlite.prepare(`SELECT 1 FROM regularize_avisos WHERE escritorio_id = ? AND message_id = ?`);
       for (const uid of pendentes) {
         const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
         if (!msg || !msg.source) continue;
@@ -32345,16 +32365,18 @@ async function regularizeSincronizar(escritorioId: number): Promise<{ novos: num
         const doc = m ? soDigitos(m[2]) : "";
         const nome = m ? m[1].trim().slice(0, 200) : "";
         const data = (parsed.date || msg.envelope?.date || new Date()) as Date;
+        const midMsg = parsed.messageId || msg.envelope?.messageId || `uid-${uid}`;
+        const eraNovo = !jaTinha.get(escritorioId, midMsg);
         const r = inserir.run(
           escritorioId,
-          parsed.messageId || msg.envelope?.messageId || `uid-${uid}`,
+          midMsg,
           regularizeAcharEmpresa(escritorioId, doc),
           doc || null,
           nome || null,
           parsed.subject || null,
           new Date(data).toISOString().slice(0, 19).replace("T", " ")
         );
-        if (Number(r.changes)) novos++;
+        if (Number(r.changes) && (eraNovo || doc)) novos++; // releitura que continua sem contribuinte não é "novo"
       }
     } finally {
       lock.release();
