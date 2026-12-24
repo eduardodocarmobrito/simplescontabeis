@@ -28753,24 +28753,76 @@ async function renderCfgCertidoes(box){
 async function renderCfgAtendimento(box){
   const c = await api('/atendimento/config');
   const podeEditar = STATE.user.perfil==='Administrador';
+  let ia = null, iaErro = '';
+  try{ ia = (await api('/atendimento/ia')).agentes; }catch(e){ iaErro = e.message; }
+  const dis = podeEditar ? '' : 'disabled';
+  const iaLinhas = (ia||[]).map(a=>`
+      <tr data-agente="${esc(a.id)}">
+        <td style="font-weight:600;">${esc(a.nome)}</td>
+        <td>${!a.publicado ? '<span class="tag muted">Sem versão publicada</span>' : a.pausado ? '<span class="tag bad">Pausado</span>' : '<span class="tag ok">Respondendo</span>'}</td>
+        <td><label class="checkbox-row" style="margin:0;"><input type="checkbox" class="iaLigado" ${!a.pausado?'checked':''} ${a.publicado?dis:'disabled'}> Ligado</label></td>
+        <td><select class="inp iaModo" ${a.publicado?dis:'disabled'} style="min-width:220px;">
+          <option value="automatico" ${a.modo==='automatico'?'selected':''}>Automático (responde sozinho)</option>
+          <option value="assistido" ${a.modo==='assistido'?'selected':''}>Assistido (equipe revisa antes)</option>
+        </select></td>
+      </tr>`).join('');
   box.innerHTML = `
-    <div class="card" style="max-width:680px;">
+    <div class="card" style="max-width:900px;">
+      <h3 style="margin-top:0;">Atendimento automático (IA)</h3>
+      <p style="font-size:13px; color:var(--ink-soft); margin-top:-4px;">É a IA que responde o cliente no WhatsApp antes de uma pessoa assumir (mensagens marcadas <b>Automático</b>). Desligue um agente para ele parar de responder; desligando todos, toda conversa nova vai direto pra fila <b>Aguardando atendente</b>.</p>
+      ${iaErro ? `<div class="empty-state">${esc(iaErro)}</div>` : !ia.length ? '<div class="empty-state">Nenhum agente de IA cadastrado.</div>' : `
+      <label class="checkbox-row" style="margin-bottom:8px;"><input type="checkbox" id="iaTodos" ${ia.some(a=>a.publicado&&!a.pausado)?'checked':''} ${dis}> <b>IA responde os clientes</b> (liga/desliga todos os agentes)</label>
+      <table class="data-table"><thead><tr><th>Agente</th><th>Situação</th><th>Ligado</th><th>Modo</th></tr></thead><tbody>${iaLinhas}</tbody></table>`}
+    </div>
+    <div class="card" style="max-width:900px; margin-top:16px;">
+      <h3 style="margin-top:0;">Metas e alertas</h3>
+      <p style="font-size:13px; color:var(--ink-soft); margin-top:-4px;">Expediente: ${esc(c.expediente||'')}. Esperas e metas só contam dentro dele.</p>
+      <div class="field"><label>Avisar a equipe quando um cliente esperar mais de (min)</label><input type="number" id="cfgAlerta" min="1" max="600" value="${c.alertaFilaMin}" ${dis}></div>
+      <div class="field"><label>Meta de tempo de resposta da equipe (min)</label><input type="number" id="cfgMeta" min="1" max="1440" value="${c.metaRespostaMin}" ${dis}></div>
+      <label class="checkbox-row"><input type="checkbox" id="cfgLembrete" ${c.lembreteAtivo?'checked':''} ${dis}> Lembrar o cliente do compromisso pelo WhatsApp</label>
+      <div class="field" style="margin-left:24px;"><label>Quantas horas antes</label><input type="number" id="cfgLembreteHoras" min="1" max="72" value="${c.lembreteHoras}" ${dis}></div>
+      <label class="checkbox-row"><input type="checkbox" id="cfgPesquisa" ${c.pesquisaAtiva?'checked':''} ${dis}> Pesquisa de satisfação (1 a 5) ao fechar a conversa</label>
+    </div>
+    <div class="card" style="max-width:900px; margin-top:16px;">
       <h3 style="margin-top:0;">Avisos automáticos ao cliente</h3>
       <p style="font-size:13px; color:var(--ink-soft); margin-top:-4px;">Mensagens que o sistema envia sozinho pelo WhatsApp quando alguém clica em <b>Assumir</b> ou <b>Transferir</b>. Por enquanto ficam <b>desligadas</b>; ligue aqui quando quiser.</p>
       <label class="checkbox-row"><input type="checkbox" id="cfgAvAssumir" ${c.avisoAssumir?'checked':''} ${podeEditar?'':'disabled'}>
         Ao <b>assumir</b> uma conversa, avisar o cliente<br><span style="font-size:12px; color:var(--ink-soft);">"Olá! 👋 A equipe da Simples Contábeis assumiu sua conversa e seu atendimento já vai começar."</span></label>
       <label class="checkbox-row" style="margin-top:10px;"><input type="checkbox" id="cfgAvTransferir" ${c.avisoTransferir?'checked':''} ${podeEditar?'':'disabled'}>
         Ao <b>transferir para outro setor</b>, avisar o cliente<br><span style="font-size:12px; color:var(--ink-soft);">"Sua conversa está sendo transferida para o setor de … Em instantes alguém do setor dará continuidade ao seu atendimento."</span></label>
-      ${podeEditar?'<div class="row" style="gap:8px; margin-top:14px;"><button class="btn primary" id="cfgAvSalvar" disabled>Salvar</button></div>':'<p style="font-size:12px; color:var(--ink-soft);">Só o Administrador altera estas opções.</p>'}
-    </div>`;
+    </div>
+    ${podeEditar?'<div class="row" style="gap:8px; margin-top:16px;"><button class="btn" id="cfgAtdCancelar" disabled>Cancelar</button><button class="btn primary" id="cfgAvSalvar" disabled>Salvar</button></div>':'<p style="font-size:12px; color:var(--ink-soft); margin-top:12px;">Só o Administrador altera estas opções.</p>'}`;
   if(!podeEditar) return;
-  habilitarSalvarAoMudar('cfgAvSalvar', ['cfgAvAssumir','cfgAvTransferir']);
-  document.getElementById('cfgAvSalvar').addEventListener('click', async ()=>{
+  const btnSalvar = document.getElementById('cfgAvSalvar'), btnCancelar = document.getElementById('cfgAtdCancelar');
+  const campos = [...box.querySelectorAll('input, select')].filter(el=>el.id!=='iaTodos');
+  const valor = el=> el.type==='checkbox' ? el.checked : el.value;
+  const inicial = campos.map(valor);
+  const todos = document.getElementById('iaTodos');
+  const sincTodos = ()=>{ if(todos) todos.checked = [...box.querySelectorAll('.iaLigado:not(:disabled)')].some(x=>x.checked); };
+  const sujo = ()=>{ const s = campos.some((el,i)=>valor(el)!==inicial[i]); btnSalvar.disabled = !s; btnCancelar.disabled = !s; };
+  campos.forEach(el=>{ el.addEventListener('input', sujo); el.addEventListener('change', ()=>{ if(el.classList.contains('iaLigado')) sincTodos(); sujo(); }); });
+  todos?.addEventListener('change', ()=>{ box.querySelectorAll('.iaLigado:not(:disabled)').forEach(x=>x.checked = todos.checked); sujo(); });
+  btnCancelar.addEventListener('click', ()=>renderCfgAtendimento(box));
+  btnSalvar.addEventListener('click', async ()=>{
+    const desligandoTudo = todos && !todos.checked && (ia||[]).some(a=>a.publicado&&!a.pausado);
+    if(desligandoTudo && !confirmar('Desligar a IA? Nenhum cliente recebe resposta automática: toda conversa nova vai direto para "Aguardando atendente".')) return;
+    btnSalvar.disabled = true;
     try{
-      await api('/atendimento/config', { method:'PUT', body:{ avisoAssumir: document.getElementById('cfgAvAssumir').checked, avisoTransferir: document.getElementById('cfgAvTransferir').checked } });
-      toast('Salvo.','ok');
-      document.getElementById('cfgAvSalvar').disabled = true;
-    }catch(e){ toast(e.message,'err'); }
+      await api('/atendimento/config', { method:'PUT', body:{
+        alertaFilaMin: Number(document.getElementById('cfgAlerta').value),
+        metaRespostaMin: Number(document.getElementById('cfgMeta').value),
+        lembreteAtivo: document.getElementById('cfgLembrete').checked,
+        lembreteHoras: Number(document.getElementById('cfgLembreteHoras').value),
+        pesquisaAtiva: document.getElementById('cfgPesquisa').checked,
+        avisoAssumir: document.getElementById('cfgAvAssumir').checked,
+        avisoTransferir: document.getElementById('cfgAvTransferir').checked } });
+      if(ia && ia.length){
+        const agentes = [...box.querySelectorAll('tr[data-agente]')].map(tr=>({ id: tr.dataset.agente, ligado: tr.querySelector('.iaLigado').checked, modo: tr.querySelector('.iaModo').value }));
+        await api('/atendimento/ia', { method:'PUT', body:{ agentes } });
+      }
+      toast('Configurações do atendimento salvas.','ok');
+      renderCfgAtendimento(box);
+    }catch(e){ toast(e.message,'err'); btnSalvar.disabled = false; }
   });
 }
 async function atdAvisoAtivo(qual){

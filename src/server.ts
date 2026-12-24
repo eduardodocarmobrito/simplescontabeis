@@ -37471,6 +37471,64 @@ app.put("/api/atendimento/config", blockCliente, requireEscritorioPrincipalDeskc
     );
   res.json(atendimentoConfig(user.escritorioId));
 });
+// Atendimento automático (IA do deskcomm): cada agente pode ser pausado (paused_at — o mesmo botão
+// "Pausar automático" do deskcomm) e ter modo automático (responde sozinho) ou assistido (sugere e a
+// equipe revisa antes de enviar). Agente sem versão publicada nunca responde.
+function atendimentoIaAgente(a: any) {
+  const publicado = !!a.published_version_id;
+  return {
+    id: a.id,
+    nome: a.name,
+    publicado,
+    pausado: !!a.paused_at,
+    modo: a.operation_mode === "assisted" ? "assistido" : "automatico",
+    noAr: publicado && !a.paused_at && !a.archived_at,
+  };
+}
+async function atendimentoIaListar() {
+  const { data, error } = await deskcommCtx()
+    .admin!.from("ai_agents")
+    .select("id, name, published_version_id, paused_at, archived_at, operation_mode, priority, created_at")
+    .eq("organization_id", deskcommCtx().orgId)
+    .is("archived_at", null)
+    .order("priority", { ascending: false })
+    .order("created_at", { ascending: true });
+  if (error) throw new Error(error.message);
+  return (data || []).map((a: any) => atendimentoIaAgente(a));
+}
+app.get("/api/atendimento/ia", blockCliente, requireEscritorioPrincipalDeskcomm, requirePermissao("crm", "visualizar"), async (_req, res) => {
+  try {
+    res.json({ agentes: await atendimentoIaListar() });
+  } catch (e: any) {
+    res.status(502).json({ error: "Não foi possível ler os agentes de IA: " + e.message });
+  }
+});
+app.put("/api/atendimento/ia", blockCliente, requireEscritorioPrincipalDeskcomm, requirePermissao("crm", "editar"), async (req, res) => {
+  const user = (req as any).user;
+  if (user.perfil !== "Administrador") return res.status(403).json({ error: "Só o Administrador altera o atendimento automático." });
+  const pedidos = Array.isArray(req.body?.agentes) ? req.body.agentes : [];
+  try {
+    const atuais = new Map<string, ReturnType<typeof atendimentoIaAgente>>((await atendimentoIaListar()).map((a: any) => [a.id, a] as [string, any]));
+    for (const p of pedidos) {
+      const atual = atuais.get(String(p?.id));
+      if (!atual) continue;
+      const mudanca: any = {};
+      if (typeof p.ligado === "boolean" && p.ligado === atual.pausado) mudanca.paused_at = p.ligado ? null : new Date().toISOString();
+      if (p.modo === "automatico" || p.modo === "assistido") {
+        const modo = p.modo === "assistido" ? "assisted" : "automatic";
+        if (p.modo !== atual.modo) mudanca.operation_mode = modo;
+      }
+      if (!Object.keys(mudanca).length) continue;
+      mudanca.updated_at = new Date().toISOString();
+      const { error } = await deskcommCtx().admin!.from("ai_agents").update(mudanca).eq("organization_id", deskcommCtx().orgId).eq("id", atual.id);
+      if (error) throw new Error(error.message);
+      console.log(`[atendimento-ia] agente "${atual.nome}" ${JSON.stringify({ ...mudanca, updated_at: undefined })} por usuário ${user.id}`);
+    }
+    res.json({ agentes: await atendimentoIaListar() });
+  } catch (e: any) {
+    res.status(502).json({ error: "Não foi possível salvar no deskcomm: " + e.message });
+  }
+});
 // Expediente do escritório (o mesmo publicado nos agentes de IA e na jornada da Agenda do deskcomm):
 // seg–sex, 08:00–11:50 e 13:40–17:55, horário de Brasília. Tempo de espera "útil" desconta o que cai fora.
 const ATENDIMENTO_EXPEDIENTE = { dias: [1, 2, 3, 4, 5], janelas: [[8 * 60, 11 * 60 + 50], [13 * 60 + 40, 17 * 60 + 55]] as [number, number][] };
