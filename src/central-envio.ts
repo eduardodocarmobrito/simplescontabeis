@@ -484,6 +484,9 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
     // "Adiantamento de Salário"/"ADIANTAMENTO") sempre vencia um tipo mais específico criado depois
     // (ex.: "13° Adiantamento"/"13o. Adiantamento") só por ter uma `ordem` menor. Empate preserva a
     // ordem original (primeiro da lista ganha).
+    const linhasNorm = texto.split(/\r?\n/).map((l) => norm(l).trim()).filter(Boolean);
+    const linhasCompactas = texto.split(/\r?\n/).map(compacto).filter(Boolean);
+    const comecaLinha = (p: string) => linhasNorm.some((l) => l.startsWith(p)) || (compacto(p).length >= 8 && linhasCompactas.some((l) => l.startsWith(compacto(p))));
     let tipo: any = null, melhorScore = -1;
     for (const t of tipos) {
       const ps: string[] = JSON.parse(t.palavras_json || "[]").map(norm).filter(Boolean);
@@ -494,7 +497,11 @@ export function registerCentralEnvio(app: express.Express, d: Deps) {
       const bateu = t.exige_todas ? casadas.length === ps.length : casadas.length > 0;
       if (!bateu) continue;
       // Palavra-chave que aparece escrita igual no texto vale mais do que a achada só na comparação sem espaços.
-      const score = casadas.reduce((s, p) => s + p.length * (tn.includes(p) ? 1000 : 1), 0);
+      // E a que ABRE uma linha (jeito de título) vale mais que a achada no meio de uma frase: a Ficha de
+      // Registro de Empregado tem o campo "Término do contrato de experiência" e virava "Contrato de
+      // experiencia" só porque essa palavra-chave é mais longa que "REGISTRO DE EMPREGADO". (Não dá pra usar
+      // "topo do texto": o PDF não sai na ordem visual — nessa ficha o tal campo é a 1ª linha extraída.)
+      const score = casadas.reduce((s, p) => s + p.length * (tn.includes(p) ? 1000 : 1) * (comecaLinha(p) ? 1000 : 1), 0);
       if (score > melhorScore) { tipo = t; melhorScore = score; }
     }
     let { empresa, cnpjDetectado } = d.identificarEmpresa(d.mapaDocumentos(escId), texto, semMesNoNome(nomeArquivo));
