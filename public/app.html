@@ -2415,6 +2415,7 @@ const NAV = [
   ] },
   { id:'reforma-tributaria', label:'Reforma Tributária', modulo:'reforma', roles:['Administrador','Colaborador'] },
   { id:'open-finance', label:'Conciliação Bancária', modulo:'open_finance', roles:['Administrador','Colaborador'] },
+  { id:'paralegal', label:'Para-Legal', modulo:'paralegal', roles:['Administrador','Colaborador'] },
   // Módulo desligado em 2026-11-20 a pedido do usuário: o controle de IRPF rural passou pra uma
   // ferramenta pessoal fora deste site. roles vazio = ninguém enxerga no menu; a página segue
   // existindo (mesmo padrão do item 'minha-assinatura-colaborador' abaixo). Pra religar, devolver
@@ -2757,6 +2758,7 @@ async function render(){
     else if(STATE.page==='notas-entrada') await pageNotasEntrada();
     else if(STATE.page==='reforma-tributaria') await pageReformaTributaria();
     else if(STATE.page==='open-finance') await pageOpenFinance();
+    else if(STATE.page==='paralegal') await pageParalegal();
     else if(STATE.page==='irpf-rural') await pageIrpfRural();
     else if(STATE.page==='minha-conciliacao') await pageMinhaConciliacao();
     else if(STATE.page==='minha-reforma') await pageMinhaReforma();
@@ -11494,6 +11496,440 @@ async function ruralRenderFechamento(){
           <a class="btn primary" href="/api/rural/lcdpr?produtorId=${RURAL.produtor.id}" download>Baixar o arquivo do LCDPR</a>
         </div>`:`<div class="empty-state">Resolva as pendências acima para gerar o arquivo.</div>`}
     </div>`;
+}
+
+// ===================== Para-Legal (processos societários) =====================
+// Abertura e alterações contratuais das empresas do escritório: cada processo segue um roteiro de
+// etapas (documentos + tarefas), com responsável, prazos, farol e linha do tempo. Gera também o
+// contrato de locação do imóvel quando o processo precisa do vínculo com o novo endereço.
+const PL = { aberto:null, busca:'', resp:'', farol:'', situacao:'andamento', meus:false, modelos:null, equipe:null };
+const PL_FAROL = { vermelho:{cor:'#dc2626', rot:'Atrasado'}, amarelo:{cor:'#f59e0b', rot:'Atenção'}, verde:{cor:'#16a34a', rot:'No prazo'}, cinza:{cor:'#9ca3af', rot:'Encerrado'} };
+function plCss(){
+  if(document.getElementById('plCss')) return;
+  const s = document.createElement('style'); s.id='plCss';
+  s.textContent = `
+    .pl-farol{display:inline-block; width:12px; height:12px; border-radius:50%; flex:none; box-shadow:0 0 0 3px rgba(0,0,0,.05);}
+    .pl-barra{height:6px; border-radius:4px; background:rgba(120,130,125,.18); overflow:hidden; margin-top:5px; min-width:90px;}
+    .pl-barra > span{display:block; height:100%; background:var(--accent,#16a34a); border-radius:4px;}
+    .pl-kpi{cursor:pointer;} .pl-kpi.sel{outline:2px solid var(--accent,#16a34a);}
+    .pl-steps{display:flex; gap:0; overflow-x:auto; padding:6px 0 14px;}
+    .pl-step{flex:1; min-width:120px; text-align:center; position:relative; font-size:11.5px; color:var(--ink-soft);}
+    .pl-step:before{content:''; position:absolute; top:15px; left:-50%; width:100%; height:2px; background:rgba(120,130,125,.25); z-index:0;}
+    .pl-step:first-child:before{display:none;}
+    .pl-step.ok:before, .pl-step.atual:before{background:var(--accent,#16a34a);}
+    .pl-step .n{position:relative; z-index:1; width:30px; height:30px; border-radius:50%; margin:0 auto 6px; display:flex; align-items:center; justify-content:center; font-weight:700; background:#e5e7eb; color:#6b7280; border:2px solid transparent;}
+    .pl-step.ok .n{background:var(--accent,#16a34a); color:#fff;}
+    .pl-step.atual .n{background:#fff; color:var(--accent,#16a34a); border-color:var(--accent,#16a34a);}
+    .pl-step.atual{color:var(--ink); font-weight:600;}
+    .pl-grid{display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:16px; align-items:start;}
+    @media (max-width:1100px){ .pl-grid{grid-template-columns:1fr;} }
+    .pl-falta{border-left:4px solid #f59e0b; background:rgba(245,158,11,.09); padding:10px 12px; border-radius:8px; margin:10px 0; font-size:13px;}
+    .pl-falta.ok{border-left-color:#16a34a; background:rgba(22,163,74,.08);}
+    .pl-falta ul{margin:6px 0 0 18px; padding:0;}
+    .pl-doc{display:grid; grid-template-columns:1fr auto; gap:10px; align-items:center; padding:9px 0; border-bottom:1px solid rgba(120,130,125,.18); font-size:13px;}
+    .pl-doc:last-child{border-bottom:none;}
+    .pl-doc .acoes{display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;}
+    .pl-ev{padding:8px 0; border-bottom:1px solid rgba(120,130,125,.15); font-size:12.5px;}
+    .pl-ev .q{font-size:11px; color:var(--ink-soft);}
+    .pl-etapa{margin-bottom:12px;}
+    .pl-etapa summary{cursor:pointer; list-style:none; display:flex; gap:10px; align-items:center; font-weight:600;}
+    .pl-etapa summary::-webkit-details-marker{display:none;}
+    .pl-sec{font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--ink-soft); margin:14px 0 4px; font-weight:700;}
+    .pl-form-grid{display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:0 12px;}
+    .pl-form-grid .s2{grid-column:span 2;} .pl-form-grid .s4{grid-column:span 4;} .pl-form-grid .s3{grid-column:span 3;}
+    @media (max-width:800px){ .pl-form-grid{grid-template-columns:1fr 1fr;} .pl-form-grid .s3,.pl-form-grid .s4{grid-column:span 2;} }
+  `;
+  document.head.appendChild(s);
+}
+const plPodePostar = ()=> STATE.user.perfil==='Administrador' || can('paralegal','postar');
+const plPodeEditar = ()=> STATE.user.perfil==='Administrador' || can('paralegal','editar');
+function plFarolHtml(f, motivo){ const x = PL_FAROL[f]||PL_FAROL.cinza; return `<span class="pl-farol" style="background:${x.cor};" title="${esc(motivo||x.rot)}"></span>`; }
+async function plCarregarBase(){
+  if(!PL.modelos) PL.modelos = (await api('/paralegal/modelos')).modelos;
+  if(!PL.equipe) PL.equipe = (await api('/paralegal/equipe')).itens;
+}
+function plEquipeOptions(sel, vazio){
+  return (vazio?`<option value="">${esc(vazio)}</option>`:'') + PL.equipe.map(u=>`<option value="${u.id}" ${Number(sel)===u.id?'selected':''}>${esc(u.nome)}</option>`).join('');
+}
+async function pageParalegal(){
+  plCss();
+  try{ await plCarregarBase(); }catch(e){ main().innerHTML = `<h1>Para-Legal</h1><div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
+  if(PL.aberto) return plDetalhe(PL.aberto);
+  return plLista();
+}
+async function plLista(){
+  const m = main();
+  m.innerHTML = `<h1>Para-Legal</h1><div class="empty-state">Carregando…</div>`;
+  let d; try{ d = await api('/paralegal/processos'); }catch(e){ m.innerHTML = `<h1>Para-Legal</h1><div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
+  const itens = d.itens;
+  const andamento = itens.filter(i=>i.status==='andamento');
+  const limite30 = new Date(Date.now()-30*86400000).toISOString().slice(0,10);
+  const k = { andamento:andamento.length, vermelho:andamento.filter(i=>i.farol==='vermelho').length, amarelo:andamento.filter(i=>i.farol==='amarelo').length, verde:andamento.filter(i=>i.farol==='verde').length, concl:itens.filter(i=>i.status==='concluido' && String(i.concluidoEm||'').slice(0,10)>=limite30).length };
+  const kpi = (id, rot, val, sub, cor)=>`<div class="kpi pl-kpi ${PL.farol===id?'sel':''}" data-farol="${id}"><div class="eyebrow">${cor?`<span class="pl-farol" style="background:${cor}; width:9px; height:9px; margin-right:6px;"></span>`:''}${rot}</div><div class="val" style="font-size:28px;">${val}</div><div class="sub">${sub}</div></div>`;
+  m.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap;">
+      <div><h1>Para-Legal</h1><p class="subtitle">Abertura e alterações contratuais das empresas: roteiro por etapas, documentos, responsáveis, prazos e farol.</p></div>
+      ${plPodePostar()?'<button class="btn primary" id="plNovo">+ Nova solicitação</button>':''}
+    </div>
+    <div class="kpis" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin:8px 0 16px;">
+      ${kpi('', 'Em andamento', k.andamento, 'processos abertos')}
+      ${kpi('vermelho', 'Atrasados', k.vermelho, 'prazo vencido', PL_FAROL.vermelho.cor)}
+      ${kpi('amarelo', 'Atenção', k.amarelo, 'vence logo / aguardando cliente', PL_FAROL.amarelo.cor)}
+      ${kpi('verde', 'No prazo', k.verde, 'andando bem', PL_FAROL.verde.cor)}
+      <div class="kpi"><div class="eyebrow">Concluídos</div><div class="val" style="font-size:28px;">${k.concl}</div><div class="sub">nos últimos 30 dias</div></div>
+    </div>
+    <div class="card">
+      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end;">
+        ${buscaPadraoCampoHtml('plBusca', 'Empresa, processo, responsável…', PL.busca, 'max-width:320px; margin-bottom:0;')}
+        <div class="field" style="margin-bottom:0; min-width:200px;"><label>Responsável</label><select id="plResp">${plEquipeOptions(PL.resp, 'Todos')}</select></div>
+        <div class="field" style="margin-bottom:0; min-width:170px;"><label>Situação</label><select id="plSit">
+          ${[['andamento','Em andamento'],['concluido','Concluídos'],['cancelado','Cancelados'],['','Todos']].map(([v,l])=>`<option value="${v}" ${PL.situacao===v?'selected':''}>${l}</option>`).join('')}
+        </select></div>
+        <label class="checkbox-row" style="margin:0 0 8px;"><input type="checkbox" id="plMeus" ${PL.meus?'checked':''}> Só os meus</label>
+      </div>
+      <div id="plTabela" style="margin-top:12px;"></div>
+    </div>`;
+  const render = ()=>{
+    let lista = itens.filter(i=>(!PL.situacao || i.status===PL.situacao) && (!PL.farol || i.farol===PL.farol) && (!PL.resp || i.responsavelId===Number(PL.resp) || (i.etapaAtual && i.etapaAtual.responsavelId===Number(PL.resp))) && (!PL.meus || i.responsavelId===STATE.user.id || (i.etapaAtual && i.etapaAtual.responsavelId===STATE.user.id)));
+    const ordemFarol = { vermelho:0, amarelo:1, verde:2, cinza:3 };
+    lista.sort((a,b)=>(ordemFarol[a.farol]-ordemFarol[b.farol]) || String(a.etapaAtual?.prazo||a.prazoFinal||'9').localeCompare(String(b.etapaAtual?.prazo||b.prazoFinal||'9')));
+    const box = document.getElementById('plTabela');
+    if(!lista.length){ box.innerHTML = `<div class="empty-state">${itens.length?'Nenhum processo com esses filtros.':'Nenhum processo ainda. Clique em <b>+ Nova solicitação</b> para abrir o primeiro.'}</div>`; return; }
+    box.innerHTML = `<table class="data-table"><thead><tr><th></th><th>Empresa</th><th>Processo</th><th>Etapa</th><th>Próximo passo</th><th>Responsável</th><th>Prazo</th></tr></thead><tbody>
+      ${lista.map(i=>{
+        const pct = i.totalEtapas ? Math.round(i.etapasConcluidas/i.totalEtapas*100) : 0;
+        const prazo = i.etapaAtual?.prazo || i.prazoFinal;
+        return `<tr data-id="${i.id}" style="cursor:pointer;" data-busca="${esc([i.empresaNome, i.titulo, i.modeloNome, i.responsavelNome, i.etapaAtual?.responsavelNome, i.proximoPasso, fmtDateIso(prazo)].join(' '))}">
+          <td>${plFarolHtml(i.farol, i.farolMotivo)}</td>
+          <td><div style="font-weight:600; display:flex; align-items:center; flex-wrap:wrap;">${esc(i.empresaNome)}${empresaMatrizFilialHtml(i.empresaCnpj)}</div><div style="font-size:11.5px; color:var(--ink-soft);">${i.empresaCnpj?fmtCnpjCpf(i.empresaCnpj):''}</div></td>
+          <td><div style="font-weight:600;">${esc(i.titulo)}</div><div style="font-size:11.5px; color:var(--ink-soft);">${esc(i.modeloNome)} · aberto em ${fmtDate(i.criadoEm)}</div></td>
+          <td style="min-width:150px;">${i.status==='andamento'&&i.etapaAtual?`<div style="font-size:12.5px;">${i.etapaAtual.ordem}/${i.totalEtapas} · ${esc(i.etapaAtual.nome)}</div>`:`<span class="tag ${i.status==='concluido'?'ok':'muted'}">${i.status==='concluido'?'Concluído':'Cancelado'}</span>`}<div class="pl-barra"><span style="width:${pct}%;"></span></div></td>
+          <td style="max-width:260px; font-size:12.5px;">${i.status==='andamento'?`${esc(i.proximoPasso||'')}<div style="font-size:11px; color:var(--ink-soft);">${esc(i.farolMotivo)}</div>`:'—'}</td>
+          <td style="font-size:12.5px;">${esc(i.etapaAtual?.responsavelNome || i.responsavelNome || '—')}</td>
+          <td style="white-space:nowrap; font-size:12.5px;">${prazo?fmtDateIso(prazo):'—'}${i.etapaAtual?.prazo&&i.prazoFinal?`<div style="font-size:11px; color:var(--ink-soft);">final ${fmtDateIso(i.prazoFinal)}</div>`:''}</td>
+        </tr>`;}).join('')}
+      </tbody></table>`;
+    box.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click', ()=>{ PL.aberto = Number(tr.dataset.id); plDetalhe(PL.aberto); }));
+    buscaPadraoLigar('plBusca', box, 'tr[data-busca]', v=>{ PL.busca = v; });
+  };
+  render();
+  m.querySelectorAll('.pl-kpi').forEach(el=>el.addEventListener('click', ()=>{ PL.farol = PL.farol===el.dataset.farol ? '' : el.dataset.farol; if(PL.farol) PL.situacao='andamento'; plLista(); }));
+  document.getElementById('plResp').addEventListener('change', e=>{ PL.resp = e.target.value; render(); });
+  document.getElementById('plSit').addEventListener('change', e=>{ PL.situacao = e.target.value; render(); });
+  document.getElementById('plMeus').addEventListener('change', e=>{ PL.meus = e.target.checked; render(); });
+  document.getElementById('plNovo')?.addEventListener('click', plNovoModal);
+}
+async function plNovoModal(){
+  let empresas; try{ empresas = (await api('/empresas')).items.filter(e=>e.ativo); }catch(e){ toast(e.message,'err'); return; }
+  const grupos = ['Abertura','Alteração'];
+  openModal(`
+    <h3>Nova solicitação Para-Legal</h3>
+    <div class="field"><label>Empresa</label>${comboSelectHtml('plNEmp','Digite o nome, CNPJ ou código…')}</div>
+    <div class="field"><label>Tipo de processo</label><select id="plNModelo"><option value="">Escolha…</option>${grupos.map(g=>`<optgroup label="${g}">${PL.modelos.filter(x=>x.grupo===g).map(x=>`<option value="${x.chave}">${esc(x.nome)}</option>`).join('')}</optgroup>`).join('')}</select></div>
+    <div id="plNInfo"></div>
+    <div id="plNEnd" style="display:none;">
+      <div class="pl-sec">Novo endereço</div>
+      <div class="pl-form-grid">
+        <div class="field"><label>CEP</label><input id="plNCep" inputmode="numeric" placeholder="00000-000"></div>
+        <div class="field s3"><label>Logradouro</label><input id="plNLog"></div>
+        <div class="field"><label>Número</label><input id="plNNum"></div>
+        <div class="field"><label>Complemento</label><input id="plNComp"></div>
+        <div class="field s2"><label>Bairro</label><input id="plNBairro"></div>
+        <div class="field s3"><label>Cidade</label><input id="plNCidade"></div>
+        <div class="field"><label>UF</label><input id="plNUf" maxlength="2" style="text-transform:uppercase;"></div>
+      </div>
+    </div>
+    <div class="row" style="gap:12px;">
+      <div class="field" style="flex:1;"><label>Responsável</label><select id="plNResp">${plEquipeOptions(STATE.user.id)}</select></div>
+      <div class="field" style="width:190px;"><label>Prazo final</label><input type="date" id="plNPrazo"></div>
+    </div>
+    <div class="field"><label>Título (opcional)</label><input id="plNTitulo" placeholder="Gerado automaticamente se ficar em branco"></div>
+    <div class="field"><label>Observações</label><textarea id="plNDesc" rows="3" placeholder="O que o cliente pediu, contatos, particularidades…"></textarea></div>
+    <div class="modal-actions"><button class="btn" id="plNCancelar">Cancelar</button><button class="btn primary" id="plNSalvar">Abrir processo</button></div>
+  `, '760px');
+  setupComboSelect('plNEmp', empresas.map(e=>({ id:e.id, label:empresaComboLabel(e) })), ()=>{});
+  const sel = document.getElementById('plNModelo');
+  sel.addEventListener('change', ()=>{
+    const md = PL.modelos.find(x=>x.chave===sel.value);
+    document.getElementById('plNEnd').style.display = md && md.endereco ? '' : 'none';
+    if(md){
+      const p = new Date(Date.now()-3*3600000); p.setDate(p.getDate()+md.prazoTotal);
+      document.getElementById('plNPrazo').value = p.toISOString().slice(0,10);
+    }
+    document.getElementById('plNInfo').innerHTML = md ? `<div class="pl-falta ok" style="margin-top:0;"><b>${esc(md.descricao)}</b><ol style="margin:6px 0 0 18px; padding:0;">${md.etapas.map(e=>`<li>${esc(e.nome)} <span style="color:var(--ink-soft);">(${e.prazoDias} dia${e.prazoDias>1?'s':''})</span></li>`).join('')}</ol><div style="margin-top:6px; color:var(--ink-soft);">Prazo estimado: ${md.prazoTotal} dias corridos.</div></div>` : '';
+  });
+  const cep = document.getElementById('plNCep');
+  cep.addEventListener('input', ()=>{ let v = cep.value.replace(/\D/g,'').slice(0,8); if(v.length>5) v = v.slice(0,5)+'-'+v.slice(5); cep.value = v; });
+  cep.addEventListener('change', async ()=>{
+    const v = cep.value.replace(/\D/g,''); if(v.length!==8) return;
+    try{ const r = await fetch('https://viacep.com.br/ws/'+v+'/json/'); const j = await r.json(); if(j && !j.erro){
+      const put=(id,val)=>{ const el=document.getElementById(id); if(el && !el.value && val) el.value=val; };
+      put('plNLog', j.logradouro); put('plNBairro', j.bairro); put('plNCidade', j.localidade); put('plNUf', j.uf); } }catch(e){}
+  });
+  document.getElementById('plNCancelar').addEventListener('click', closeModal);
+  document.getElementById('plNSalvar').addEventListener('click', async ()=>{
+    const empresaId = Number(document.querySelector('#plNEmp .combo-value').value);
+    const modelo = sel.value;
+    if(!empresaId){ toast('Escolha a empresa.','err'); document.querySelector('#plNEmp .combo-input').focus(); return; }
+    if(!modelo){ toast('Escolha o tipo de processo.','err'); sel.focus(); return; }
+    const md = PL.modelos.find(x=>x.chave===modelo);
+    const endereco = md.endereco ? { cep:document.getElementById('plNCep').value, logradouro:document.getElementById('plNLog').value, numero:document.getElementById('plNNum').value, complemento:document.getElementById('plNComp').value, bairro:document.getElementById('plNBairro').value, cidade:document.getElementById('plNCidade').value, uf:document.getElementById('plNUf').value } : null;
+    if(md.endereco && (!endereco.cidade.trim() || !endereco.uf.trim())){ toast('Informe pelo menos a cidade e a UF do novo endereço.','err'); document.getElementById('plNCidade').focus(); return; }
+    try{
+      const r = await api('/paralegal/processos', { method:'POST', body:{ empresaId, modelo, endereco, responsavelId:Number(document.getElementById('plNResp').value), prazoFinal:document.getElementById('plNPrazo').value, titulo:document.getElementById('plNTitulo').value, descricao:document.getElementById('plNDesc').value } });
+      closeModal(); toast('Processo aberto.','ok'); PL.aberto = r.id; plDetalhe(r.id);
+    }catch(e){ toast(e.message,'err'); }
+  });
+}
+async function plDetalhe(id){
+  const m = main();
+  let p; try{ p = await api('/paralegal/processos/'+id); }catch(e){ PL.aberto = null; toast(e.message,'err'); return plLista(); }
+  const podeP = plPodePostar(), podeE = plPodeEditar();
+  const ativo = p.status==='andamento';
+  const end = p.dados || {};
+  const endTxt = [end.logradouro && (end.logradouro+(end.numero?', '+end.numero:'')), end.complemento, end.bairro, end.cidade && (end.cidade+(end.uf?'/'+end.uf:'')), end.cep].filter(Boolean).join(' · ');
+  const docsEtapa = eid => p.documentos.filter(x=>x.etapaId===eid);
+  const tarefasEtapa = eid => p.tarefas.filter(x=>x.etapaId===eid);
+  const docHtml = x=>{
+    const tag = x.status==='recebido' ? '<span class="tag ok">Recebido</span>' : x.status==='dispensado' ? '<span class="tag muted">Dispensado</span>' : (x.obrigatorio ? '<span class="tag bad">Pendente</span>' : '<span class="tag muted">Opcional</span>');
+    const lerBtn = (x.codigo==='cnh_locador'||x.codigo==='iptu_imovel') && x.arquivoNome ? '' : '';
+    return `<div class="pl-doc" data-doc="${x.id}">
+      <div><div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">${tag}<span style="font-weight:600;">${esc(x.nome)}</span><span class="tag" style="font-size:10.5px;">${x.quem==='cliente'?'Cliente':'Escritório'}</span></div>
+        ${x.dica?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">${esc(x.dica)}</div>`:''}
+        ${x.arquivoNome?`<div style="font-size:11.5px; margin-top:2px;">📎 <a href="/api/paralegal/documentos/${x.id}/arquivo" target="_blank" rel="noopener">${esc(x.arquivoNome)}</a> <span style="color:var(--ink-soft);">· ${esc(x.atualizadoPor||'')} ${x.atualizadoEm?fmtDateHora(x.atualizadoEm):''}</span></div>`:''}
+        ${x.observacao?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">${esc(x.observacao)}</div>`:''}${lerBtn}
+      </div>
+      <div class="acoes">${podeP && ativo ? `
+        <label class="btn small" style="margin:0;">${x.arquivoNome?'Trocar':'Anexar'}<input type="file" class="plUp" style="display:none;"></label>
+        ${x.status==='pendente'?'<button class="btn small plDisp">Dispensar</button>':'<button class="btn small plPend" title="Volta o documento para pendente">Desfazer</button>'}` : ''}</div>
+    </div>`;
+  };
+  const etapaHtml = e=>{
+    const atual = e.status==='andamento';
+    const docs = docsEtapa(e.id), tars = tarefasEtapa(e.id);
+    const faltaDocs = docs.filter(x=>x.obrigatorio && x.status==='pendente'), faltaTar = tars.filter(t=>!t.feito);
+    const falta = faltaDocs.length + faltaTar.length;
+    const icone = e.status==='concluida' ? '<span class="tag ok">✓ Concluída</span>' : atual ? '<span class="tag warn">Em andamento</span>' : '<span class="tag muted">Aguardando</span>';
+    return `<details class="card pl-etapa" ${atual?'open':''} data-etapa="${e.id}">
+      <summary><span style="color:var(--ink-soft); font-weight:700;">${e.ordem}.</span><span style="flex:1;">${esc(e.nome)}</span>${icone}</summary>
+      <div style="font-size:12.5px; color:var(--ink-soft); margin:6px 0 0;">${esc(e.descricao||'')}</div>
+      <div class="row" style="gap:12px; flex-wrap:wrap; margin-top:10px; align-items:flex-end;">
+        <div class="field" style="margin-bottom:0; min-width:200px;"><label>Responsável pela etapa</label><select class="plEtResp" ${podeE&&e.status!=='concluida'?'':'disabled'}>${plEquipeOptions(e.responsavelId, 'Mesmo do processo ('+(p.responsavelNome||'—')+')')}</select></div>
+        <div class="field" style="margin-bottom:0; width:170px;"><label>Prazo da etapa</label><input type="date" class="plEtPrazo" value="${e.prazo||''}" ${podeE&&e.status!=='concluida'?'':'disabled'} placeholder="${e.prazoDias} dias"></div>
+        <div style="font-size:11.5px; color:var(--ink-soft); padding-bottom:8px;">${e.iniciadaEm?'Iniciada em '+fmtDateIso(e.iniciadaEm):'Prazo previsto: '+e.prazoDias+' dias'}${e.concluidaEm?' · concluída em '+fmtDate(e.concluidaEm)+(e.concluidaPor?' por '+esc(e.concluidaPor):''):''}</div>
+      </div>
+      ${atual ? (falta ? `<div class="pl-falta"><b>O que falta para avançar (${falta}):</b><ul>${faltaDocs.map(x=>`<li>Documento: ${esc(x.nome)} <span style="color:var(--ink-soft);">(${x.quem==='cliente'?'cliente':'escritório'})</span></li>`).join('')}${faltaTar.map(t=>`<li>Tarefa: ${esc(t.texto)}</li>`).join('')}</ul></div>` : `<div class="pl-falta ok"><b>Tudo pronto.</b> Esta etapa já pode ser concluída.</div>`) : ''}
+      ${docs.length?`<div class="pl-sec">Documentos</div>${docs.map(docHtml).join('')}`:''}
+      ${tars.length?`<div class="pl-sec">Tarefas</div>${tars.map(t=>`<label class="checkbox-row" style="margin:4px 0;"><input type="checkbox" class="plTar" data-id="${t.id}" ${t.feito?'checked':''} ${podeP&&ativo?'':'disabled'}> <span style="${t.feito?'text-decoration:line-through; color:var(--ink-soft);':''}">${esc(t.texto)}</span>${t.feito&&t.feitoPor?`<span style="font-size:11px; color:var(--ink-soft); margin-left:6px;">· ${esc(t.feitoPor)} ${fmtDate(t.feitoEm)}</span>`:''}</label>`).join('')}`:''}
+      ${podeP && ativo && e.status!=='concluida' ? `<div class="row" style="gap:8px; margin-top:10px; flex-wrap:wrap;">
+        <button class="btn small plAddDoc">+ Documento</button><button class="btn small plAddTar">+ Tarefa</button>
+        <span style="flex:1;"></span>
+        ${atual?`<button class="btn small primary plConcluir" ${falta&&STATE.user.perfil!=='Administrador'?'disabled title="Resolva as pendências acima para concluir"':''}>Concluir etapa ✓</button>`:''}
+      </div>` : ''}
+      ${podeE && e.status==='concluida' ? `<div style="margin-top:8px;"><button class="btn small plReabrir">Reabrir etapa</button></div>` : ''}
+    </details>`;
+  };
+  const avulsos = p.documentos.filter(x=>!x.etapaId);
+  m.innerHTML = `
+    <div style="margin-bottom:6px;"><a href="#" id="plVoltar" style="font-size:13px;">← Voltar para a lista</a></div>
+    <div style="display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:flex-start;">
+      <div>
+        <h1 style="display:flex; align-items:center; gap:10px;">${plFarolHtml(p.farol, p.farolMotivo)} ${esc(p.titulo)}</h1>
+        <p class="subtitle" style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">${esc(p.empresaNome)}${empresaMatrizFilialHtml(p.empresaCnpj)}${p.empresaCnpj?' · '+fmtCnpjCpf(p.empresaCnpj):''} · ${esc(p.modeloNome)}</p>
+      </div>
+      <div style="text-align:right;"><span class="tag ${p.farol==='vermelho'?'bad':p.farol==='amarelo'?'warn':p.farol==='verde'?'ok':'muted'}">${esc(p.farolMotivo)}</span>
+        <div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">${p.etapasConcluidas}/${p.totalEtapas} etapas · aberto em ${fmtDate(p.criadoEm)}</div></div>
+    </div>
+    <div class="card" style="padding-bottom:6px;">
+      <div class="pl-steps">${p.etapas.map(e=>`<div class="pl-step ${e.status==='concluida'?'ok':e.status==='andamento'?'atual':''}" title="${esc(e.nome)}"><div class="n">${e.status==='concluida'?'✓':e.ordem}</div>${esc(e.nome)}${e.prazo&&e.status!=='concluida'?`<div style="font-weight:400; font-size:10.5px;">até ${fmtDateIso(e.prazo)}</div>`:''}</div>`).join('')}</div>
+      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end; border-top:1px solid rgba(120,130,125,.18); padding-top:10px;">
+        <div class="field" style="margin-bottom:6px; min-width:220px;"><label>Responsável pelo processo</label><select id="plResp2" ${podeE&&ativo?'':'disabled'}>${plEquipeOptions(p.responsavelId)}</select></div>
+        <div class="field" style="margin-bottom:6px; width:170px;"><label>Prazo final</label><input type="date" id="plPrazo2" value="${p.prazoFinal||''}" ${podeE&&ativo?'':'disabled'}></div>
+        ${endTxt?`<div style="font-size:12.5px; padding-bottom:12px; flex:1; min-width:220px;"><div style="font-size:11px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.05em; font-weight:700;">Novo endereço</div>${esc(endTxt)}</div>`:'<span style="flex:1;"></span>'}
+        ${podeE?(ativo?'<button class="btn small danger" id="plCancelarProc" style="margin-bottom:10px;">Cancelar processo</button>':'<button class="btn small" id="plReabrirProc" style="margin-bottom:10px;">Reabrir processo</button>'):''}
+      </div>
+      ${p.descricao?`<div style="font-size:12.5px; white-space:pre-wrap; margin:4px 0 8px;"><b>Observações:</b> ${esc(p.descricao)}</div>`:''}
+    </div>
+    <div class="pl-grid">
+      <div>
+        ${p.precisaVinculoImovel?`<div class="card" style="margin-bottom:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <div style="flex:1; min-width:240px;"><b>Contrato de locação do imóvel</b><div style="font-size:12.5px; color:var(--ink-soft);">Preencha locador, imóvel, valor e prazo: o contrato sai pronto para assinar e já entra como documento do processo.${p.temLocacao?' <b>Já gerado</b> — pode gerar de novo com ajustes.':''}</div></div>
+          ${podeP?`<button class="btn primary" id="plLocacao">${p.temLocacao?'Editar / gerar novamente':'Gerar contrato de locação'}</button>`:''}
+        </div>`:''}
+        ${p.etapas.map(etapaHtml).join('')}
+        ${avulsos.length?`<div class="card"><div class="pl-sec" style="margin-top:0;">Outros documentos</div>${avulsos.map(docHtml).join('')}</div>`:''}
+      </div>
+      <div class="card" style="position:sticky; top:12px;">
+        <h3 style="margin-top:0;">Linha do tempo</h3>
+        ${podeP?`<div class="field" style="margin-bottom:6px;"><textarea id="plComent" rows="2" placeholder="Escreva um comentário, retorno do órgão, contato com o cliente…"></textarea></div><div style="text-align:right; margin-bottom:8px;"><button class="btn small primary" id="plComentar" disabled>Comentar</button></div>`:''}
+        <div style="max-height:70vh; overflow:auto;">${p.eventos.map(ev=>`<div class="pl-ev"><div>${ev.tipo==='comentario'?'💬 ':ev.tipo==='etapa_concluida'?'✅ ':ev.tipo==='documento'?'📎 ':ev.tipo==='contrato'?'📝 ':ev.tipo==='responsavel'?'👤 ':ev.tipo==='prazo'?'📅 ':ev.tipo==='cancelado'?'⛔ ':ev.tipo==='concluido'?'🏁 ':'• '}${esc(ev.texto)}</div><div class="q">${esc(ev.quem)} · ${fmtDateHora(ev.em)}</div></div>`).join('') || '<div class="empty-state">Nada ainda.</div>'}</div>
+      </div>
+    </div>`;
+  const recarregar = ()=>plDetalhe(id);
+  document.getElementById('plVoltar').addEventListener('click', e=>{ e.preventDefault(); PL.aberto = null; plLista(); });
+  document.getElementById('plResp2')?.addEventListener('change', async e=>{ try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ responsavelId:Number(e.target.value) } }); toast('Responsável atualizado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  document.getElementById('plPrazo2')?.addEventListener('change', async e=>{ if(!e.target.value) return; try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ prazoFinal:e.target.value } }); toast('Prazo atualizado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  document.getElementById('plCancelarProc')?.addEventListener('click', ()=>plTextoModal('Cancelar processo', 'Motivo do cancelamento', 'Cancelar processo', async motivo=>{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ status:'cancelado', motivo } }); toast('Processo cancelado.','ok'); recarregar(); }));
+  document.getElementById('plReabrirProc')?.addEventListener('click', async ()=>{ if(!confirmar('Reabrir este processo?')) return; try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ status:'andamento' } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  document.getElementById('plLocacao')?.addEventListener('click', ()=>plLocacaoModal(id, recarregar));
+  const coment = document.getElementById('plComent'), btnC = document.getElementById('plComentar');
+  coment?.addEventListener('input', ()=>{ btnC.disabled = !coment.value.trim(); });
+  btnC?.addEventListener('click', async ()=>{ try{ await api('/paralegal/processos/'+id+'/comentarios', { method:'POST', body:{ texto:coment.value } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  m.querySelectorAll('.pl-doc').forEach(el=>{
+    const did = el.dataset.doc;
+    el.querySelector('.plUp')?.addEventListener('change', async ev=>{
+      const f = ev.target.files[0]; if(!f) return;
+      const fd = new FormData(); fd.append('arquivo', f);
+      try{ await api('/paralegal/documentos/'+did+'/arquivo', { method:'POST', body:fd }); toast('Documento anexado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); }
+    });
+    el.querySelector('.plDisp')?.addEventListener('click', ()=>plTextoModal('Dispensar documento', 'Por que este documento não é necessário?', 'Dispensar', async obs=>{ await api('/paralegal/documentos/'+did, { method:'PUT', body:{ status:'dispensado', observacao:obs } }); recarregar(); }));
+    el.querySelector('.plPend')?.addEventListener('click', async ()=>{ if(!confirmar('Voltar este documento para pendente? O anexo sai da lista (o arquivo continua guardado no histórico).')) return; try{ await api('/paralegal/documentos/'+did, { method:'PUT', body:{ status:'pendente' } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  });
+  m.querySelectorAll('.pl-etapa').forEach(el=>{
+    const eid = el.dataset.etapa;
+    el.querySelector('.plEtResp')?.addEventListener('change', async ev=>{ try{ await api('/paralegal/etapas/'+eid, { method:'PUT', body:{ responsavelId: ev.target.value ? Number(ev.target.value) : null } }); toast('Etapa atribuída.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
+    el.querySelector('.plEtPrazo')?.addEventListener('change', async ev=>{ if(!ev.target.value) return; try{ await api('/paralegal/etapas/'+eid, { method:'PUT', body:{ prazo: ev.target.value } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
+    el.querySelectorAll('.plTar').forEach(cb=>cb.addEventListener('change', async ()=>{ try{ await api('/paralegal/tarefas/'+cb.dataset.id, { method:'PUT', body:{ feito:cb.checked } }); recarregar(); }catch(err){ toast(err.message,'err'); } }));
+    el.querySelector('.plAddDoc')?.addEventListener('click', ()=>plTextoModal('Incluir documento nesta etapa', 'Nome do documento', 'Incluir', async nome=>{ await api('/paralegal/processos/'+id+'/documentos', { method:'POST', body:{ nome, etapaId:Number(eid) } }); recarregar(); }, true));
+    el.querySelector('.plAddTar')?.addEventListener('click', ()=>plTextoModal('Incluir tarefa nesta etapa', 'O que precisa ser feito?', 'Incluir', async texto=>{ await api('/paralegal/processos/'+id+'/tarefas', { method:'POST', body:{ texto, etapaId:Number(eid) } }); recarregar(); }, true));
+    el.querySelector('.plReabrir')?.addEventListener('click', async ()=>{ if(!confirmar('Reabrir esta etapa? A etapa em andamento volta a aguardar.')) return; try{ await api('/paralegal/etapas/'+eid+'/reabrir', { method:'POST' }); recarregar(); }catch(err){ toast(err.message,'err'); } });
+    el.querySelector('.plConcluir')?.addEventListener('click', async ()=>{
+      try{ await api('/paralegal/etapas/'+eid+'/concluir', { method:'POST', body:{} }); toast('Etapa concluída — próxima etapa iniciada.','ok'); recarregar(); }
+      catch(err){
+        if(err.status===409 && STATE.user.perfil==='Administrador') return plTextoModal('Concluir com pendências', 'Ainda há pendências nesta etapa. Justifique para concluir mesmo assim:', 'Concluir mesmo assim', async j=>{ await api('/paralegal/etapas/'+eid+'/concluir', { method:'POST', body:{ justificativa:j } }); recarregar(); });
+        toast(err.message,'err');
+      }
+    });
+  });
+}
+// Modal simples de 1 campo de texto (motivo, nome, tarefa). Botão só habilita com texto.
+function plTextoModal(titulo, rotulo, botao, aoConfirmar, curto){
+  openModal(`<h3>${esc(titulo)}</h3><div class="field"><label>${esc(rotulo)}</label>${curto?'<input id="plTxt">':'<textarea id="plTxt" rows="3"></textarea>'}</div>
+    <div class="modal-actions"><button class="btn" id="plTxtCancelar">Cancelar</button><button class="btn primary" id="plTxtOk" disabled>${esc(botao)}</button></div>`);
+  const t = document.getElementById('plTxt'), ok = document.getElementById('plTxtOk');
+  t.focus();
+  t.addEventListener('input', ()=>{ ok.disabled = !t.value.trim(); });
+  t.addEventListener('keydown', e=>{ if(curto && e.key==='Enter' && !ok.disabled) ok.click(); });
+  document.getElementById('plTxtCancelar').addEventListener('click', closeModal);
+  ok.addEventListener('click', async ()=>{ ok.disabled = true; try{ await aoConfirmar(t.value.trim()); closeModal(); }catch(e){ toast(e.message,'err'); ok.disabled = false; } });
+}
+async function plLocacaoModal(id, aoGerar){
+  let d; try{ d = await api('/paralegal/processos/'+id+'/locacao'); }catch(e){ toast(e.message,'err'); return; }
+  const s = d.salvo || {};
+  const loc = s.locador || {}, im = s.imovel || d.sugestao.imovel, rep = s.representante || d.sugestao.representante, conj = s.conjuge || {}, fia = s.fiador || {};
+  const tst = s.testemunhas || [{},{}];
+  const v = (x)=>esc(x==null?'':x);
+  const cnh = d.docsApoio.find(x=>x.codigo==='cnh_locador'), iptu = d.docsApoio.find(x=>x.codigo==='iptu_imovel');
+  const ESTADOS = ['solteiro(a)','casado(a)','divorciado(a)','viúvo(a)','separado(a) judicialmente','em união estável'];
+  openModal(`
+    <h3>Contrato de locação — ${esc(d.empresa.nome||'')}</h3>
+    <p class="subtitle" style="margin-top:-4px;">Locação não residencial (Lei 8.245/91). A empresa é a <b>LOCATÁRIA</b>; o dono do imóvel é o <b>LOCADOR</b>. Confira tudo antes de gerar.</p>
+    <div class="pl-sec">Locador (proprietário) ${cnh?`<button class="btn small" id="plLerCnh" style="margin-left:8px; text-transform:none; letter-spacing:0;">Ler da CNH anexada</button>`:'<span style="text-transform:none; letter-spacing:0; font-weight:400;">— anexe a CNH do proprietário no processo para ler os dados automaticamente</span>'}</div>
+    <div class="pl-form-grid">
+      <div class="field s2"><label>Nome completo *</label><input id="plLNome" value="${v(loc.nome)}"></div>
+      <div class="field"><label>CPF/CNPJ *</label><input id="plLCpf" value="${v(loc.cpf)}"></div>
+      <div class="field"><label>RG/CNH nº</label><input id="plLRg" value="${v(loc.rg)}"></div>
+      <div class="field"><label>Órgão emissor</label><input id="plLOrg" value="${v(loc.orgaoRg)}" placeholder="SSP/PA, DETRAN…"></div>
+      <div class="field"><label>Nacionalidade</label><input id="plLNac" value="${v(loc.nacionalidade||'brasileiro(a)')}"></div>
+      <div class="field"><label>Estado civil</label><select id="plLEc"><option value="">—</option>${ESTADOS.map(x=>`<option ${loc.estadoCivil===x?'selected':''}>${x}</option>`).join('')}</select></div>
+      <div class="field"><label>Profissão</label><input id="plLProf" value="${v(loc.profissao)}"></div>
+      <div class="field s4"><label>Endereço do locador</label><input id="plLEnd" value="${v(loc.endereco)}" placeholder="Rua, nº, bairro, cidade/UF, CEP"></div>
+    </div>
+    <label class="checkbox-row"><input type="checkbox" id="plLTemConj" ${conj.nome?'checked':''}> Locador casado — incluir o cônjuge (anuência)</label>
+    <div class="pl-form-grid" id="plLConjBox" style="${conj.nome?'':'display:none;'}">
+      <div class="field s2"><label>Nome do cônjuge</label><input id="plLCNome" value="${v(conj.nome)}"></div>
+      <div class="field"><label>CPF do cônjuge</label><input id="plLCCpf" value="${v(conj.cpf)}"></div>
+      <div class="field"><label>RG/CNH do cônjuge</label><input id="plLCRg" value="${v(conj.rg)}"></div>
+    </div>
+    <div class="pl-sec">Imóvel ${iptu?`<button class="btn small" id="plLerIptu" style="margin-left:8px; text-transform:none; letter-spacing:0;">Ler inscrição do IPTU anexado</button>`:''}</div>
+    <div class="pl-form-grid">
+      <div class="field s3"><label>Logradouro *</label><input id="plILog" value="${v(im.logradouro)}"></div>
+      <div class="field"><label>Número</label><input id="plINum" value="${v(im.numero)}"></div>
+      <div class="field"><label>Complemento</label><input id="plIComp" value="${v(im.complemento)}"></div>
+      <div class="field"><label>Bairro</label><input id="plIBairro" value="${v(im.bairro)}"></div>
+      <div class="field"><label>Cidade *</label><input id="plICidade" value="${v(im.cidade)}"></div>
+      <div class="field"><label>UF *</label><input id="plIUf" maxlength="2" value="${v(im.uf)}" style="text-transform:uppercase;"></div>
+      <div class="field"><label>CEP</label><input id="plICep" value="${v(im.cep)}"></div>
+      <div class="field"><label>Inscrição imobiliária (IPTU)</label><input id="plIIptu" value="${v(im.inscricaoIptu)}"></div>
+      <div class="field"><label>Matrícula</label><input id="plIMat" value="${v(im.matricula)}"></div>
+      <div class="field"><label>Cartório</label><input id="plICart" value="${v(im.cartorio)}" placeholder="Cartório de Registro de Imóveis de…"></div>
+      <div class="field"><label>Área (m²)</label><input id="plIArea" inputmode="decimal" value="${v(im.area)}"></div>
+      <div class="field s3"><label>Descrição do imóvel</label><input id="plIDesc" value="${v(im.descricao)}" placeholder="Sala comercial, galpão, loja térrea com banheiro…"></div>
+    </div>
+    <div class="pl-sec">Valores e prazo</div>
+    <div class="pl-form-grid">
+      <div class="field"><label>Aluguel mensal *</label><input id="plVValor" inputmode="decimal" value="${s.valor!=null?fmtMoedaCampo(s.valor):''}"></div>
+      <div class="field"><label>Vence todo dia *</label><input id="plVDia" type="number" min="1" max="31" value="${v(s.diaVencimento||10)}"></div>
+      <div class="field"><label>Início *</label><input id="plVInicio" type="date" value="${v(s.inicio||d.sugestao.inicio)}"></div>
+      <div class="field"><label>Prazo (meses) *</label><input id="plVPrazo" type="number" min="1" max="600" value="${v(s.prazoMeses||36)}"><div id="plVFim" style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;"></div></div>
+      <div class="field"><label>Reajuste anual</label><select id="plVIndice">${['IPCA/IBGE','IGP-M/FGV','INPC/IBGE'].map(x=>`<option ${s.indice===x?'selected':''}>${x}</option>`).join('')}</select></div>
+      <div class="field"><label>IPTU pago por</label><select id="plVIptuPor"><option value="locataria" ${s.iptuPor!=='locador'?'selected':''}>Locatária (empresa)</option><option value="locador" ${s.iptuPor==='locador'?'selected':''}>Locador</option></select></div>
+      <div class="field"><label>Multa rescisória (aluguéis)</label><input id="plVMulta" type="number" min="1" max="12" value="${v(s.multaRescisoriaMeses||3)}"></div>
+      <div class="field"><label>Forma de pagamento</label><input id="plVPag" value="${v(s.formaPagamento)}" placeholder="PIX chave …"></div>
+      <div class="field"><label>Garantia</label><select id="plVGar">${[['nenhuma','Sem garantia'],['caucao','Caução em dinheiro'],['fiador','Fiador'],['seguro','Seguro-fiança']].map(([k,l])=>`<option value="${k}" ${(s.garantia||'nenhuma')===k?'selected':''}>${l}</option>`).join('')}</select></div>
+      <div class="field" id="plVGarValBox"><label>Valor da caução</label><input id="plVGarVal" inputmode="decimal" value="${s.garantiaValor!=null?fmtMoedaCampo(s.garantiaValor):''}"></div>
+      <div class="field s2"><label>Atividade no imóvel</label><input id="plVAtiv" value="${v(s.atividade)}" placeholder="Comércio varejista de…"></div>
+    </div>
+    <div class="pl-form-grid" id="plFiadorBox">
+      <div class="field s2"><label>Nome do fiador</label><input id="plFNome" value="${v(fia.nome)}"></div>
+      <div class="field"><label>CPF do fiador</label><input id="plFCpf" value="${v(fia.cpf)}"></div>
+      <div class="field"><label>Estado civil</label><select id="plFEc"><option value="">—</option>${ESTADOS.map(x=>`<option ${fia.estadoCivil===x?'selected':''}>${x}</option>`).join('')}</select></div>
+      <div class="field s4"><label>Endereço do fiador</label><input id="plFEnd" value="${v(fia.endereco)}"></div>
+    </div>
+    <label class="checkbox-row"><input type="checkbox" id="plVVist" ${s.vistoria?'checked':''}> Haverá laudo de vistoria assinado pelas partes</label>
+    <div class="field"><label>Cláusulas adicionais (opcional)</label><textarea id="plVExtra" rows="2" placeholder="Carência, benfeitorias combinadas, uso de estacionamento…">${v(s.clausulasExtras)}</textarea></div>
+    <div class="pl-sec">Locatária e assinatura</div>
+    <div class="pl-form-grid">
+      <div class="field s2"><label>Representante da empresa *</label><input id="plRNome" value="${v(rep.nome)}"></div>
+      <div class="field"><label>CPF do representante</label><input id="plRCpf" value="${v(rep.cpf)}"></div>
+      <div class="field"><label>Data da assinatura</label><input id="plADate" type="date" value="${v(s.dataAssinatura||d.sugestao.inicio)}"></div>
+      <div class="field s2"><label>Local da assinatura</label><input id="plALocal" value="${v(s.localAssinatura||d.sugestao.foro)}"></div>
+      <div class="field s2"><label>Foro (comarca)</label><input id="plAForo" value="${v(s.foro||d.sugestao.foro)}"></div>
+      <div class="field s2"><label>Testemunha 1 (nome / CPF)</label><div class="row" style="gap:6px;"><input id="plT1N" value="${v(tst[0]?.nome)}" placeholder="Nome"><input id="plT1C" value="${v(tst[0]?.cpf)}" placeholder="CPF" style="max-width:140px;"></div></div>
+      <div class="field s2"><label>Testemunha 2 (nome / CPF)</label><div class="row" style="gap:6px;"><input id="plT2N" value="${v(tst[1]?.nome)}" placeholder="Nome"><input id="plT2C" value="${v(tst[1]?.cpf)}" placeholder="CPF" style="max-width:140px;"></div></div>
+    </div>
+    <div class="modal-actions"><button class="btn" id="plLCancelar">Cancelar</button><button class="btn primary" id="plLGerar">Gerar contrato (PDF)</button></div>
+  `, '980px');
+  const $ = id=>document.getElementById(id);
+  ['plVValor','plVGarVal'].forEach(i=>ligarMascaraMoeda($(i), 'R$ '));
+  document.querySelectorAll('#modalBody input').forEach(el=>el.addEventListener('input', ()=>{ el.style.borderColor=''; }));
+  const mascaraDoc = el=>el.addEventListener('input', ()=>{ const d0 = el.value.replace(/\D/g,'').slice(0,14); el.value = d0.length<=11 ? d0.replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d{1,2})$/,'$1-$2') : d0.replace(/^(\d{2})(\d)/,'$1.$2').replace(/^(\d{2})\.(\d{3})(\d)/,'$1.$2.$3').replace(/\.(\d{3})(\d)/,'.$1/$2').replace(/(\d{4})(\d)/,'$1-$2'); });
+  ['plLCpf','plLCCpf','plFCpf','plRCpf','plT1C','plT2C'].forEach(i=>mascaraDoc($(i)));
+  const fim = ()=>{ const ini = $('plVInicio').value, n = Number($('plVPrazo').value); if(!ini || !(n>0)){ $('plVFim').textContent=''; return; } const dt = new Date(ini+'T12:00:00Z'); dt.setUTCMonth(dt.getUTCMonth()+n); dt.setUTCDate(dt.getUTCDate()-1); $('plVFim').textContent = 'Termina em '+dt.toISOString().slice(0,10).split('-').reverse().join('/'); };
+  $('plVInicio').addEventListener('change', fim); $('plVPrazo').addEventListener('input', fim); fim();
+  const gar = ()=>{ $('plVGarValBox').style.display = $('plVGar').value==='caucao' ? '' : 'none'; $('plFiadorBox').style.display = $('plVGar').value==='fiador' ? '' : 'none'; };
+  $('plVGar').addEventListener('change', gar); gar();
+  $('plLTemConj').addEventListener('change', ()=>{ $('plLConjBox').style.display = $('plLTemConj').checked ? '' : 'none'; });
+  const ler = async (docId, aplicar)=>{ try{ const r = await api('/paralegal/documentos/'+docId+'/ler', { method:'POST' }); aplicar(r.achados||{}); toast(r.aviso, Object.keys(r.achados||{}).length?'ok':'err'); }catch(e){ toast(e.message,'err'); } };
+  $('plLerCnh')?.addEventListener('click', ()=>ler(cnh.id, a=>{ if(a.cpf && !$('plLCpf').value) $('plLCpf').value = a.cpf; if(a.rg && !$('plLRg').value) $('plLRg').value = a.rg; }));
+  $('plLerIptu')?.addEventListener('click', ()=>ler(iptu.id, a=>{ if(a.inscricaoIptu) $('plIIptu').value = a.inscricaoIptu; }));
+  $('plLCancelar').addEventListener('click', closeModal);
+  $('plLGerar').addEventListener('click', async ()=>{
+    const obrig = [['plLNome','nome do locador'],['plLCpf','CPF/CNPJ do locador'],['plILog','logradouro do imóvel'],['plICidade','cidade do imóvel'],['plIUf','UF do imóvel'],['plVValor','valor do aluguel'],['plVInicio','início'],['plVPrazo','prazo'],['plRNome','representante da empresa']];
+    for(const [i,rot] of obrig){ const el = $(i); el.style.borderColor=''; if(!el.value.trim()){ el.style.borderColor='var(--debit,#dc2626)'; el.focus(); toast('Preencha: '+rot+'.','err'); return; } }
+    const body = {
+      locador:{ nome:$('plLNome').value, cpf:$('plLCpf').value, rg:$('plLRg').value, orgaoRg:$('plLOrg').value, nacionalidade:$('plLNac').value, estadoCivil:$('plLEc').value, profissao:$('plLProf').value, endereco:$('plLEnd').value },
+      conjuge: $('plLTemConj').checked ? { nome:$('plLCNome').value, cpf:$('plLCCpf').value, rg:$('plLCRg').value } : null,
+      imovel:{ logradouro:$('plILog').value, numero:$('plINum').value, complemento:$('plIComp').value, bairro:$('plIBairro').value, cidade:$('plICidade').value, uf:$('plIUf').value.toUpperCase(), cep:$('plICep').value, inscricaoIptu:$('plIIptu').value, matricula:$('plIMat').value, cartorio:$('plICart').value, area:$('plIArea').value, descricao:$('plIDesc').value },
+      valor: moedaInputParaNumero($('plVValor')), diaVencimento:Number($('plVDia').value), inicio:$('plVInicio').value, prazoMeses:Number($('plVPrazo').value),
+      indice:$('plVIndice').value, iptuPor:$('plVIptuPor').value, multaRescisoriaMeses:Number($('plVMulta').value), formaPagamento:$('plVPag').value,
+      garantia:$('plVGar').value, garantiaValor: $('plVGarVal').value ? moedaInputParaNumero($('plVGarVal')) : null,
+      fiador: $('plVGar').value==='fiador' ? { nome:$('plFNome').value, cpf:$('plFCpf').value, estadoCivil:$('plFEc').value, endereco:$('plFEnd').value } : null,
+      atividade:$('plVAtiv').value, vistoria:$('plVVist').checked, clausulasExtras:$('plVExtra').value,
+      representante:{ nome:$('plRNome').value, cpf:$('plRCpf').value },
+      dataAssinatura:$('plADate').value, localAssinatura:$('plALocal').value, foro:$('plAForo').value,
+      testemunhas:[{ nome:$('plT1N').value, cpf:$('plT1C').value }, { nome:$('plT2N').value, cpf:$('plT2C').value }],
+    };
+    const btn = $('plLGerar'); btn.disabled = true; btn.textContent = 'Gerando…';
+    try{
+      const r = await fetch('/api/paralegal/processos/'+id+'/locacao', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), credentials:'include' });
+      if(!r.ok){ let msg='Erro '+r.status; try{ msg = (await r.json()).error || msg; }catch(e){} throw new Error(msg); }
+      const blob = await r.blob();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'Contrato de Locação - '+(d.empresa.nome||'empresa')+'.pdf'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href), 10000);
+      closeModal(); toast('Contrato gerado e anexado ao processo.','ok'); if(aoGerar) aoGerar();
+    }catch(e){ toast(e.message,'err'); btn.disabled = false; btn.textContent = 'Gerar contrato (PDF)'; }
+  });
 }
 
 async function pageOpenFinance(){
@@ -26685,7 +27121,7 @@ async function pageUsuarios(){
   document.getElementById('usFiltro').addEventListener('input', e=>{ USUARIOS_FILTRO = e.target.value; desenhaUsuarios(USUARIOS_FILTRO); });
   document.getElementById('btnNovoUsuario').addEventListener('click', ()=>usuarioModal());
 }
-const MODS = [['legislativo','Inteligência Legislativa'],['dashboard','Início'],['empresas','Empresas'],['solicitacoes','Solicitações de Documentos'],['envio','Envio de Documentos'],['nfse','NFS-e'],['nfe-busca','Busca de XML'],['reforma','Reforma Tributária'],['integracontador','Integra Contador'],['licencas','Licenças'],['financeiro','Financeiro'],['certificados','Certificados'],['contratos','Contratos'],['relatorios','Relatórios'],['crm','CRM'],['dprh','DP/RH'],['contabil','Contabilidade'],['fiscal','Fiscal'],['usuarios','Usuários'],['configuracoes','Configurações'],['email','E-mail'],['obrigacoes','Obrigações do Mês — marcar manual (ação "editar")'],['open_finance','Conciliação Bancária (Open Finance)'],['irpf_rural','IRPF · Atividade Rural']];
+const MODS = [['legislativo','Inteligência Legislativa'],['dashboard','Início'],['empresas','Empresas'],['solicitacoes','Solicitações de Documentos'],['envio','Envio de Documentos'],['nfse','NFS-e'],['nfe-busca','Busca de XML'],['reforma','Reforma Tributária'],['paralegal','Para-Legal'],['integracontador','Integra Contador'],['licencas','Licenças'],['financeiro','Financeiro'],['certificados','Certificados'],['contratos','Contratos'],['relatorios','Relatórios'],['crm','CRM'],['dprh','DP/RH'],['contabil','Contabilidade'],['fiscal','Fiscal'],['usuarios','Usuários'],['configuracoes','Configurações'],['email','E-mail'],['obrigacoes','Obrigações do Mês — marcar manual (ação "editar")'],['open_finance','Conciliação Bancária (Open Finance)'],['irpf_rural','IRPF · Atividade Rural']];
 // Lista de empresas com busca por texto — usada nos dois pickers de empresa do modal de usuário
 // (Cliente com múltiplas empresas, Colaborador com acesso restrito), já que a base de empresas
 // pode ter centenas de linhas (import do Domínio Web).

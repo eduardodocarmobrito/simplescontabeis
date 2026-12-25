@@ -56,6 +56,7 @@ import { registerCentralEnvio, credencialDriveDoEscritorio, driveGet, driveBaixa
 import { registerFerias, feriasProcessarPdf, feriasExtrairFuncionarios } from "./ferias";
 import { registerCertificados } from "./certificados";
 import { registerIrpfRural } from "./irpf-rural";
+import { registerParalegal } from "./paralegal";
 import { createProxyMiddleware, responseInterceptor } from "http-proxy-middleware";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 
@@ -3508,7 +3509,7 @@ sqlite.exec(`INSERT OR IGNORE INTO webdfe_config (escritorio_id) SELECT id FROM 
   }
 }
 
-const MODULOS = ["dashboard", "empresas", "solicitacoes", "envio", "nfse", "nfe-busca", "integracontador", "licencas", "financeiro", "contratos", "relatorios", "crm", "dprh", "contabil", "fiscal", "usuarios", "configuracoes", "email", "certificados", "webdfe", "obrigacoes", "reforma", "open_finance", "irpf_rural", "legislativo"] as const;
+const MODULOS = ["dashboard", "empresas", "solicitacoes", "envio", "nfse", "nfe-busca", "integracontador", "licencas", "financeiro", "contratos", "relatorios", "crm", "dprh", "contabil", "fiscal", "usuarios", "configuracoes", "email", "certificados", "webdfe", "obrigacoes", "reforma", "open_finance", "irpf_rural", "legislativo", "paralegal"] as const;
 type Modulo = (typeof MODULOS)[number];
 // ---- Funcionalidades liberadas por escritório (controle do SuperAdmin) ----
 // Cada escritório só usa os módulos que contratou (ex.: só NFS-e + Busca de XML). Linha presente =
@@ -19345,6 +19346,19 @@ registerIrpfRural(app, {
   uploadsDir: UPLOADS_DIR,
   obterTextoDoPdf,
   corrigirNomeArquivo,
+});
+// Módulo "Para-Legal": processos societários (abertura/alterações) com etapas, documentos, farol,
+// linha do tempo e gerador de contrato de locação. Opt-in: só aparece com a funcionalidade liberada.
+registerParalegal(app, {
+  sqlite,
+  blockCliente,
+  requirePermissao,
+  podeAcessarEmpresa,
+  uploadsDir: UPLOADS_DIR,
+  obterTextoDoPdf,
+  corrigirNomeArquivo,
+  gerarPdfDeHtml: (html, titulo) => contratos.gerarPdfDeHtml(html, titulo),
+  valorPorExtenso: contratos.valorPorExtenso,
 });
 // Módulo E-mail (webmail): reaproveita o e-mail + senha de app de Configurações › E-mail corporativo.
 registerWebmail(app, {
