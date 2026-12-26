@@ -30,6 +30,14 @@ type Deps = {
   corrigirNomeArquivo: (nome: string) => string;
   gerarPdfDeHtml: (html: string, titulo: string) => Promise<Buffer>;
   valorPorExtenso: (valor: number) => string;
+  // Fase 2
+  requireCliente: express.RequestHandler;
+  escritorioTemFuncionalidade: (escritorioId: number, modulo: string) => boolean;
+  clienteEmpresasDoUsuario: (userId: number) => { id: number; nome: string }[];
+  // WhatsApp pelo atendimento (texto livre). Devolve o número usado; lança erro se não deu.
+  enviarWhatsCliente: (escritorioId: number, empresaId: number, texto: string) => Promise<string>;
+  enviarWhatsUsuario: (escritorioId: number, userId: number, texto: string) => Promise<string>;
+  appUrl: string;
 };
 
 // ============================ Catálogo de documentos ============================
@@ -210,7 +218,7 @@ const dataExtenso = (iso: string) => {
 };
 const fmtMoeda = (v: number) => v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-export function registerParalegal(app: express.Express, d: Deps) {
+export function registerParalegal(app: express.Express, d: Deps): { cardItens: (user: any) => any[] } {
   const { sqlite } = d;
   const dirBase = path.join(d.uploadsDir, "paralegal");
   fs.mkdirSync(dirBase, { recursive: true });
@@ -287,12 +295,29 @@ export function registerParalegal(app: express.Express, d: Deps) {
     );
     CREATE INDEX IF NOT EXISTS idx_paralegal_eventos_proc ON paralegal_eventos(processo_id, id);
   `);
+  const addCol = (tabela: string, col: string, def: string) => {
+    if (!(sqlite.prepare(`PRAGMA table_info(${tabela})`).all() as any[]).some((c) => c.name === col)) sqlite.exec(`ALTER TABLE ${tabela} ADD COLUMN ${col} ${def}`);
+  };
+  addCol("paralegal_processos", "lembrete_cliente_dias", "INTEGER NOT NULL DEFAULT 0");
+  addCol("paralegal_processos", "ultima_cobranca_em", "TEXT");
+  addCol("paralegal_processos", "minuta_json", "TEXT");
+  addCol("paralegal_etapas", "alerta_atraso_em", "TEXT");
+  addCol("paralegal_documentos", "enviado_pelo_cliente", "INTEGER NOT NULL DEFAULT 0");
 
   const nomeUsuario = (id: number | null) => (id ? ((sqlite.prepare(`SELECT nome FROM app_users WHERE id = ?`).get(id) as any)?.nome || "—") : null);
   const evento = (processoId: number, tipo: string, texto: string, userId: number | null) => {
     sqlite.prepare(`INSERT INTO paralegal_eventos (processo_id, tipo, texto, user_id) VALUES (?, ?, ?, ?)`).run(processoId, tipo, texto, userId);
     sqlite.prepare(`UPDATE paralegal_processos SET atualizado_em = datetime('now') WHERE id = ?`).run(processoId);
   };
+  const nomeEscritorio = (escritorioId: number) => ((sqlite.prepare(`SELECT nome FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.nome || "seu escritório contábil");
+  // Aviso por WhatsApp a quem vai executar (não avisa a própria pessoa que fez a ação). Nunca derruba a
+  // ação principal: falha só vai pro log.
+  const notificar = (escritorioId: number, paraUserId: number | null, deUserId: number | null, texto: string) => {
+    if (!paraUserId || paraUserId === deUserId) return;
+    d.enviarWhatsUsuario(escritorioId, paraUserId, texto).catch((e: any) => console.error(`[paralegal] aviso ao usuário ${paraUserId} não saiu: ${e.message}`));
+  };
+  const empresaNome = (empresaId: number) => ((sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empresaId) as any)?.nome || "—");
+  const linkProcesso = (id: number) => `${d.appUrl}/?pagina=paralegal&processo=${id}`;
   const usuarioDoEscritorio = (escritorioId: number, userId: any) =>
     userId ? !!sqlite.prepare(`SELECT 1 FROM app_users WHERE id = ? AND escritorio_id = ? AND perfil IN ('Administrador','Colaborador') AND ativo = 1`).get(Number(userId), escritorioId) : false;
 
@@ -316,6 +341,9 @@ export function registerParalegal(app: express.Express, d: Deps) {
     const hoje = hojeBrt();
     sqlite.prepare(`UPDATE paralegal_etapas SET status = 'andamento', iniciada_em = ?, prazo = COALESCE(prazo, ?) WHERE id = ?`).run(hoje, somaDias(hoje, prox.prazo_dias), prox.id);
     evento(processoId, "etapa_iniciada", `Etapa iniciada: ${prox.nome}.`, userId);
+    const proc = sqlite.prepare(`SELECT * FROM paralegal_processos WHERE id = ?`).get(processoId) as any;
+    const etapaAtual = sqlite.prepare(`SELECT prazo FROM paralegal_etapas WHERE id = ?`).get(prox.id) as any;
+    if (proc) notificar(proc.escritorio_id, prox.responsavel_id || proc.responsavel_id, userId, `📋 *Para-Legal* — etapa sua para executar\n\n*${proc.titulo}*\nEmpresa: ${empresaNome(proc.empresa_id)}\nEtapa ${prox.ordem}: ${prox.nome}\nPrazo: ${fmtDataBr(etapaAtual?.prazo)}\n\n${linkProcesso(processoId)}`);
   }
 
   // O que impede a etapa de ser concluída.
@@ -453,6 +481,10 @@ export function registerParalegal(app: express.Express, d: Deps) {
       descricao: p.descricao,
       dados: JSON.parse(p.dados_json || "{}"),
       temLocacao: !!p.locacao_json,
+      temMinuta: !!p.minuta_json,
+      lembreteClienteDias: p.lembrete_cliente_dias || 0,
+      ultimaCobrancaEm: p.ultima_cobranca_em,
+      pendentesCliente: docsPendentesCliente(p.id).map((x: any) => x.nome),
       precisaVinculoImovel: docs.some((x) => x.codigo === "vinculo_imovel"),
       empresa: emp,
       etapas: etapas.map((e) => ({
@@ -463,7 +495,7 @@ export function registerParalegal(app: express.Express, d: Deps) {
       documentos: docs.map((x) => ({
         id: x.id, etapaId: x.etapa_id, codigo: x.codigo, nome: x.nome, quem: x.quem, dica: x.dica, obrigatorio: !!x.obrigatorio,
         status: x.status, observacao: x.observacao, arquivoNome: x.arquivo_nome, arquivoTamanho: x.arquivo_tamanho,
-        atualizadoEm: x.atualizado_em, atualizadoPor: nomeUsuario(x.atualizado_por),
+        atualizadoEm: x.atualizado_em, atualizadoPor: nomeUsuario(x.atualizado_por), peloCliente: !!x.enviado_pelo_cliente,
       })),
       tarefas: tarefas.map((t) => ({ id: t.id, etapaId: t.etapa_id, texto: t.texto, feito: !!t.feito, feitoEm: t.feito_em, feitoPor: nomeUsuario(t.feito_por) })),
       eventos: eventos.map((e) => ({ id: e.id, tipo: e.tipo, texto: e.texto, quem: nomeUsuario(e.user_id) || "Sistema", em: e.criado_em })),
@@ -479,6 +511,7 @@ export function registerParalegal(app: express.Express, d: Deps) {
       if (!usuarioDoEscritorio(user.escritorioId, b.responsavelId)) return res.status(400).json({ error: "Responsável inválido." });
       sqlite.prepare(`UPDATE paralegal_processos SET responsavel_id = ? WHERE id = ?`).run(Number(b.responsavelId), p.id);
       evento(p.id, "responsavel", `Responsável do processo: ${nomeUsuario(p.responsavel_id)} → ${nomeUsuario(Number(b.responsavelId))}.`, user.id);
+      notificar(p.escritorio_id, Number(b.responsavelId), user.id, `📋 *Para-Legal* — processo atribuído a você\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\nPrazo final: ${fmtDataBr(p.prazo_final)}\n\n${linkProcesso(p.id)}`);
     }
     if (b.prazoFinal !== undefined) {
       const pz = dataValida(b.prazoFinal);
@@ -488,6 +521,13 @@ export function registerParalegal(app: express.Express, d: Deps) {
       }
     }
     if (b.titulo !== undefined && txt(b.titulo, 200) && txt(b.titulo, 200) !== p.titulo) sqlite.prepare(`UPDATE paralegal_processos SET titulo = ? WHERE id = ?`).run(txt(b.titulo, 200), p.id);
+    if (b.lembreteClienteDias !== undefined) {
+      const n = [0, 2, 3, 5, 7].includes(Number(b.lembreteClienteDias)) ? Number(b.lembreteClienteDias) : 0;
+      if (n !== (p.lembrete_cliente_dias || 0)) {
+        sqlite.prepare(`UPDATE paralegal_processos SET lembrete_cliente_dias = ? WHERE id = ?`).run(n, p.id);
+        evento(p.id, "lembrete", n ? `Lembrete automático ao cliente ligado: a cada ${n} dias, enquanto faltar documento dele.` : "Lembrete automático ao cliente desligado.", user.id);
+      }
+    }
     if (b.descricao !== undefined) sqlite.prepare(`UPDATE paralegal_processos SET descricao = ? WHERE id = ?`).run(txt(b.descricao, 4000) || null, p.id);
     if (b.status === "cancelado" && p.status === "andamento") {
       const motivo = txt(b.motivo, 500);
@@ -520,6 +560,7 @@ export function registerParalegal(app: express.Express, d: Deps) {
       if (novo && !usuarioDoEscritorio(user.escritorioId, novo)) return res.status(400).json({ error: "Responsável inválido." });
       sqlite.prepare(`UPDATE paralegal_etapas SET responsavel_id = ? WHERE id = ?`).run(novo, r.e.id);
       evento(r.p.id, "responsavel", `Etapa "${r.e.nome}" atribuída a ${nomeUsuario(novo || r.p.responsavel_id)}.`, user.id);
+      if (novo) notificar(r.p.escritorio_id, novo, user.id, `📋 *Para-Legal* — etapa atribuída a você\n\n*${r.p.titulo}*\nEmpresa: ${empresaNome(r.p.empresa_id)}\nEtapa ${r.e.ordem}: ${r.e.nome}${r.e.prazo ? `\nPrazo: ${fmtDataBr(r.e.prazo)}` : ""}\n\n${linkProcesso(r.p.id)}`);
     }
     if (b.prazo !== undefined && dataValida(b.prazo) && b.prazo !== r.e.prazo) {
       sqlite.prepare(`UPDATE paralegal_etapas SET prazo = ? WHERE id = ?`).run(b.prazo, r.e.id);
@@ -818,6 +859,274 @@ export function registerParalegal(app: express.Express, d: Deps) {
     res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(nomeArq)}`);
     res.send(pdf);
   });
+
+  // =============================== FASE 2 ===============================
+  // Documentos que o CLIENTE ainda deve na etapa atual (é o que a cobrança e o portal mostram).
+  function docsPendentesCliente(processoId: number) {
+    return sqlite
+      .prepare(`SELECT d.id, d.nome FROM paralegal_documentos d JOIN paralegal_etapas e ON e.id = d.etapa_id AND e.status = 'andamento'
+                WHERE d.processo_id = ? AND d.quem = 'cliente' AND d.obrigatorio = 1 AND d.status = 'pendente' ORDER BY d.id`)
+      .all(processoId) as any[];
+  }
+  function textoCobranca(p: any) {
+    const docs = docsPendentesCliente(p.id);
+    return `Olá! Aqui é da *${nomeEscritorio(p.escritorio_id)}* 👋\n\nPara dar andamento ao processo *${p.titulo}* da empresa *${empresaNome(p.empresa_id)}*, precisamos dos seguintes documentos:\n${docs.map((x) => `• ${x.nome}`).join("\n")}\n\nVocê pode enviar por aqui mesmo ou pelo portal (menu *Para-Legal*): ${d.appUrl}\n\nObrigado!`;
+  }
+  async function cobrarCliente(p: any, texto: string, userId: number | null, automatico: boolean) {
+    const tel = await d.enviarWhatsCliente(p.escritorio_id, p.empresa_id, texto);
+    sqlite.prepare(`UPDATE paralegal_processos SET ultima_cobranca_em = datetime('now') WHERE id = ?`).run(p.id);
+    evento(p.id, "cobranca", `${automatico ? "Lembrete automático" : "Cobrança"} de documentos enviada ao cliente por WhatsApp (${String(tel).replace(/\d(?=\d{4})/g, "•")}).`, userId);
+  }
+  app.get("/api/paralegal/processos/:id/cobranca", ...ver, (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const contato = sqlite.prepare(`SELECT nome, telefone FROM empresa_contatos WHERE empresa_id = ? AND receber_whatsapp = 1 AND telefone IS NOT NULL AND telefone != '' ORDER BY id LIMIT 1`).get(p.empresa_id) as any;
+    res.json({ texto: textoCobranca(p), pendentes: docsPendentesCliente(p.id).length, contato: contato ? { nome: contato.nome, telefone: String(contato.telefone).replace(/\d(?=\d{4})/g, "•") } : null });
+  });
+  app.post("/api/paralegal/processos/:id/cobranca", ...postar, async (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const texto = txt(req.body?.texto, 3000);
+    if (!texto) return res.status(400).json({ error: "Escreva a mensagem." });
+    try { await cobrarCliente(p, texto, user.id, false); res.json({ ok: true }); }
+    catch (e: any) { res.status(502).json({ error: "Não foi possível enviar: " + e.message }); }
+  });
+  // Mensagem do escritório que o CLIENTE vê no portal (diferente do comentário interno).
+  app.post("/api/paralegal/processos/:id/mensagem-cliente", ...postar, (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const texto = txt(req.body?.texto, 4000);
+    if (!texto) return res.status(400).json({ error: "Escreva a mensagem." });
+    evento(p.id, "mensagem_cliente", texto, user.id);
+    res.json({ ok: true });
+  });
+
+  // ---------------------------- Portal do cliente ----------------------------
+  const EVENTOS_CLIENTE = new Set(["criado", "etapa_iniciada", "etapa_concluida", "concluido", "cancelado", "reaberto", "mensagem_cliente", "cliente", "documento_cliente", "cobranca"]);
+  function clientePode(user: any) {
+    if (user.perfil !== "Cliente" || !d.escritorioTemFuncionalidade(user.escritorioId, "paralegal")) return false;
+    return !!sqlite.prepare(`SELECT 1 FROM cliente_paginas_visiveis WHERE user_id = ? AND pagina = 'minha-paralegal'`).get(user.id);
+  }
+  function processoDoCliente(user: any, id: any) {
+    if (!clientePode(user)) return null;
+    const p = sqlite.prepare(`SELECT * FROM paralegal_processos WHERE id = ? AND escritorio_id = ?`).get(Number(id), user.escritorioId) as any;
+    if (!p || !d.clienteEmpresasDoUsuario(user.id).some((e) => e.id === p.empresa_id)) return null;
+    return p;
+  }
+  app.get("/api/paralegal/minha-empresa/processos", d.requireCliente, (req, res) => {
+    const user = (req as any).user;
+    if (!clientePode(user)) return res.status(403).json({ error: "Página não liberada." });
+    const ids = d.clienteEmpresasDoUsuario(user.id).map((e) => e.id);
+    if (!ids.length) return res.json({ itens: [] });
+    const rows = sqlite.prepare(`SELECT * FROM paralegal_processos WHERE escritorio_id = ? AND empresa_id IN (${ids.map(() => "?").join(",")}) AND status != 'cancelado' ORDER BY (status = 'andamento') DESC, criado_em DESC`).all(user.escritorioId, ...ids) as any[];
+    res.json({
+      itens: rows.map((p) => {
+        const r = resumo(p);
+        return { id: r.id, titulo: r.titulo, modeloNome: r.modeloNome, empresaNome: r.empresaNome, empresaCnpj: r.empresaCnpj, status: r.status, etapaAtual: r.etapaAtual ? { nome: r.etapaAtual.nome, ordem: r.etapaAtual.ordem } : null, totalEtapas: r.totalEtapas, etapasConcluidas: r.etapasConcluidas, pendentesCliente: docsPendentesCliente(p.id).length, criadoEm: r.criadoEm, concluidoEm: r.concluidoEm };
+      }),
+    });
+  });
+  app.get("/api/paralegal/minha-empresa/processos/:id", d.requireCliente, (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoCliente(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const r = resumo(p);
+    const etapas = sqlite.prepare(`SELECT id, ordem, nome, descricao, status, prazo, concluida_em FROM paralegal_etapas WHERE processo_id = ? ORDER BY ordem`).all(p.id) as any[];
+    const docs = sqlite.prepare(`SELECT id, etapa_id, nome, dica, quem, obrigatorio, status, arquivo_nome, atualizado_em, enviado_pelo_cliente FROM paralegal_documentos WHERE processo_id = ? AND (quem = 'cliente' OR status = 'recebido') ORDER BY id`).all(p.id) as any[];
+    const eventos = (sqlite.prepare(`SELECT * FROM paralegal_eventos WHERE processo_id = ? ORDER BY id DESC`).all(p.id) as any[]).filter((e) => EVENTOS_CLIENTE.has(e.tipo));
+    res.json({
+      id: p.id, titulo: p.titulo, modeloNome: r.modeloNome, empresaNome: r.empresaNome, empresaCnpj: r.empresaCnpj, status: p.status, totalEtapas: r.totalEtapas, etapasConcluidas: r.etapasConcluidas,
+      responsavelNome: r.responsavelNome,
+      etapas: etapas.map((e) => ({ id: e.id, ordem: e.ordem, nome: e.nome, descricao: e.descricao, status: e.status, prazo: e.prazo, concluidaEm: e.concluida_em })),
+      documentos: docs.map((x) => ({ id: x.id, etapaId: x.etapa_id, nome: x.nome, dica: x.dica, quem: x.quem, obrigatorio: !!x.obrigatorio, status: x.status, arquivoNome: x.arquivo_nome, atualizadoEm: x.atualizado_em, peloCliente: !!x.enviado_pelo_cliente })),
+      eventos: eventos.map((e) => ({ id: e.id, tipo: e.tipo, texto: e.tipo === "cobranca" ? "O escritório pediu documentos pendentes por WhatsApp." : e.texto, quem: e.tipo === "cliente" || e.tipo === "documento_cliente" ? nomeUsuario(e.user_id) || "Você" : nomeEscritorio(p.escritorio_id), em: e.criado_em })),
+    });
+  });
+  app.post("/api/paralegal/minha-empresa/documentos/:id/arquivo", d.requireCliente, upload.single("arquivo"), (req, res) => {
+    const user = (req as any).user;
+    const x = sqlite.prepare(`SELECT * FROM paralegal_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
+    const p = x ? processoDoCliente(user, x.processo_id) : null;
+    if (!x || !p || x.quem !== "cliente") return res.status(404).json({ error: "Documento não encontrado." });
+    if (p.status !== "andamento") return res.status(400).json({ error: "Este processo já foi encerrado." });
+    if (x.status === "dispensado") return res.status(400).json({ error: "O escritório dispensou este documento." });
+    const f = (req as any).file;
+    if (!f) return res.status(400).json({ error: "Escolha o arquivo." });
+    const nome = d.corrigirNomeArquivo(f.originalname || "documento.pdf");
+    const arq = salvarArquivo(p.id, nome, f.buffer);
+    sqlite.prepare(`UPDATE paralegal_documentos SET status = 'recebido', arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now'), enviado_pelo_cliente = 1 WHERE id = ?`).run(arq, nome, f.size, user.id, x.id);
+    evento(p.id, "documento_cliente", `Cliente enviou: ${x.nome} (${nome}).`, user.id);
+    const etapa = x.etapa_id ? (sqlite.prepare(`SELECT responsavel_id FROM paralegal_etapas WHERE id = ?`).get(x.etapa_id) as any) : null;
+    notificar(p.escritorio_id, etapa?.responsavel_id || p.responsavel_id, null, `📎 *Para-Legal* — o cliente enviou um documento\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\nDocumento: ${x.nome}\n\n${linkProcesso(p.id)}`);
+    res.json({ ok: true });
+  });
+  app.get("/api/paralegal/minha-empresa/documentos/:id/arquivo", d.requireCliente, (req, res) => {
+    const user = (req as any).user;
+    const x = sqlite.prepare(`SELECT * FROM paralegal_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
+    const p = x ? processoDoCliente(user, x.processo_id) : null;
+    if (!x || !p || x.status !== "recebido" || !x.arquivo_path || !fs.existsSync(x.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado." });
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(x.arquivo_nome || "documento")}`);
+    res.sendFile(path.resolve(x.arquivo_path));
+  });
+  app.post("/api/paralegal/minha-empresa/processos/:id/mensagem", d.requireCliente, (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoCliente(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const texto = txt(req.body?.texto, 4000);
+    if (!texto) return res.status(400).json({ error: "Escreva a mensagem." });
+    evento(p.id, "cliente", texto, user.id);
+    notificar(p.escritorio_id, p.responsavel_id, null, `💬 *Para-Legal* — mensagem do cliente\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\n"${texto.slice(0, 300)}"\n\n${linkProcesso(p.id)}`);
+    res.json({ ok: true });
+  });
+
+  // ---------------------------- Minuta da alteração contratual ----------------------------
+  app.get("/api/paralegal/processos/:id/minuta", ...ver, (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const emp = sqlite.prepare(`SELECT nome, cnpj, endereco, cidade, uf, cep, nome_representante_legal, cpf_representante_legal FROM empresas WHERE id = ?`).get(p.empresa_id) as any;
+    const dados = JSON.parse(p.dados_json || "{}");
+    res.json({
+      salvo: p.minuta_json ? JSON.parse(p.minuta_json) : null,
+      modelo: p.modelo,
+      empresa: { nome: emp?.nome, cnpj: emp?.cnpj ? fmtCpfCnpj(emp.cnpj) : "", enderecoAtual: [emp?.endereco, emp?.cidade && `${emp.cidade}/${emp?.uf || ""}`, emp?.cep && `CEP ${emp.cep}`].filter(Boolean).join(", ") },
+      sugestao: {
+        socios: emp?.nome_representante_legal ? [{ nome: emp.nome_representante_legal, cpf: emp.cpf_representante_legal ? fmtCpfCnpj(emp.cpf_representante_legal) : "", administrador: true }] : [],
+        novoEndereco: [dados.logradouro && `${dados.logradouro}${dados.numero ? ", nº " + dados.numero : ", s/nº"}`, dados.complemento, dados.bairro && `bairro ${dados.bairro}`, dados.cidade && `${dados.cidade}/${dados.uf || ""}`, dados.cep && `CEP ${dados.cep}`].filter(Boolean).join(", "),
+        local: dados.cidade ? `${dados.cidade}/${dados.uf}` : emp?.cidade ? `${emp.cidade}/${emp.uf}` : "",
+      },
+    });
+  });
+  app.post("/api/paralegal/processos/:id/minuta", ...postar, async (req, res) => {
+    const user = (req as any).user;
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    const m = req.body || {};
+    const socios = (Array.isArray(m.socios) ? m.socios : []).filter((s: any) => txt(s?.nome));
+    if (!socios.length) return res.status(400).json({ error: "Informe pelo menos um sócio." });
+    for (const s of socios) if (soDigitos(s.cpf).length !== 11) return res.status(400).json({ error: `CPF inválido do sócio ${txt(s.nome)}.` });
+    const modelo = p.modelo;
+    const e = escHtml;
+    const emp = sqlite.prepare(`SELECT nome, cnpj FROM empresas WHERE id = ?`).get(p.empresa_id) as any;
+    const clausulas: string[] = [];
+    const exige = (cond: any, msg: string) => { if (!cond) throw Object.assign(new Error(msg), { status: 400 }); };
+    const valorQuota = Number(m.valorQuota) > 0 ? Number(m.valorQuota) : 1;
+    const comQuotas = socios.filter((s: any) => Number(s.quotas) > 0);
+    const totalQuotas = comQuotas.reduce((a: number, s: any) => a + Math.round(Number(s.quotas)), 0);
+    const tabelaQuotas = () => comQuotas.length ? `<table style="margin:6px 0 10px;"><thead><tr><th style="text-align:left;">Sócio</th><th style="text-align:right;">Quotas</th><th style="text-align:right;">Valor (R$)</th><th style="text-align:right;">%</th></tr></thead><tbody>${comQuotas.map((s: any) => `<tr><td>${e(String(s.nome).toUpperCase())}</td><td style="text-align:right;">${Math.round(Number(s.quotas)).toLocaleString("pt-BR")}</td><td style="text-align:right;">${fmtMoeda(Math.round(Number(s.quotas)) * valorQuota)}</td><td style="text-align:right;">${((Math.round(Number(s.quotas)) / totalQuotas) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 2 })}%</td></tr>`).join("")}<tr><td><b>TOTAL</b></td><td style="text-align:right;"><b>${totalQuotas.toLocaleString("pt-BR")}</b></td><td style="text-align:right;"><b>${fmtMoeda(totalQuotas * valorQuota)}</b></td><td style="text-align:right;"><b>100%</b></td></tr></tbody></table>` : "";
+    try {
+      if (modelo === "transferencia_sede_uf" || modelo === "alteracao_endereco") {
+        exige(txt(m.novoEndereco), "Informe o novo endereço da sede.");
+        clausulas.push(`<p class="clausula-titulo">DA ${modelo === "transferencia_sede_uf" ? "TRANSFERÊNCIA DA SEDE" : "ALTERAÇÃO DO ENDEREÇO DA SEDE"}</p><p>A sociedade, que tinha sua sede em ${e(txt(m.enderecoAtual) || "endereço constante do último ato arquivado")}, passa a ter sua sede${modelo === "transferencia_sede_uf" ? `, por transferência para outra unidade da federação,` : ""} no seguinte endereço: <b>${e(m.novoEndereco)}</b>.</p>${modelo === "transferencia_sede_uf" ? `<p>Parágrafo único. Em razão da transferência, o presente instrumento será arquivado na Junta Comercial de origem e na do Estado de destino, para os fins de direito, ficando o foro da sociedade transferido para a comarca da nova sede.</p>` : ""}`);
+      } else if (modelo === "alteracao_capital") {
+        exige(Number(m.capitalNovo) > 0, "Informe o novo capital social.");
+        const ant = Number(m.capitalAnterior) || 0, novo = Number(m.capitalNovo);
+        exige(!comQuotas.length || Math.abs(totalQuotas * valorQuota - novo) < 0.01, "A soma das quotas dos sócios não bate com o novo capital.");
+        clausulas.push(`<p class="clausula-titulo">DO CAPITAL SOCIAL</p><p>O capital social${ant ? `, que era de R$ ${fmtMoeda(ant)} (${d.valorPorExtenso(ant)}),` : ""} passa a ser de <b>R$ ${fmtMoeda(novo)}</b> (${d.valorPorExtenso(novo)}), ${novo >= ant ? `sendo o aumento integralizado ${e(txt(m.integralizacao) || "neste ato, em moeda corrente do País")}` : `reduzido ${e(txt(m.integralizacao) || "por ser excessivo em relação ao objeto da sociedade (art. 1.082, II, do Código Civil)")}`}, dividido em ${totalQuotas ? totalQuotas.toLocaleString("pt-BR") : "…"} quotas de valor nominal de R$ ${fmtMoeda(valorQuota)} cada, assim distribuídas:</p>${tabelaQuotas()}<p>Parágrafo único. A responsabilidade de cada sócio é restrita ao valor de suas quotas, mas todos respondem solidariamente pela integralização do capital social (art. 1.052 do Código Civil).</p>`);
+      } else if (modelo === "alteracao_atividade") {
+        exige(txt(m.novoObjeto), "Informe o novo objeto social.");
+        clausulas.push(`<p class="clausula-titulo">DO OBJETO SOCIAL</p><p>O objeto social passa a ser: <b>${e(m.novoObjeto)}</b>.</p>${txt(m.cnaes) ? `<p>Parágrafo único. Atividades econômicas (CNAE): ${e(m.cnaes)}.</p>` : ""}`);
+      } else if (modelo === "alteracao_nome") {
+        exige(txt(m.novoNome), "Informe o novo nome empresarial.");
+        clausulas.push(`<p class="clausula-titulo">DO NOME EMPRESARIAL</p><p>A sociedade passa a girar sob o nome empresarial de <b>${e(String(m.novoNome).toUpperCase())}</b>${txt(m.nomeFantasia) ? `, adotando o nome fantasia ${e(m.nomeFantasia)}` : ""}.</p>`);
+      } else if (modelo === "alteracao_socios") {
+        const cessoes = (Array.isArray(m.cessoes) ? m.cessoes : []).filter((c: any) => txt(c?.cedente) && txt(c?.cessionario) && Number(c?.quotas) > 0);
+        exige(cessoes.length, "Informe pelo menos uma cessão de quotas (cedente, cessionário e quantidade).");
+        clausulas.push(`<p class="clausula-titulo">DA CESSÃO E TRANSFERÊNCIA DE QUOTAS</p>${cessoes.map((c: any) => `<p>${e(String(c.cedente).toUpperCase())} cede e transfere ${Math.round(Number(c.quotas)).toLocaleString("pt-BR")} quotas, no valor de R$ ${fmtMoeda(Math.round(Number(c.quotas)) * valorQuota)}, a ${e(String(c.cessionario).toUpperCase())}${Number(c.valor) > 0 ? `, pelo preço de R$ ${fmtMoeda(Number(c.valor))}` : ""}, dando plena, rasa e irrevogável quitação.</p>`).join("")}${txt(m.retirantes) ? `<p>Em consequência, retira-se da sociedade ${e(m.retirantes)}, que declara nada mais ter a reclamar a qualquer título.</p>` : ""}<p>Com as cessões, o capital social fica assim distribuído:</p>${tabelaQuotas()}`);
+      }
+      if (txt(m.clausulaLivre)) clausulas.push(`<p class="clausula-titulo">${e(txt(m.clausulaLivreTitulo) || "DA ALTERAÇÃO")}</p><p>${e(m.clausulaLivre).replace(/\n/g, "<br>")}</p>`);
+      exige(clausulas.length, "Preencha o que está sendo alterado.");
+    } catch (err: any) {
+      return res.status(err.status || 500).json({ error: err.message });
+    }
+    const admins = socios.filter((s: any) => s.administrador);
+    if (txt(m.administracao) || admins.length) clausulas.push(`<p class="clausula-titulo">DA ADMINISTRAÇÃO</p><p>${txt(m.administracao) ? e(m.administracao) : `A administração da sociedade cabe ${admins.length > 1 ? "aos sócios" : "ao(à) sócio(a)"} ${admins.map((s: any) => e(String(s.nome).toUpperCase())).join(", ")}, ${admins.length > 1 ? "isoladamente" : ""} com os poderes e atribuições de administrador(a), autorizado(a) o uso do nome empresarial, vedado no entanto em atividades estranhas ao interesse social.`}</p><p>Parágrafo único. O(s) administrador(es) declara(m), sob as penas da lei, que não está(ão) impedido(s) de exercer a administração da sociedade por lei especial, ou em virtude de condenação criminal, ou por se encontrar(em) sob os efeitos dela, a pena que vede, ainda que temporariamente, o acesso a cargos públicos, ou por crime falimentar, de prevaricação, peita ou suborno, concussão, peculato, ou contra a economia popular, contra o sistema financeiro nacional, contra normas de defesa da concorrência, contra as relações de consumo, fé pública ou a propriedade (art. 1.011, § 1º, do Código Civil).</p>`);
+    clausulas.push(`<p class="clausula-titulo">DA RATIFICAÇÃO</p><p>Permanecem em vigor as demais cláusulas do contrato social que não colidirem com as disposições do presente instrumento.</p>`);
+    const qualif = (s: any) => [`<b>${e(String(s.nome).toUpperCase())}</b>`, txt(s.nacionalidade) || "brasileiro(a)", txt(s.estadoCivil) && e(s.estadoCivil) + (txt(s.regime) ? `, sob o regime de ${e(s.regime)}` : ""), txt(s.nascimento) && `nascido(a) em ${e(s.nascimento)}`, txt(s.profissao) && e(s.profissao), txt(s.rg) && `portador(a) do documento de identidade nº ${e(s.rg)}`, `inscrito(a) no CPF sob o nº ${fmtCpfCnpj(s.cpf)}`, txt(s.endereco) && `residente e domiciliado(a) em ${e(s.endereco)}`].filter(Boolean).join(", ");
+    const local = txt(m.local) || "";
+    const dataAss = dataValida(m.data) || hojeBrt();
+    const html = `
+      <h1>${txt(m.numeroAlteracao) ? `${e(m.numeroAlteracao)}ª ` : ""}ALTERAÇÃO CONTRATUAL DA SOCIEDADE<br>${e(String(emp.nome).toUpperCase())}<br><span style="font-size:12.5px; font-weight:normal;">CNPJ ${fmtCpfCnpj(emp.cnpj)}${txt(m.nire) ? ` — NIRE ${e(m.nire)}` : ""}</span></h1>
+      <p>${socios.map(qualif).join("; ")}, únicos sócios da sociedade empresária limitada <b>${e(String(emp.nome).toUpperCase())}</b>, inscrita no CNPJ sob o nº ${fmtCpfCnpj(emp.cnpj)}${txt(m.nire) ? `, com contrato social arquivado na Junta Comercial sob o NIRE ${e(m.nire)}` : ""}${txt(m.enderecoAtual) ? `, com sede em ${e(m.enderecoAtual)}` : ""}, resolvem, de comum acordo, alterar o contrato social nos termos das cláusulas seguintes:</p>
+      ${clausulas.map((c, i) => c.replace('<p class="clausula-titulo">', `<p class="clausula-titulo">CLÁUSULA ${i + 1}ª — `)).join("")}
+      <p>E, por estarem assim justos e contratados, os sócios assinam o presente instrumento${txt(m.assinatura) === "fisica" ? " em via única" : " eletronicamente"}, para que produza seus efeitos legais.</p>
+      <p style="text-align:right; margin-top:18px;">${e(local)}${local ? ", " : ""}${dataExtenso(dataAss)}.</p>
+      ${socios.map((s: any) => `<div style="margin-top:42px; page-break-inside:avoid;"><div style="border-top:1px solid #333; width:70%; margin:0 auto;"></div><p style="text-align:center; margin:2px 0;"><b>${e(String(s.nome).toUpperCase())}</b><br>Sócio(a)${s.administrador ? " administrador(a)" : ""} — CPF ${fmtCpfCnpj(s.cpf)}</p></div>`).join("")}`;
+    let pdf: Buffer;
+    try { pdf = await d.gerarPdfDeHtml(html, `Alteração Contratual - ${emp.nome}`); }
+    catch (err: any) { return res.status(500).json({ error: "Não consegui gerar o PDF: " + err.message }); }
+    sqlite.prepare(`UPDATE paralegal_processos SET minuta_json = ? WHERE id = ?`).run(JSON.stringify(m), p.id);
+    const nomeArq = `Minuta Alteração Contratual - ${String(emp.nome).replace(/[\\/:*?"<>|]+/g, " ").slice(0, 80)}.pdf`;
+    const arq = salvarArquivo(p.id, nomeArq, pdf);
+    const etapaAto = sqlite.prepare(`SELECT d.etapa_id FROM paralegal_documentos d WHERE d.processo_id = ? AND d.codigo = 'ato_assinado' LIMIT 1`).get(p.id) as any;
+    const minuta = sqlite.prepare(`SELECT id FROM paralegal_documentos WHERE processo_id = ? AND codigo = 'minuta_alteracao'`).get(p.id) as any;
+    if (minuta) sqlite.prepare(`UPDATE paralegal_documentos SET status = 'recebido', arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(arq, nomeArq, pdf.length, user.id, minuta.id);
+    else sqlite.prepare(`INSERT INTO paralegal_documentos (processo_id, etapa_id, codigo, nome, quem, dica, obrigatorio, status, arquivo_path, arquivo_nome, arquivo_tamanho, atualizado_por, atualizado_em) VALUES (?, ?, 'minuta_alteracao', 'Minuta da alteração contratual (gerada)', 'escritorio', 'Confira com o cliente; depois de assinada, anexe em "Contrato social / alteração contratual assinado".', 0, 'recebido', ?, ?, ?, ?, datetime('now'))`).run(p.id, etapaAto?.etapa_id || null, arq, nomeArq, pdf.length, user.id);
+    evento(p.id, "contrato", `Minuta da alteração contratual gerada (${socios.length} sócio(s)).`, user.id);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(nomeArq)}`);
+    res.send(pdf);
+  });
+
+  // ---------------------------- Rotina: atrasos e lembretes ----------------------------
+  let rotinaRodando = false;
+  async function rotinaParalegal() {
+    if (rotinaRodando) return;
+    const agora = new Date(Date.now() - 3 * 3600_000);
+    const hora = agora.getUTCHours(), dia = agora.getUTCDay();
+    if (dia === 0 || dia === 6 || hora < 8 || hora >= 18) return; // só em horário comercial
+    rotinaRodando = true;
+    try {
+      const hoje = hojeBrt();
+      // 1) Etapa atrasada: avisa o responsável uma vez por dia.
+      const atrasadas = sqlite.prepare(`SELECT e.*, p.escritorio_id, p.responsavel_id AS resp_proc, p.titulo, p.empresa_id FROM paralegal_etapas e JOIN paralegal_processos p ON p.id = e.processo_id
+        WHERE p.status = 'andamento' AND e.status = 'andamento' AND e.prazo IS NOT NULL AND e.prazo < ? AND (e.alerta_atraso_em IS NULL OR e.alerta_atraso_em < ?)`).all(hoje, hoje) as any[];
+      for (const e of atrasadas) {
+        if (!d.escritorioTemFuncionalidade(e.escritorio_id, "paralegal")) continue;
+        sqlite.prepare(`UPDATE paralegal_etapas SET alerta_atraso_em = ? WHERE id = ?`).run(hoje, e.id);
+        notificar(e.escritorio_id, e.responsavel_id || e.resp_proc, null, `🔴 *Para-Legal* — etapa atrasada\n\n*${e.titulo}*\nEmpresa: ${empresaNome(e.empresa_id)}\nEtapa ${e.ordem}: ${e.nome}\nPrazo era ${fmtDataBr(e.prazo)}\n\n${linkProcesso(e.processo_id)}`);
+      }
+      // 2) Lembrete automático ao cliente (só nos processos em que o escritório ligou).
+      const procs = sqlite.prepare(`SELECT * FROM paralegal_processos WHERE status = 'andamento' AND lembrete_cliente_dias > 0`).all() as any[];
+      for (const p of procs) {
+        if (!d.escritorioTemFuncionalidade(p.escritorio_id, "paralegal") || !docsPendentesCliente(p.id).length) continue;
+        const ultima = String(p.ultima_cobranca_em || p.criado_em).slice(0, 10);
+        if (somaDias(ultima, p.lembrete_cliente_dias) > hoje) continue;
+        try { await cobrarCliente(p, textoCobranca(p), null, true); }
+        catch (err: any) {
+          sqlite.prepare(`UPDATE paralegal_processos SET ultima_cobranca_em = datetime('now') WHERE id = ?`).run(p.id); // não insiste a cada meia hora
+          evento(p.id, "cobranca_erro", `Lembrete automático ao cliente não saiu: ${err.message}`, null);
+        }
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    } catch (e: any) {
+      console.error("[paralegal] rotina:", e.message);
+    } finally {
+      rotinaRodando = false;
+    }
+  }
+  if (!process.env.PARALEGAL_SEM_ROTINA) {
+    setInterval(() => { rotinaParalegal().catch(() => {}); }, 30 * 60_000);
+    setTimeout(() => { rotinaParalegal().catch(() => {}); }, 90_000);
+  }
+  app.post("/api/paralegal/rotina/rodar", d.blockCliente, (req, res, next) => ((req as any).user?.perfil === "SuperAdmin" ? next() : res.status(403).json({ error: "Só SuperAdmin." })), async (_req, res) => {
+    await rotinaParalegal(); res.json({ ok: true });
+  });
+
+  // ---------------------------- Card do Início ----------------------------
+  function cardItens(user: any) {
+    if (!d.escritorioTemFuncionalidade(user.escritorioId, "paralegal")) return [];
+    const rows = sqlite.prepare(`SELECT * FROM paralegal_processos WHERE escritorio_id = ? AND status = 'andamento'`).all(user.escritorioId) as any[];
+    return rows
+      .filter((p) => d.podeAcessarEmpresa(user, p.empresa_id))
+      .map(resumo)
+      .filter((r) => r.farol === "vermelho" || r.farol === "amarelo")
+      .sort((a, b) => (a.farol === b.farol ? 0 : a.farol === "vermelho" ? -1 : 1))
+      .map((r) => ({ id: r.id, empresaId: r.empresaId, empresaNome: r.empresaNome, titulo: r.titulo, etapa: r.etapaAtual ? `${r.etapaAtual.ordem}/${r.totalEtapas} · ${r.etapaAtual.nome}` : "", responsavel: r.etapaAtual?.responsavelNome || r.responsavelNome, farol: r.farol, motivo: r.farolMotivo, prazo: r.etapaAtual?.prazo || r.prazoFinal }));
+  }
+  return { cardItens };
 }
 
 export const PARALEGAL_STATUS = STATUS_PROC;

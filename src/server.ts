@@ -5751,7 +5751,7 @@ app.put("/api/users/:id/config-abas", requireAdmin, (req, res) => {
 // PAGINAS_CLIENTE_TODAS, mas como não estava nesta allowlist o filter() do PUT abaixo descartava a
 // marcação silenciosamente — salvava, mas nunca gravava nada, e reabrir o modal mostrava desmarcado de
 // novo (porque de fato nunca tinha sido persistido).
-const PAGINAS_CLIENTE_VALIDAS = ["minha-nfse", "minha-clientes", "meus-documentos", "solicitar-documentos", "documentos-recebidos", "minha-financeiro", "minha-assinatura", "notas-entrada", "minha-reforma", "minha-webdfe", "minha-conciliacao", "minha-empresa-config"];
+const PAGINAS_CLIENTE_VALIDAS = ["minha-paralegal", "minha-nfse", "minha-clientes", "meus-documentos", "solicitar-documentos", "documentos-recebidos", "minha-financeiro", "minha-assinatura", "notas-entrada", "minha-reforma", "minha-webdfe", "minha-conciliacao", "minha-empresa-config"];
 app.get("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT pagina FROM cliente_paginas_visiveis WHERE user_id = ?`).all(Number(req.params.id)) as any[];
@@ -19349,7 +19349,7 @@ registerIrpfRural(app, {
 });
 // Módulo "Para-Legal": processos societários (abertura/alterações) com etapas, documentos, farol,
 // linha do tempo e gerador de contrato de locação. Opt-in: só aparece com a funcionalidade liberada.
-registerParalegal(app, {
+const paralegal = registerParalegal(app, {
   sqlite,
   blockCliente,
   requirePermissao,
@@ -19359,6 +19359,28 @@ registerParalegal(app, {
   corrigirNomeArquivo,
   gerarPdfDeHtml: (html, titulo) => contratos.gerarPdfDeHtml(html, titulo),
   valorPorExtenso: contratos.valorPorExtenso,
+  requireCliente,
+  escritorioTemFuncionalidade: (escId, mod) => escritorioTemFuncionalidade(escId, mod),
+  clienteEmpresasDoUsuario,
+  appUrl: (process.env.APP_PUBLIC_URL || "https://simplescontabeis.com.br").trim().replace(/\/+$/, ""),
+  // Texto livre pelo WhatsApp do atendimento (deskcomm), no contexto do escritório do processo.
+  enviarWhatsCliente: async (escritorioId, empresaId, texto) => {
+    const contato = sqlite.prepare(`SELECT nome, telefone FROM empresa_contatos WHERE empresa_id = ? AND receber_whatsapp = 1 AND telefone IS NOT NULL AND telefone != '' ORDER BY id LIMIT 1`).get(empresaId) as any;
+    if (!contato) throw new Error("a empresa não tem contato com WhatsApp marcado para receber mensagens (Empresas › Contatos).");
+    const ctx = deskcommContextoDoEscritorio(escritorioId);
+    if (!ctx || !ctx.admin || !ctx.orgId) throw new Error("WhatsApp do atendimento não configurado para este escritório.");
+    const nome = (sqlite.prepare(`SELECT nome FROM empresas WHERE id = ?`).get(empresaId) as any)?.nome || contato.nome || "Cliente";
+    await deskcommAls.run(ctx, () => deskcommRoboEnviarTexto(contato.telefone, nome, texto));
+    return String(contato.telefone);
+  },
+  enviarWhatsUsuario: async (escritorioId, userId, texto) => {
+    const u = sqlite.prepare(`SELECT nome, telefone FROM app_users WHERE id = ? AND escritorio_id = ? AND ativo = 1`).get(userId, escritorioId) as any;
+    if (!u || !String(u.telefone || "").replace(/\D/g, "")) throw new Error("usuário sem telefone cadastrado");
+    const ctx = deskcommContextoDoEscritorio(escritorioId);
+    if (!ctx || !ctx.admin || !ctx.orgId) throw new Error("WhatsApp do atendimento não configurado");
+    await deskcommAls.run(ctx, () => deskcommRoboEnviarTexto(u.telefone, u.nome, texto));
+    return String(u.telefone);
+  },
 });
 // Módulo E-mail (webmail): reaproveita o e-mail + senha de app de Configurações › E-mail corporativo.
 registerWebmail(app, {
@@ -31887,7 +31909,7 @@ app.get("/api/financeiro/resumo", blockCliente, requirePermissao("financeiro", "
 // função abaixo devolve a lista (o card mostra só items.length); todas já filtram pelas empresas
 // que o usuário logado pode ver (empresasVisiveis), pro caso de um Colaborador restrito abrir o
 // Painel.
-const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "cnd_fgts", "cnd_federal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato", "sefa_procedimentos"];
+const CARD_TIPOS: string[] = ["certificados_vencer", "das_atraso", "situacao_fiscal", "caixapostal_nao_lida", "checklist_atraso", "solicitacoes_pendentes", "envio_atraso", "solicitacao_atraso", "licencas_vencer", "pesquisa_pagamento", "efd_omisso", "cnd_estadual", "cnd_municipal", "cnd_fgts", "cnd_federal", "dctfweb_nao_entregue", "folha_nao_fechada", "das_nao_pago", "pgfn_divida_ativa", "maed_sief", "sefa_debitos", "sefa_extrato", "sefa_procedimentos", "paralegal_atencao"];
 
 // Cards "DCTF-Web Não Entregue" e "Fechamento da Folha": usam a MESMA validação do quadro DP/RH ›
 // Obrigações do Mês (transmitida = DCTFWeb Ativa no e-CAC; Folha = Ativa com origem eSocial; marcação
@@ -32786,6 +32808,7 @@ async function calcularCardComputado(tipo: string, user: any, parametro?: string
   if (tipo === "pesquisa_pagamento") return cardPesquisaPagamento(user);
   if (tipo === "checklist_atraso") return cardChecklistAtraso(user);
   if (tipo === "solicitacoes_pendentes") return cardSolicitacoesPendentes(user);
+  if (tipo === "paralegal_atencao") return paralegal.cardItens(user);
   if (tipo === "envio_atraso") {
     const templateIds = parseParametroIds(parametro);
     if (!templateIds.length) return [];
