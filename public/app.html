@@ -2737,6 +2737,7 @@ async function render(){
   const meuSeq = ++RENDER_SEQ;
   const m = main();
   m.innerHTML = '<div class="empty-state">Carregando…</div>';
+  try{ guiaAtualizarBotao(); }catch(e){}
   // Sai da tela do CRM sem passar pelo botão "Voltar" nenhum (ela é uma página normal, não um
   // painel flutuante como o chat) — para o polling dela aqui, senão continuaria rodando em segundo
   // plano depois de navegar pra outro lugar.
@@ -2792,6 +2793,351 @@ async function render(){
     if(meuSeq !== RENDER_SEQ) return; // usuário já navegou pra outra tela — essa resposta chegou atrasada, não sobrescreve
     m.innerHTML = `<div class="empty-state">Não foi possível carregar esta página.<br><span style="color:var(--debit)">${esc(e.message)}</span></div>`;
   }
+}
+
+// ===================== "Como utilizar o módulo" (guia de cada tela) =====================
+// Um balão fixo no canto da tela abre um guia passo a passo do módulo aberto (balões clicáveis),
+// com a opção de exportar o guia em PDF (impressão do navegador) pra pessoa imprimir. O conteúdo
+// fica em GUIAS, por id de página do NAV; página sem guia não mostra o balão.
+const GUIAS = {
+  dashboard: { resumo:'O Início reúne os indicadores do escritório em cards: certidões, DAS, obrigações, solicitações e o que mais você escolher acompanhar.', passos:[
+    { t:'Leia os cards', d:'Cada card mostra um número (ex.: certificados vencendo, DAS em atraso). A cor indica a urgência.' },
+    { t:'Abra o detalhe', d:'Clique no card para ver a lista das empresas que estão naquele número. Em muitas listas, clicar na linha leva direto à tela de resolver.' },
+    { t:'Monte o seu painel', d:'Administradores podem incluir, editar, reordenar e excluir cards (botão de novo card). Escolha o tipo pronto e o sistema calcula sozinho.' },
+    { t:'Use as abas do topo', d:'Além dos cards, as abas do Início trazem atalhos para pendências do dia, WhatsApp e obrigações.' },
+  ], dicas:['Card de valor digitado não tem detalhe — só os cards de tipo automático abrem lista.', 'Os números se atualizam sempre que você volta para o Início.'] },
+  legislativo: { resumo:'Atos e notícias oficiais (federais e do Pará) cruzados com a sua carteira de clientes, com relatório diário às 07h.', passos:[
+    { t:'Veja os destaques do dia', d:'A tela lista os atos publicados, com o resumo do que muda e a urgência.' },
+    { t:'Confira quem é afetado', d:'Cada ato mostra as empresas da sua carteira que se encaixam (por CNAE, regime ou UF).' },
+    { t:'Filtre e busque', d:'Use a busca e os filtros para achar um tema, órgão ou período.' },
+    { t:'Compartilhe com a equipe', d:'Use o relatório diário para distribuir as tarefas entre os setores.' },
+  ], dicas:['Os atos marcados como urgentes também aparecem no alerta do menu.'] },
+  empresas: { resumo:'Cadastro dos clientes do escritório: dados, regime, contatos, certificados, licenças, checklist e tudo que os outros módulos usam.', passos:[
+    { t:'Busque a empresa', d:'Digite nome, CNPJ/CPF ou qualquer dado no campo Buscar. A busca ignora acentos e maiúsculas.' },
+    { t:'Cadastre uma nova', d:'Clique em Nova empresa, informe o CNPJ — os dados públicos são preenchidos — e complete regime, responsável e contatos.' },
+    { t:'Abra a ficha', d:'Clique na empresa para ver as abas: dados, contatos (marque quem recebe WhatsApp/e-mail), certificado, licenças, documentos e configurações.' },
+    { t:'Salve ou cancele', d:'O botão Salvar só habilita quando algo mudou. Cancelar volta ao que estava salvo.' },
+    { t:'Valide em massa no Checklist', d:'A aba Checklist mostra quais empresas estão com campo importante faltando, para corrigir de uma vez.' },
+  ], dicas:['Matriz e Filial aparecem ao lado do nome, pela ordem do CNPJ.', 'Os contatos com WhatsApp marcado são os usados nos envios automáticos.'] },
+  'licencas-bulk': { resumo:'Carregue de uma vez vários PDFs de um tipo de licença; o sistema lê o CNPJ/CPF dentro de cada arquivo e anexa na empresa certa.', passos:[
+    { t:'Escolha o tipo de licença', d:'Selecione qual licença está carregando (alvará, bombeiros, sanitária etc.).' },
+    { t:'Selecione os PDFs', d:'Arraste ou escolha todos os arquivos daquele tipo de uma vez.' },
+    { t:'Confira o resultado', d:'A tela mostra, arquivo por arquivo, a empresa encontrada e a validade lida. Os que não acharem empresa ficam destacados.' },
+    { t:'Acompanhe as validades', d:'As licenças ficam na aba Licenças de cada empresa e entram no card de licenças a vencer.' },
+  ], dicas:['PDF digitalizado sem texto pode não ter o CNPJ lido — anexe esse manualmente na empresa.'] },
+  solicitacoes: { resumo:'Configure o que cada cliente precisa anexar todo mês (extratos, notas, folha) e acompanhe quem já enviou.', passos:[
+    { t:'Defina os documentos', d:'Para cada empresa, marque quais documentos ela deve enviar e a periodicidade.' },
+    { t:'Acompanhe o envio', d:'A grade mostra por competência o que chegou e o que falta.' },
+    { t:'Cobre quem está atrasado', d:'Use os lembretes para avisar o cliente pelos canais cadastrados.' },
+    { t:'Baixe os arquivos', d:'Clique no item recebido para abrir ou baixar o arquivo enviado pelo cliente.' },
+  ], dicas:['O cliente envia pela tela "Documentos a serem enviados" do acesso dele.'] },
+  envio: { resumo:'Guias e documentos que o escritório envia aos clientes (DARF, FGTS, DAS, retenções…), com leitura automática do PDF e registro de entrega.', passos:[
+    { t:'Carregue os PDFs', d:'Arraste as guias. O sistema lê o CNPJ, o tipo do documento, o vencimento e o valor.' },
+    { t:'Revise os rascunhos', d:'Documentos que precisam de conferência ficam como pendentes de revisão — ajuste empresa ou tipo, se preciso.' },
+    { t:'Envie', d:'Confirme o envio: o cliente recebe pelos canais cadastrados e o documento aparece em "Documentos Recebidos" do acesso dele.' },
+    { t:'Acompanhe a leitura', d:'A grade mostra o que foi enviado, entregue e lido por empresa e competência.' },
+  ], dicas:['A classificação usa o título do documento; se errar, corrija antes de enviar.'] },
+  nfse: { resumo:'Emissão de NFS-e pelo Sistema Nacional (ADN), em produção real — toda nota emitida tem validade fiscal.', passos:[
+    { t:'Escolha a empresa emissora', d:'Selecione a empresa; ela precisa ter certificado digital e os dados fiscais completos.' },
+    { t:'Preencha a nota', d:'Tomador (busca pelo CNPJ/CPF), serviço, valor, retenções e competência.' },
+    { t:'Confira e emita', d:'Revise o resumo e emita. A nota volta com número e chave do Sistema Nacional.' },
+    { t:'Envie e acompanhe', d:'Baixe o PDF/XML ou envie ao tomador. Notas emitidas ficam na lista, por competência.' },
+    { t:'Cancele se preciso', d:'Use a opção de cancelamento dentro do prazo, informando o motivo.' },
+  ], dicas:['As notas são organizadas pela competência, não pela data de emissão.'] },
+  'nfe-busca': { resumo:'Busca automática de NF-e, NFC-e e NFS-e na Sefaz e no Sistema Nacional usando o certificado de cada cliente.', passos:[
+    { t:'Confira os certificados', d:'A busca só funciona para empresas com certificado digital válido cadastrado.' },
+    { t:'Acompanhe as notas encontradas', d:'A lista mostra as notas por empresa, com emitente, valor, CFOP e situação.' },
+    { t:'Filtre e exporte', d:'Filtre por empresa, período ou tipo e baixe os XMLs em lote.' },
+    { t:'Exportação automática', d:'Se configurado, os XMLs também vão para a pasta/Google Drive do escritório.' },
+  ], dicas:['Notas são associadas à empresa pelo CPF/CNPJ do destinatário ou emitente.'] },
+  'reforma-tributaria': { resumo:'Auditoria do IBS/CBS nas notas de entrada e diagnóstico do melhor regime tributário pós-reforma.', passos:[
+    { t:'Escolha a empresa e o período', d:'O sistema usa os XMLs já capturados da empresa.' },
+    { t:'Veja a auditoria nota a nota', d:'Cada nota mostra o IBS/CBS destacado comparado com o esperado pelas tabelas oficiais.' },
+    { t:'Leia o diagnóstico', d:'O quadro compara regimes e mostra o impacto estimado.' },
+    { t:'Gere o PDF para o cliente', d:'Exporte o relatório pronto para apresentar.' },
+  ], dicas:['As tabelas oficiais são atualizadas automaticamente.'] },
+  'open-finance': { resumo:'O cliente autoriza o acesso bancário, o sistema puxa o extrato, concilia (aprendendo com você) e exporta para o Domínio.', passos:[
+    { t:'Peça a autorização', d:'Envie o convite ao cliente; ele conecta a conta pelo Open Finance (somente leitura).' },
+    { t:'Puxe o extrato', d:'Com a conta conectada, os lançamentos chegam automaticamente.' },
+    { t:'Concilie', d:'Classifique os lançamentos; o sistema aprende e sugere nas próximas vezes.' },
+    { t:'Exporte', d:'Gere o arquivo (OFX/layout) para importar na contabilidade.' },
+  ], dicas:['O cliente pode revogar o acesso quando quiser.'] },
+  paralegal: { resumo:'Abertura e alterações contratuais das empresas: roteiro por etapas, documentos, responsáveis, prazos e farol.', passos:[
+    { t:'Abra uma solicitação', d:'Clique em Nova solicitação, escolha a empresa e o tipo (abertura, transferência de sede, alteração de sócios, capital…). O roteiro de etapas e documentos é montado sozinho.' },
+    { t:'Defina responsável e prazos', d:'Escolha o colaborador responsável do processo e de cada etapa. Ele recebe aviso no WhatsApp.' },
+    { t:'Junte os documentos', d:'Em cada etapa, anexe os documentos ou dispense (com motivo). "O que falta para avançar" mostra exatamente o que está pendente.' },
+    { t:'Cobre o cliente', d:'Use "Cobrar por WhatsApp" ou ligue o lembrete automático. O cliente pode enviar os documentos pelo portal dele.' },
+    { t:'Gere contrato e minuta', d:'Gere o contrato de locação do novo endereço e a minuta da alteração contratual em PDF, já anexados ao processo.' },
+    { t:'Conclua as etapas', d:'Ao concluir uma etapa, a próxima começa. O farol (vermelho, amarelo, verde) mostra o que está atrasado.' },
+  ], dicas:['Marque "Mensagem para o cliente" no comentário para ele ver no portal.', 'O card "Para-Legal — atrasados e atenção" pode ir para o Início.'] },
+  'irpf-rural': { resumo:'Livro caixa da atividade rural: jogue os documentos do produtor, o sistema lê, separa por mês e monta os lançamentos.', passos:[
+    { t:'Escolha o produtor e o ano', d:'Selecione o cadastro do produtor rural.' },
+    { t:'Carregue os documentos', d:'Notas de venda e compra, GTA, guias, recibos, extratos — em lote.' },
+    { t:'Revise a prévia', d:'Confira os lançamentos sugeridos por mês e ajuste a classificação.' },
+    { t:'Gere o demonstrativo', d:'No fim do ano, emita o demonstrativo da atividade rural para a declaração.' },
+  ], dicas:['Documentos ilegíveis ficam marcados para revisão manual.'] },
+  integracontador: { resumo:'Busca automática de DAS, Declaração do Simples e Situação Fiscal na Receita, com o certificado do escritório (serviço pago por consulta).', passos:[
+    { t:'Confira a procuração', d:'As empresas precisam ter procuração eletrônica para o escritório.' },
+    { t:'Veja as consultas', d:'A tela mostra DAS, declarações e situação fiscal de cada empresa.' },
+    { t:'Baixe e envie as guias', d:'Os DAS gerados podem ir direto para o Envio de Documentos.' },
+    { t:'Controle o custo', d:'Cada consulta é cobrada; evite repetir buscas manuais sem necessidade.' },
+  ], dicas:['A busca automática já evita consultas repetidas.'] },
+  webdfe: { resumo:'Emissor NF-e (WebDFe) dentro do sistema: escolha o acesso e entre com a senha mostrada.', passos:[
+    { t:'Escolha o acesso', d:'Master (todas as empresas) ou o login de uma empresa específica.' },
+    { t:'Copie a senha', d:'Use o botão de copiar ao lado do usuário.' },
+    { t:'Entre no emissor', d:'Cole a senha na tela do emissor logo abaixo.' },
+  ] },
+  'minha-webdfe': { resumo:'Emissão de NF-e via WebDFe: confira seu usuário e senha e entre no emissor.', passos:[
+    { t:'Copie usuário e senha', d:'Os dados ficam no topo da tela.' },
+    { t:'Entre no emissor', d:'Cole na tela do emissor logo abaixo e emita normalmente.' },
+  ] },
+  'meus-documentos': { resumo:'Envie aqui os arquivos que o seu escritório de contabilidade pediu.', passos:[
+    { t:'Veja o que falta', d:'A lista mostra cada documento pedido por mês, com o status.' },
+    { t:'Envie o arquivo', d:'Clique em enviar no item e escolha o arquivo (PDF, imagem, planilha).' },
+    { t:'Confira', d:'O item muda para enviado e o escritório é avisado.' },
+  ] },
+  'solicitar-documentos': { resumo:'Peça documentos que o escritório disponibiliza sob demanda (declarações, certidões, relatórios).', passos:[
+    { t:'Escolha o documento', d:'Selecione na lista o que você precisa.' },
+    { t:'Faça o pedido', d:'Inclua observações se precisar.' },
+    { t:'Acompanhe', d:'Quando o escritório responder, o documento aparece em Documentos Recebidos.' },
+  ] },
+  'documentos-recebidos': { resumo:'Guias e documentos enviados pelo seu escritório (DAS, DARF, FGTS, folha…).', passos:[
+    { t:'Encontre o documento', d:'Busque por nome, tipo ou data.' },
+    { t:'Abra ou baixe', d:'Clique para visualizar ou baixar o PDF.' },
+    { t:'Fique atento ao vencimento', d:'Guias mostram o vencimento e o valor.' },
+  ] },
+  'notas-entrada': { resumo:'Notas fiscais da sua empresa capturadas automaticamente pelo escritório.', passos:[
+    { t:'Escolha o período', d:'Filtre por competência ou intervalo de datas.' },
+    { t:'Veja entradas e saídas', d:'Cada nota mostra emitente/destinatário, valor e situação.' },
+    { t:'Baixe XML/PDF', d:'Baixe as notas individualmente ou em lote.' },
+  ] },
+  'minha-reforma': { resumo:'Auditoria do IBS/CBS nas suas notas de entrada e diagnóstico do melhor regime pós-reforma.', passos:[
+    { t:'Escolha o período', d:'O sistema usa as suas notas já capturadas.' },
+    { t:'Veja a auditoria', d:'Confira o imposto destacado em cada nota.' },
+    { t:'Leia o diagnóstico', d:'Compare os regimes e baixe o relatório em PDF.' },
+  ] },
+  'minha-conciliacao': { resumo:'Conecte sua conta bancária pelo Open Finance para o escritório conciliar automaticamente (somente leitura).', passos:[
+    { t:'Conecte a conta', d:'Clique em conectar e autorize no app do seu banco.' },
+    { t:'Pronto', d:'O escritório passa a receber o extrato automaticamente.' },
+    { t:'Revogue quando quiser', d:'Use a opção de revogar para encerrar o acesso.' },
+  ] },
+  'minha-paralegal': { resumo:'Acompanhe os processos da sua empresa (abertura e alterações) e envie os documentos pedidos.', passos:[
+    { t:'Abra o processo', d:'Clique no processo para ver as etapas e em que ponto ele está.' },
+    { t:'Envie os documentos', d:'Em "Documentos que precisamos de você", clique em Enviar arquivo em cada item pendente.' },
+    { t:'Converse com o escritório', d:'Escreva na caixa de mensagens; o responsável é avisado.' },
+  ] },
+  'minha-nfse': { resumo:'Emissão de NFS-e pelo Sistema Nacional — toda nota emitida aqui tem validade fiscal.', passos:[
+    { t:'Complete o cadastro', d:'Em Empresa, preencha os dados obrigatórios para emitir.' },
+    { t:'Preencha a nota', d:'Escolha o cliente (ou digite o CNPJ/CPF), descreva o serviço e informe o valor.' },
+    { t:'Emita', d:'Confira e emita. Baixe o PDF ou envie ao seu cliente.' },
+    { t:'Cancele se preciso', d:'Dentro do prazo, cancele informando o motivo.' },
+  ] },
+  'minha-clientes': { resumo:'Cadastre para quem você emite nota; os dados preenchem a NFS-e sozinhos.', passos:[
+    { t:'Inclua o cliente', d:'Informe CNPJ/CPF — os dados públicos são buscados.' },
+    { t:'Defina canal de envio', d:'Escolha se a nota vai por e-mail ou WhatsApp.' },
+    { t:'Use na emissão', d:'Na NFS-e, basta escolher o cliente.' },
+  ] },
+  'minha-financeiro': { resumo:'Contas a receber e a pagar da sua empresa.', passos:[
+    { t:'Lance as contas', d:'Inclua títulos a receber e a pagar com vencimento e valor.' },
+    { t:'Baixe os pagamentos', d:'Marque como pago/recebido quando liquidar.' },
+    { t:'Acompanhe', d:'Use os filtros para ver o que vence e o que está atrasado.' },
+  ] },
+  'minha-assinatura': { resumo:'Teste qualquer módulo grátis por 3 dias ou contrate por boleto, Pix ou cartão.', passos:[
+    { t:'Escolha o módulo', d:'Veja o preço e o que cada módulo faz.' },
+    { t:'Teste ou contrate', d:'Ative o teste grátis ou escolha a forma de pagamento.' },
+    { t:'Acompanhe', d:'A tela mostra o status e o vencimento de cada assinatura.' },
+  ] },
+  'minha-empresa-config': { resumo:'Dados cadastrais da sua empresa, necessários para emitir NFS-e.', passos:[
+    { t:'Preencha os dados', d:'Endereço, inscrição municipal, regime e certificado.' },
+    { t:'Salve', d:'O botão Salvar só habilita depois de alterar algo; Cancelar desfaz.' },
+  ] },
+  financeiro: { resumo:'Honorários e recebimentos do escritório: cobranças, boletos/Pix, pagamentos e aprovações.', passos:[
+    { t:'Veja os títulos', d:'A lista mostra honorários por cliente com vencimento e situação.' },
+    { t:'Gere cobranças', d:'Emita boleto/Pix pelo Asaas, individual ou em lote.' },
+    { t:'Registre pagamentos', d:'Baixas chegam automaticamente pelo Asaas; ajuste manualmente se preciso.' },
+    { t:'Pagamentos a fornecedores', d:'Pagamentos feitos por outro usuário passam pela aprovação no WhatsApp.' },
+  ], dicas:['Título de nota cancelada sai do Financeiro automaticamente.'] },
+  certificados: { resumo:'Assinatura digital de documentos com o certificado do escritório ou das empresas-cliente.', passos:[
+    { t:'Cadastre o certificado', d:'Envie o arquivo A1 (.pfx) e a senha; a validade é lida.' },
+    { t:'Assine documentos', d:'Escolha o PDF, o certificado e assine.' },
+    { t:'Acompanhe a validade', d:'Certificados vencendo aparecem em destaque e no card do Início.' },
+  ] },
+  contratos: { resumo:'Contratos de prestação de serviços e aditivos com as empresas-cliente.', passos:[
+    { t:'Crie o contrato', d:'Escolha a empresa e o modelo; os dados são preenchidos.' },
+    { t:'Ajuste valores', d:'Honorários, reajuste e serviços incluídos.' },
+    { t:'Gere o PDF', d:'Baixe pronto para assinatura (pode assinar digitalmente em Certificados).' },
+    { t:'Aditivos', d:'Inclua aditivos de valor ou serviços quando mudar o combinado.' },
+  ] },
+  relatorios: { resumo:'Relatórios fiscais, contábeis e de folha importados dos robôs do Domínio e gerados pelo sistema.', passos:[
+    { t:'Escolha a aba', d:'Cada aba é um relatório (Comparativo, Férias, Demonstrativo Mensal…).' },
+    { t:'Filtre empresa e período', d:'Os filtros ficam salvos para a próxima vez.' },
+    { t:'Exporte', d:'Gere o PDF no padrão do escritório para enviar ao cliente.' },
+  ] },
+  crm: { resumo:'Atendimento dos clientes por WhatsApp: fila, conversas, agenda, tags e envios em massa.', passos:[
+    { t:'Atenda a fila', d:'Na aba WhatsApp, pegue a conversa (Assumir) ou transfira para outro colega/setor.' },
+    { t:'Responda', d:'Escreva, anexe arquivos e use respostas rápidas.' },
+    { t:'Organize', d:'Use tags e a agenda para retornos combinados.' },
+    { t:'Envio para todos', d:'Mande comunicados para um grupo de clientes de uma vez.' },
+    { t:'Acompanhe no Painel', d:'O painel mostra tempos de resposta e volume por atendente.' },
+  ], dicas:['A IA que responde clientes é ligada/pausada em Configurações › Atendimento.'] },
+  dprh: { resumo:'Departamento Pessoal: atendimento do setor, envio de documentos, férias e obrigações do mês.', passos:[
+    { t:'Atenda pelo WhatsApp', d:'A aba WhatsApp mostra as conversas do setor.' },
+    { t:'Envie documentos', d:'Folha, recibos e guias pela aba Envio de documentos.' },
+    { t:'Programação de Férias', d:'Veja as férias importadas do Domínio e avise os clientes.' },
+    { t:'Obrigações do Mês', d:'Quadro por empresa: o que foi transmitido (DCTFWeb, eSocial) e enviado.' },
+  ] },
+  contabil: { resumo:'Departamento Contábil: atendimento do setor, envio de documentos e obrigações.', passos:[
+    { t:'Atenda pelo WhatsApp', d:'As conversas do setor ficam na aba WhatsApp.' },
+    { t:'Envie documentos', d:'Balancetes e relatórios pela aba Envio de documentos.' },
+    { t:'Obrigações do Mês', d:'Acompanhe o que falta entregar por empresa.' },
+  ] },
+  fiscal: { resumo:'Departamento Fiscal: atendimento, envio de guias, obrigações e relatório de Entradas/Saídas.', passos:[
+    { t:'Atenda pelo WhatsApp', d:'As conversas do setor ficam na aba WhatsApp.' },
+    { t:'Envie guias', d:'DAS, DARF e ICMS pela aba Envio de documentos.' },
+    { t:'Entradas/Saídas', d:'Importe o PDF do Domínio, ajuste colunas e gere o relatório do cliente.' },
+    { t:'Obrigações do Mês', d:'Veja o que já foi transmitido e enviado por empresa.' },
+  ] },
+  usuarios: { resumo:'Equipe do escritório e acessos dos clientes, com permissões por módulo.', passos:[
+    { t:'Convide a pessoa', d:'Inclua colaborador ou cliente com e-mail; ela recebe o convite.' },
+    { t:'Defina permissões', d:'Para colaborador: visualizar, postar e editar por módulo. Para cliente: quais páginas ele vê.' },
+    { t:'Empresas do cliente', d:'Vincule as empresas que o cliente pode acessar.' },
+    { t:'Desative quando sair', d:'Desativar bloqueia o acesso sem perder o histórico.' },
+  ], dicas:['Páginas novas de cliente começam desligadas — libere aqui.'] },
+  email: { resumo:'Caixa de e-mail do escritório dentro do sistema.', passos:[
+    { t:'Leia as mensagens', d:'Abra a caixa de entrada e as pastas.' },
+    { t:'Responda e encaminhe', d:'Com anexos, direto daqui.' },
+  ] },
+  configuracoes: { resumo:'Configurações e integrações do escritório: atendimento, WhatsApp, certificados, Integra Contador, marca e mais.', passos:[
+    { t:'Escolha a seção', d:'Cada aba configura uma integração ou regra.' },
+    { t:'Atendimento', d:'Ligue/pause a IA, defina metas e avisos do atendimento.' },
+    { t:'Salve', d:'Salvar só habilita após alterar algo; Cancelar volta ao salvo.' },
+  ] },
+  integracoes: { resumo:'Chaves de API para sistemas de terceiros puxarem dados autorizados de uma empresa.', passos:[
+    { t:'Gere a chave', d:'Escolha a empresa e os escopos permitidos.' },
+    { t:'Entregue com cuidado', d:'A chave aparece uma vez; copie e repasse ao sistema do cliente.' },
+    { t:'Revogue', d:'Revogue a chave quando não for mais usada.' },
+  ] },
+  'minha-assinatura-colaborador': { resumo:'Status da sua cobrança por assento (quem paga é o escritório).', passos:[{ t:'Acompanhe', d:'Veja se o seu acesso está ativo e até quando.' }] },
+  escritorios: { resumo:'Escritórios que usam o sistema: cadastro, funcionalidades liberadas e assinaturas.', passos:[
+    { t:'Abra o escritório', d:'Veja dados, usuários e uso.' },
+    { t:'Libere funcionalidades', d:'Na aba Funcionalidades, marque os módulos que o escritório pode usar.' },
+    { t:'Assinaturas', d:'Acompanhe e cancele contratos de módulos.' },
+  ] },
+  'modulos-plataforma': { resumo:'Preço mensal dos módulos vendáveis na plataforma.', passos:[
+    { t:'Ajuste preços', d:'Defina o valor de cada módulo para escritórios e empresas.' },
+    { t:'Contratos', d:'Veja quem contratou e cancele assinaturas (ex.: após reembolso).' },
+  ] },
+  'clientes-diretos': { resumo:'Clientes que compram o NFS-e direto, sem escritório contábil.', passos:[
+    { t:'Acompanhe', d:'Veja cadastros, assinaturas e emissões dos clientes diretos.' },
+  ] },
+};
+function guiaInfoPagina(id){
+  const g = GUIAS[id]; if(!g) return null;
+  const nav = (typeof NAV!=='undefined' ? NAV : []).find(n=>n.id===id) || (SETOR_PAGINAS[id] ? { label:SETOR_PAGINAS[id].titulo } : null);
+  return { ...g, titulo: nav ? nav.label : id };
+}
+function guiaAtualizarBotao(){
+  let b = document.getElementById('guiaBtn');
+  const g = STATE.user ? guiaInfoPagina(STATE.page) : null;
+  if(!g){ if(b) b.style.display='none'; return; }
+  if(!b){
+    const css = document.createElement('style'); css.id = 'guiaCss';
+    css.textContent = `
+      #guiaBtn{ position:fixed; bottom:22px; z-index:900; display:flex; align-items:center; gap:8px; padding:10px 16px 10px 12px; border-radius:999px; border:1px solid rgba(16,120,80,.25); background:#fff; color:#0f5132; font-weight:700; font-size:13px; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.14); }
+      #guiaBtn:hover{ transform:translateY(-1px); box-shadow:0 8px 24px rgba(0,0,0,.18); }
+      #guiaBtn .q{ width:24px; height:24px; border-radius:50%; background:#16a34a; color:#fff; display:flex; align-items:center; justify-content:center; font-size:14px; }
+      body.theme-glass #guiaBtn{ background:#0f2a24; color:#d1fae5; border-color:rgba(110,231,183,.35); }
+      .guia-passos{ display:grid; gap:10px; margin:14px 0; }
+      .guia-passo{ display:flex; gap:12px; align-items:flex-start; padding:12px 14px; border-radius:14px; border:1px solid rgba(120,130,125,.25); background:var(--surface,#fff); cursor:pointer; transition:all .15s; }
+      .guia-passo .n{ flex:0 0 30px; height:30px; border-radius:50%; background:#e7f6ee; color:#0f5132; font-weight:800; display:flex; align-items:center; justify-content:center; }
+      .guia-passo .t{ font-weight:700; }
+      .guia-passo .d{ font-size:13px; color:var(--ink-soft); margin-top:4px; display:none; line-height:1.45; }
+      .guia-passo.ativo{ border-color:#16a34a; box-shadow:0 4px 14px rgba(22,163,74,.15); }
+      .guia-passo.ativo .n{ background:#16a34a; color:#fff; }
+      .guia-passo.ativo .d{ display:block; }
+      .guia-passo.ativo::after{ content:''; }
+      .guia-dicas{ border-radius:12px; padding:10px 14px; background:#fffbeb; color:#713f12; font-size:12.5px; }
+      body.theme-glass .guia-passo{ background:rgba(255,255,255,.05); }
+      body.theme-glass .guia-passo .n{ background:rgba(110,231,183,.15); color:#a7f3d0; }
+      body.theme-glass .guia-passo.ativo .n{ background:#16a34a; color:#fff; }
+      body.theme-glass .guia-dicas{ background:rgba(250,204,21,.12); color:#fde68a; }
+      .guia-pontos{ display:flex; gap:6px; justify-content:center; }
+      .guia-pontos span{ width:8px; height:8px; border-radius:50%; background:rgba(120,130,125,.35); }
+      .guia-pontos span.on{ background:#16a34a; }`;
+    document.head.appendChild(css);
+    b = document.createElement('button'); b.id = 'guiaBtn'; b.type = 'button';
+    b.innerHTML = '<span class="q">?</span><span>Como utilizar o módulo</span>';
+    b.addEventListener('click', ()=>guiaAbrir(STATE.page));
+    document.body.appendChild(b);
+    window.addEventListener('resize', guiaPosicionar);
+  }
+  b.style.display = '';
+  b.title = 'Guia passo a passo: ' + g.titulo;
+  guiaPosicionar();
+}
+function guiaPosicionar(){
+  const b = document.getElementById('guiaBtn'); if(!b) return;
+  const sb = document.querySelector('.sidebar');
+  const r = sb ? sb.getBoundingClientRect() : null;
+  b.style.left = ((r && r.width && r.right > 0 && window.innerWidth > 800) ? Math.round(r.right + 20) : 16) + 'px';
+}
+function guiaAbrir(id){
+  const g = guiaInfoPagina(id); if(!g) return;
+  let atual = 0;
+  openModal(`
+    <h3 style="margin-bottom:4px;">Como utilizar: ${esc(g.titulo)}</h3>
+    <p class="subtitle" style="margin-top:0;">${esc(g.resumo)}</p>
+    <div style="font-size:12px; color:var(--ink-soft);">Clique em cada balão para ver o passo, ou use Anterior/Próximo.</div>
+    <div class="guia-passos">${g.passos.map((p,i)=>`<div class="guia-passo" data-i="${i}"><div class="n">${i+1}</div><div><div class="t">${esc(p.t)}</div><div class="d">${esc(p.d)}</div></div></div>`).join('')}</div>
+    ${g.dicas && g.dicas.length ? `<div class="guia-dicas"><b>💡 Dicas</b><ul style="margin:6px 0 0; padding-left:18px;">${g.dicas.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`:''}
+    <div class="modal-actions" style="align-items:center;">
+      <button class="btn" id="guiaPdf">📄 Exportar PDF</button>
+      <div class="guia-pontos" style="flex:1;">${g.passos.map((_,i)=>`<span data-i="${i}"></span>`).join('')}</div>
+      <button class="btn" id="guiaAnt">← Anterior</button>
+      <button class="btn primary" id="guiaProx">Próximo →</button>
+    </div>`, '720px');
+  const mostrar = (i)=>{
+    atual = Math.max(0, Math.min(g.passos.length-1, i));
+    document.querySelectorAll('.guia-passo').forEach(el=>el.classList.toggle('ativo', Number(el.dataset.i)===atual));
+    document.querySelectorAll('.guia-pontos span').forEach(el=>el.classList.toggle('on', Number(el.dataset.i)<=atual));
+    document.getElementById('guiaAnt').disabled = atual===0;
+    const prox = document.getElementById('guiaProx');
+    prox.textContent = atual===g.passos.length-1 ? 'Concluir ✓' : 'Próximo →';
+  };
+  document.querySelectorAll('.guia-passo').forEach(el=>el.addEventListener('click', ()=>mostrar(Number(el.dataset.i))));
+  document.getElementById('guiaAnt').addEventListener('click', ()=>mostrar(atual-1));
+  document.getElementById('guiaProx').addEventListener('click', ()=>{ if(atual===g.passos.length-1) closeModal(); else mostrar(atual+1); });
+  document.getElementById('guiaPdf').addEventListener('click', ()=>guiaExportarPdf(id));
+  mostrar(0);
+}
+function guiaExportarPdf(id){
+  const g = guiaInfoPagina(id); if(!g) return;
+  const nome = (typeof NOME_ESCRITORIO!=='undefined' && NOME_ESCRITORIO) || 'Simples Contábeis';
+  const hoje = new Date().toLocaleDateString('pt-BR');
+  const html = `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Como utilizar - ${esc(g.titulo)}</title>
+  <style>
+    @page{ size:A4; margin:16mm 14mm; }
+    *{ box-sizing:border-box; } body{ font-family:Inter,Segoe UI,Arial,sans-serif; color:#1f2937; margin:0; font-size:12.5px; }
+    .topo{ background:#0f5132; color:#fff; border-radius:12px; padding:16px 20px; margin-bottom:16px; }
+    .topo .esc{ font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; opacity:.8; }
+    .topo h1{ margin:4px 0 6px; font-size:21px; } .topo p{ margin:0; opacity:.92; line-height:1.45; }
+    .passo{ display:flex; gap:12px; border:1px solid #d1e7dd; border-radius:12px; padding:11px 14px; margin-bottom:9px; page-break-inside:avoid; }
+    .passo .n{ flex:0 0 28px; height:28px; border-radius:50%; background:#16a34a; color:#fff; font-weight:800; display:flex; align-items:center; justify-content:center; }
+    .passo .t{ font-weight:700; font-size:13.5px; margin-bottom:3px; } .passo .d{ color:#374151; line-height:1.5; }
+    .dicas{ background:#fffbeb; border:1px solid #fde68a; border-radius:12px; padding:10px 14px; margin-top:12px; page-break-inside:avoid; }
+    .dicas ul{ margin:6px 0 0; padding-left:18px; } .rodape{ margin-top:18px; font-size:10.5px; color:#6b7280; text-align:left; }
+    h2{ font-size:14px; color:#0f5132; margin:14px 0 8px; }
+  </style></head><body>
+    <div class="topo"><div class="esc">${esc(nome)} · Guia do módulo</div><h1>Como utilizar: ${esc(g.titulo)}</h1><p>${esc(g.resumo)}</p></div>
+    <h2>Passo a passo</h2>
+    ${g.passos.map((p,i)=>`<div class="passo"><div class="n">${i+1}</div><div><div class="t">${esc(p.t)}</div><div class="d">${esc(p.d)}</div></div></div>`).join('')}
+    ${g.dicas && g.dicas.length ? `<div class="dicas"><b>💡 Dicas</b><ul>${g.dicas.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`:''}
+    <div class="rodape">Gerado em ${hoje} · ${esc(nome)}</div>
+    <script>window.onload=()=>{ setTimeout(()=>window.print(), 250); };<\/script>
+  </body></html>`;
+  const w = window.open('', '_blank');
+  if(!w){ toast('Libere as janelas pop-up deste site para exportar o PDF.','err'); return; }
+  w.document.open(); w.document.write(html); w.document.close();
 }
 
 // ===================== Chat (balãozinho flutuante) =====================
