@@ -438,7 +438,7 @@ export function registerFerias(app: express.Express, d: Deps) {
       ativo: !!cfgEnvio.ativo, diaMes: cfgEnvio.dia_mes, hora: cfgEnvio.hora, minuto: cfgEnvio.minuto,
       verifAtivo: !!cfgVerif.ativo, verifDiaMes: cfgVerif.dia_mes, verifHora: cfgVerif.hora, verifMinuto: cfgVerif.minuto, verifUltimaEm: cfgVerif.ultima_execucao_em,
     };
-    let sql = `SELECT e.id, e.nome, MAX(f.atualizado_em) as atualizadoEm,
+    let sql = `SELECT e.id, e.nome, e.cnpj, MAX(f.atualizado_em) as atualizadoEm,
         SUM(CASE WHEN f.status='vencida' THEN 1 ELSE 0 END) as vencidas,
         SUM(CASE WHEN f.status='proxima' THEN 1 ELSE 0 END) as proximas
       FROM ferias_funcionarios f JOIN empresas e ON e.id = f.empresa_id
