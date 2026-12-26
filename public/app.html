@@ -29718,7 +29718,7 @@ async function renderCfgAtendimento(box){
   const iaLinhas = (ia||[]).map(a=>`
       <tr data-agente="${esc(a.id)}">
         <td style="font-weight:600;">${esc(a.nome)}</td>
-        <td>${!a.publicado ? '<span class="tag muted">Sem versão publicada</span>' : a.pausado ? '<span class="tag bad">Pausado</span>' : '<span class="tag ok">Respondendo</span>'}</td>
+        <td>${!a.publicado ? '<span class="tag muted">Sem versão publicada</span>' : a.desativado ? '<span class="tag bad" title="Desativado no deskcomm">Desativado</span>' : a.pausado ? '<span class="tag bad">Pausado</span>' : '<span class="tag ok">Respondendo</span>'}</td>
         <td><label class="checkbox-row" style="margin:0;"><input type="checkbox" class="iaLigado" ${!a.pausado?'checked':''} ${a.publicado?dis:'disabled'}> Ligado</label></td>
         <td><select class="inp iaModo" ${a.publicado?dis:'disabled'} style="min-width:220px;">
           <option value="automatico" ${a.modo==='automatico'?'selected':''}>Automático (responde sozinho)</option>

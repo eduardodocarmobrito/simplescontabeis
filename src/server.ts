@@ -37510,22 +37510,24 @@ app.put("/api/atendimento/config", blockCliente, requireEscritorioPrincipalDeskc
 });
 // Atendimento automático (IA do deskcomm): cada agente pode ser pausado (paused_at — o mesmo botão
 // "Pausar automático" do deskcomm) e ter modo automático (responde sozinho) ou assistido (sugere e a
-// equipe revisa antes de enviar). Agente sem versão publicada nunca responde.
+// equipe revisa antes de enviar). Agente sem versão publicada nunca responde. "Ligado" = ativo no deskcomm
+// (is_active) E não pausado — os dois desligam o agente; ligar por aqui liga os dois.
 function atendimentoIaAgente(a: any) {
   const publicado = !!a.published_version_id;
   return {
     id: a.id,
     nome: a.name,
     publicado,
-    pausado: !!a.paused_at,
+    pausado: !!a.paused_at || a.is_active === false,
+    desativado: a.is_active === false,
     modo: a.operation_mode === "assisted" ? "assistido" : "automatico",
-    noAr: publicado && !a.paused_at && !a.archived_at,
+    noAr: publicado && a.is_active !== false && !a.paused_at && !a.archived_at,
   };
 }
 async function atendimentoIaListar() {
   const { data, error } = await deskcommCtx()
     .admin!.from("ai_agents")
-    .select("id, name, published_version_id, paused_at, archived_at, operation_mode, priority, created_at")
+    .select("id, name, is_active, published_version_id, paused_at, archived_at, operation_mode, priority, created_at")
     .eq("organization_id", deskcommCtx().orgId)
     .is("archived_at", null)
     .order("priority", { ascending: false })
@@ -37550,7 +37552,10 @@ app.put("/api/atendimento/ia", blockCliente, requireEscritorioPrincipalDeskcomm,
       const atual = atuais.get(String(p?.id));
       if (!atual) continue;
       const mudanca: any = {};
-      if (typeof p.ligado === "boolean" && p.ligado === atual.pausado) mudanca.paused_at = p.ligado ? null : new Date().toISOString();
+      if (typeof p.ligado === "boolean" && p.ligado === atual.pausado) {
+        mudanca.paused_at = p.ligado ? null : new Date().toISOString();
+        if (p.ligado && atual.desativado) mudanca.is_active = true;
+      }
       if (p.modo === "automatico" || p.modo === "assistido") {
         const modo = p.modo === "assistido" ? "assisted" : "automatic";
         if (p.modo !== atual.modo) mudanca.operation_mode = modo;
