@@ -1,759 +1,864 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
+; ============================================================================
+;  ROBO: COMPARATIVO DE MOVIMENTO
+;  robo-comparativo.ahk            roda agora
+;  robo-comparativo.ahk /ligado    fica ligado, esperando a ordem do site
+;  robo-comparativo.ahk /so 137,50 teste      /diagnostico  mostra o que ele le
+;  Durante o trabalho: Ctrl+Alt+Q para, Ctrl+Alt+P pausa/continua
+;  Posicoes medidas em 26/12/2026, tela 2560x1440, escala 100%.
+; ============================================================================
 SetTitleMatchMode 2
 SetKeyDelay 60, 60
-CoordMode "Pixel", "Screen"
+SendMode "Event"
 CoordMode "Mouse", "Screen"
+CoordMode "Pixel", "Screen"
 
-; ============================================================================
-;  AGENTE "COMPARATIVO DE MOVIMENTO" - Dominio Contabilidade Fiscal (streaming)
-;
-;  Fica rodando sozinho e PERGUNTA AO SITE a cada 10s se deve rodar (manual ou
-;  automatico por intervalo). Ao rodar, puxa as empresas marcadas no site,
-;  processa uma a uma e REPORTA O PROGRESSO (barra na tela do site).
-;
-;  PRE-REQUISITOS: Dominio ABERTO e LOGADO; F8 em modo "Codigo"; "Comparativo de
-;  Movimento" no menu FAVORITOS; nenhuma janela cobrindo o canto sup. esquerdo.
-;
-;  Iniciar automatico no login: Agendador de Tarefas (ver LEIA-ME).
-;  SAIR: Ctrl+Alt+Q.
-; ============================================================================
-
-; ---------------------------------------------------------------- CONFIGURACAO
-SITE_URL     := "https://simplescontabeis.com.br"
-AGENTE_TOKEN := "COLE_AQUI_O_TOKEN_DO_AGENTE"
-
-POLL_SEGUNDOS := 10       ; de quanto em quanto tempo pergunta ao site
-
-DIGITAR_PERIODO := true   ; digita o periodo que o site mandar (padrao ou customizado)
-; Re-selecionar o modulo Contabilidade a cada execucao? false = NAO (o app ja fica na
-; Contabilidade; re-selecionar recarrega o modulo e quebrava o F8/Favoritos logo depois).
-SELECIONAR_MODULO := true
-FAV_KEY      := "f"       ; letra do menu FAVORITOS
-DOMINIO_WIN  := "ahk_exe AppController.exe"
-
-; Pasta LOCAL do Google Drive (pra CONFERIR se o PDF salvou e repetir se falhar)
-PASTA_LOCAL  := "G:\Meu Drive\Relatorios Dominio"
-MAX_TENTATIVAS := 3       ; quantas vezes tenta cada empresa se o PDF nao aparecer
-
-; Coordenadas de TELA da janela "Salvar em PDF" (abre em 0,23)
-THISPC_X    := 52,   THISPC_Y    := 265
-CAMPO_NOME_X:= 250,  CAMPO_NOME_Y:= 388
-
-; Coordenadas de TELA dos campos de periodo no dialogo "Comparativo de Movimento"
-PER_INI_X   := 1090, PER_INI_Y   := 721    ; campo Inicial
-PER_FIM_X   := 1333, PER_FIM_Y   := 724    ; campo Final
-
-; Centro do dialogo "Sem dados para emitir !" (clique pra dar FOCO de teclado antes do Enter/OK)
-SEMDADOS_X  := 1286, SEMDADOS_Y  := 796
-
-; SELECAO DE MODULO (garante 100% que esta no modulo certo antes de rodar).
-; 1) clica o logo DOMINIO (abre o menu de modulos); 2) clica o item do modulo.
-; Pros PROXIMOS robos, so trocar MODULO_X/MODULO_Y pro item do modulo dele (Fiscal, Folha...).
-LOGO_X      := 40,   LOGO_Y      := 74     ; logo "DOMINIO" (abre menu de modulos)
-MODULO_X    := 75,   MODULO_Y    := 308    ; item "Contabilidade" no menu
-T_MODULO_CARGA := 10000                    ; espera o modulo carregar (~10s)
-
-; Menu FAVORITOS (barra de cima) e o item "Comparativo de Movimentos" no submenu.
-; >>> AJUSTAR com o Window Spy (Screen X,Y): <<<
-FAVORITOS_X := 576,  FAVORITOS_Y := 52     ; menu "Favoritos"
-COMPMOV_X   := 620,  COMPMOV_Y   := 90     ; item "Comparativo de Movimentos"
-
-T_CURTO  := 700
-T_MEDIO  := 2000
-T_LONGO  := 4000
-T_GERAR_PDF      := 15000
-T_ENTRE_EMPRESAS := 15000
-T_RENDER_TIMEOUT := 90000                  ; espera o relatorio renderizar ate 90s; senao trata como sem dados
-
-LOGFILE := A_ScriptDir "\robo-comparativo.log"
-
-^!q::ExitApp
-
-; ------------------------------------------------------------------- HTTP
-HttpReq(metodo, rota, corpo := "") {
-    global SITE_URL, AGENTE_TOKEN
-    try {
-        req := ComObject("WinHttp.WinHttpRequest.5.1")
-        req.Option[9] := 0x800   ; forca TLS 1.2 (WinHttp em Windows mais antigo as vezes nao usa por padrao)
-        req.Open(metodo, SITE_URL . rota, false)
-        req.SetTimeouts(10000, 10000, 10000, 15000)
-        req.SetRequestHeader("X-Agent-Token", AGENTE_TOKEN)
-        if (metodo = "POST")
-            req.SetRequestHeader("Content-Type", "application/json")
-        req.Send(corpo)
-        if (req.Status != 200)
-            Logar("HTTP " . req.Status . " (" . rota . "): " . SubStr(req.ResponseText, 1, 200))
-        return req.ResponseText
-    } catch as e {
-        Logar("HTTP ERRO (" . rota . "): " . e.Message)
-        return ""
-    }
-}
-
-JsonEscape(s) {
-    s := StrReplace(s, "\", "\\")
-    s := StrReplace(s, '"', '\"')
-    s := StrReplace(s, "`r", " ")
-    s := StrReplace(s, "`n", " ")
-    return s
-}
-
-; ------------------------------------------------------------------- FUNCOES
-CalcularPeriodo(&compIni, &compFim) {
-    anoAtual := Integer(A_YYYY)
-    mes := Integer(A_MM)
-    anoFim := anoAtual
-    mesFim := mes - 1
-    if (mesFim = 0) {
-        mesFim := 12
-        anoFim := anoAtual - 1
-    }
-    compIni := "01/" . anoAtual
-    compFim := Format("{:02}/{}", mesFim, anoFim)
-}
-
-Logar(txt) {
-    global LOGFILE
-    try FileAppend(FormatTime(A_Now, "yyyy-MM-dd HH:mm:ss") . "  " . txt . "`n", LOGFILE)
-}
-
-; Lista as janelas do Dominio com titulo/classe/tamanho/ativa (diagnostico).
-ListarJanelasDominio() {
-    s := ""
-    a := WinExist("A")
-    for hwnd in WinGetList("ahk_exe AppController.exe") {
-        w := 0, h := 0
-        try WinGetPos(, , &w, &h, "ahk_id " . hwnd)
-        s .= "{'" . WinGetTitle("ahk_id " . hwnd) . "' " . w . "x" . h . (hwnd = a ? " ATIVO" : "") . "} "
-    }
-    return s
-}
-
-; O dialogo "Sem dados para emitir!" (MsgBox de info, titulo "Aviso") esta aberto?
-; ANTES pegava QUALQUER janelinha pequena e confundia com "Erro de sistema"/janelas
-; transitorias da GERACAO do relatorio -> pulava empresa COM dados (falso positivo).
-; Agora exige o titulo do aviso; se o titulo for outro, cai no timeout do render (seguro).
-DialogoSemDados() {
-    for hwnd in WinGetList("ahk_exe AppController.exe") {
-        t := WinGetTitle("ahk_id " . hwnd)
-        if !(InStr(t, "Aviso") || InStr(t, "Sem dados"))
-            continue
-        w := 0, h := 0
-        try WinGetPos(, , &w, &h, "ahk_id " . hwnd)
-        if (w > 60 && h > 60 && w <= 900 && h <= 600)
-            return true
-    }
-    return false
-}
-
-; Existe uma janela do APP do Dominio aberta (o launcher "Lista de Programas" nao conta).
-DominioAberto() {
-    for hwnd in WinGetList("ahk_exe AppController.exe") {
-        if !InStr(WinGetTitle("ahk_id " . hwnd), "Lista de Programas")
-            return true
-    }
-    return false
-}
-
-; Ativa a janela do APP do Dominio (a que NAO e o launcher "Lista de Programas").
-AtivarApp() {
-    global DOMINIO_WIN
-    alvo := 0
-    for hwnd in WinGetList("ahk_exe AppController.exe") {
-        if !InStr(WinGetTitle("ahk_id " . hwnd), "Lista de Programas") {
-            alvo := hwnd
-            break
-        }
-    }
-    if (alvo) {
-        try WinActivate("ahk_id " . alvo)
-    } else if WinExist(DOMINIO_WIN) {
-        WinActivate(DOMINIO_WIN)
-    }
-}
-
-; Launcher (app fechado / sessao caiu) esta na frente?
-NoLauncher() {
-    return InStr(WinGetTitle("A"), "Lista de Programas") || InStr(WinGetTitle("A"), "Dominio Web")
-}
-
-; Dialogo do GO-Global quando o STREAMING CAI ("...was dropped. Trying to reconnect...").
-; Quando isso aparece, o Dominio sumiu da tela e qualquer clique vai no lugar errado ->
-; o robo PARA na hora (nao fica clicando as cegas durante a reconexao).
-ConexaoCaiu() {
-    return WinExist("GO-Global", "reconnect") || WinExist("GO-Global", "dropped") || WinExist("GO-Global", "connection to")
-}
-
-; VIGIA: fecha erros do Dominio (bug do chatbot) / Windows pelo X, nunca "Finalizar".
-FecharErroSistema() {
-    static ativo := false
-    achou := false
-    for titulo in ["Erro de sistema", "Location is not available"] {
-        if WinExist(titulo) {
-            WinClose(titulo)
-            achou := true
-        }
-    }
-    if (achou && !ativo) {
-        Logar("AVISO: janela de erro (Dominio/Windows) apareceu - fechando pelo vigia.")
-        ativo := true
-    } else if (!achou) {
-        ativo := false
-    }
-    if (achou)
-        Sleep 300
-}
-
-; Aviso do Dominio "Para trocar de empresa voce tera que fechar todas as janelas abertas"
-; (titulo "Atencao"). Aparece quando o F8 e usado com alguma janela interna ainda aberta
-; (ex.: previa/tela do Comparativo da empresa anterior que o Esc nao fechou).
-AvisoFecharJanelas() {
-    for hwnd in WinGetList("ahk_exe AppController.exe") {
-        t := WinGetTitle("ahk_id " . hwnd)
-        if !InStr(t, "Aten")
-            continue
-        w := 0, h := 0
-        try WinGetPos(, , &w, &h, "ahk_id " . hwnd)
-        if (w > 60 && h > 60 && w <= 900 && h <= 600)
-            return hwnd
-    }
-    return 0
-}
-
-; Fecha o aviso (OK) e a tela "Troca de empresas", voltando pro estado de antes do F8.
-FecharAvisoETroca(hwnd) {
-    global T_CURTO
-    try WinActivate("ahk_id " . hwnd)
-    Sleep 300
-    Send "{Enter}"                         ; OK do aviso
-    Sleep T_CURTO
-    if WinExist("ahk_id " . hwnd)
-        try WinClose("ahk_id " . hwnd)
-    Sleep 500
-    if WinExist("Troca de empresas") {
-        try WinActivate("Troca de empresas")
-        Sleep 300
-        Send "{Esc}"
-        Sleep T_CURTO
-        if WinExist("Troca de empresas")
-            try WinClose("Troca de empresas")
-        Sleep 500
-    }
-}
-
-; Troca de empresa pelo F8. Se o Dominio recusar por ter janela aberta, fecha o aviso,
-; fecha as janelas internas e tenta de novo (1a vez com Esc; depois com Ctrl+F4, que so e
-; seguro aqui porque o proprio aviso CONFIRMOU que existe janela interna aberta).
-; Retorna false se nao conseguiu trocar - a empresa NAO e gerada (senao o relatorio sairia
-; da empresa anterior com o nome da nova).
-TrocarEmpresa(codigo) {
-    global T_CURTO, T_MEDIO, T_LONGO
-    Loop 3 {
-        tentativa := A_Index
-        ChecarParada()
-        Send "{F8}"
-        Sleep T_MEDIO
-        aviso := AvisoFecharJanelas()
-        if (!aviso) {
-            Send "^a"
-            Sleep 200
-            SendText codigo
-            Sleep T_MEDIO
-            Send "{Enter}"
-            Sleep T_LONGO
-            aviso := AvisoFecharJanelas()
-        }
-        if (!aviso)
-            return true
-        Logar("  AVISO: Dominio pediu pra fechar as janelas abertas antes de trocar (tentativa " . tentativa . "/3) - janelas: " . ListarJanelasDominio())
-        FecharAvisoETroca(aviso)
-        if (tentativa = 1) {
-            LimparTelas()
-        } else {
-            Click("700 400")
-            Sleep 400
-            Send "^{F4}"                   ; fecha a janela interna que o Esc nao fechou
-            Sleep T_MEDIO
-            FecharErroSistema()
-            if (NoLauncher() || !DominioAberto())
-                throw Error("Dominio fechou ao fechar as janelas internas (Ctrl+F4)")
-            LimparTelas()
-        }
-        Click("700 400")
-        Sleep 500
-    }
-    return false
-}
-
-; Abre Favoritos > Comparativo de Movimento (Alt+F -> Down -> Enter), com foco antes.
-AbrirComparativo() {
-    global FAV_KEY, T_CURTO, T_MEDIO
-    Click("700 400")             ; foco de teclado (streaming)
-    Sleep 400
-    Send "!" . FAV_KEY           ; Alt+F -> abre Favoritos
-    Sleep T_MEDIO
-    Send "{Down}"
-    Sleep T_CURTO
-    Send "{Enter}"
-    Sleep T_MEDIO
-}
-
-PreencherEGerar(compIni, compFim) {
-    global DIGITAR_PERIODO, T_CURTO, PER_INI_X, PER_INI_Y, PER_FIM_X, PER_FIM_Y
-    if (DIGITAR_PERIODO) {
-        ; Clica DIRETO em cada campo (sem Tab, que pulava pra aba Contas) e digita.
-        ClicarEDigitarPeriodo(PER_INI_X, PER_INI_Y, compIni)   ; Inicial
-        Sleep T_CURTO
-        ClicarEDigitarPeriodo(PER_FIM_X, PER_FIM_Y, compFim)   ; Final
-        Sleep T_CURTO
-    }
-    Send "!o"
-    return EsperarRender()
-}
-
-; Campo mascarado MM/AAAA: clica pra focar, seleciona tudo e digita os 6 digitos devagar.
-ClicarEDigitarPeriodo(x, y, mmAAAA) {
-    Click(x . " " . y)
-    Sleep 400
-    Click(x . " " . y)           ; 2o clique garante o foco no campo (streaming)
-    Sleep 400
-    Send "{Home}"
-    Sleep 120
-    Send "+{End}"                ; seleciona todo o conteudo
-    Sleep 120
-    for ch in StrSplit(StrReplace(mmAAAA, "/", "")) {
-        SendText ch
-        Sleep 160
-    }
-}
-
-; Espera o relatorio RENDERIZAR (texto escuro na area). Retorna "ok" quando renderiza.
-; Se NAO renderizar dentro do tempo, retorna "sem_dados" (cobre "Sem dados para emitir" real
-; E Favoritos nao abrir a tela) -> o robo da OK/Esc e pula. NADA de detectar pixel cinza:
-; o cinza casa com o proprio formulario do Comparativo e dava falso "sem dados" em TODAS.
-EsperarRender() {
-    global T_RENDER_TIMEOUT
-    inicio := A_TickCount
-    while (A_TickCount - inicio < T_RENDER_TIMEOUT) {
-        ChecarParada()
-        if (PixelSearch(&px, &py, 130, 150, 1600, 520, 0x000000, 70)) {
-            Sleep 1500
-            return "ok"
-        }
-        ; Pulo rapido: SO o dialogo "Aviso: Sem dados para emitir" (nao qualquer janelinha),
-        ; e so se persistir ~1.2s e o relatorio continuar sem render.
-        if (DialogoSemDados()) {
-            Sleep 1200
-            if (DialogoSemDados() && !PixelSearch(&px2, &py2, 130, 150, 1600, 520, 0x000000, 70)) {
-                Logar("  'Sem dados' (Aviso) detectado (pulo rapido)")
-                return "sem_dados"
-            }
-        }
-        Sleep 800
-    }
-    Logar("  render TIMEOUT (nao renderizou em " . (T_RENDER_TIMEOUT // 1000) . "s) - janelas: " . ListarJanelasDominio())
-    return "sem_dados"
-}
-
-DigitarCampo(digitos) {
-    Send "{Home}"
-    Sleep 150
-    for ch in StrSplit(digitos) {
-        SendText ch
-        Sleep 130
-    }
-}
-
-DigitarTexto(txt) {
-    for ch in StrSplit(txt) {
-        SendText ch
-        Sleep 80
-    }
-}
-
-LimparCampoNome() {
-    Send "{Home}"
-    Sleep 150
-    Send "+{End}"
-    Sleep 150
-    Send "{Del}"
-    Sleep 250
-}
-
-NavegarAtePasta() {
-    global THISPC_X, THISPC_Y
-    Click(THISPC_X . " " . THISPC_Y)   ; "This PC" (barra esquerda)
-    Sleep 4000                         ; deixa as pastas/drives carregarem
-    Send "+{Tab}"                      ; foca a lista
-    Sleep 4000
-    SelecionarPastaPorNome("client g")
-    SelecionarPastaPorNome("meu drive")
-    SelecionarPastaPorNome("relatorios dominio")
-}
-
-SelecionarPastaPorNome(nome) {
-    Sleep 1200
-    for ch in StrSplit(nome) {
-        SendText ch
-        Sleep 80
-    }
-    Sleep 1200
-    Send "{Enter}"
-    Sleep 4000                         ; a pasta pode demorar a abrir
-}
-
-FecharPrevia() {
-    global T_CURTO
-    Loop 2 {
-        Send "{Esc}"
-        Sleep T_CURTO
-    }
-}
-
-MontarNome(codigo, compIni, compFim) {
-    bruto := "Comparativo_" . codigo . "_" . StrReplace(compIni, "/", "") . "_" . StrReplace(compFim, "/", "")
-    limpo := RegExReplace(bruto, "[^A-Za-z0-9_]", "")
-    return limpo . ".pdf"
-}
-
-; Fecha janelas/previas abertas SO com Esc. NAO usa Ctrl+F4: quando nao ha janela
-; interna aberta (ex.: logo apos abrir o modulo), o Ctrl+F4 fecha o Dominio inteiro.
-LimparTelas() {
-    global T_CURTO
-    FecharErroSistema()
-    Loop 6 {
-        Send "{Esc}"
-        Sleep T_CURTO
-        FecharErroSistema()
-    }
-}
-
-; Garante o modulo Contabilidade. Se JA estiver nele, NAO mexe (o clique no logo/item
-; as vezes derruba pro launcher). So seleciona se estiver noutro modulo/launcher.
-SelecionarModulo() {
-    global LOGO_X, LOGO_Y, MODULO_X, MODULO_Y, T_MODULO_CARGA, T_MEDIO
-    FecharErroSistema()
-    Click(LOGO_X . " " . LOGO_Y)      ; logo DOMINIO -> abre o menu de modulos
-    Sleep T_MEDIO
-    Click(MODULO_X . " " . MODULO_Y)  ; clica no modulo (Contabilidade)
-    Sleep T_MODULO_CARGA              ; espera carregar (~10s)
-    FecharErroSistema()
-}
-
-ProcessarEmpresa(codigo, compIni, compFim) {
-    global T_CURTO, T_MEDIO, T_LONGO, T_GERAR_PDF, CAMPO_NOME_X, CAMPO_NOME_Y, SEMDADOS_X, SEMDADOS_Y
-    Logar("Empresa " . codigo . ": iniciando")
-    FecharErroSistema()
-    Sleep 500
-    LimparTelas()
-    Click("700 400")                 ; clica no app (canvas vazio) pra dar FOCO DE TECLADO (streaming)
-    Sleep 500
-    Logar("  [1] apos LimparTelas+foco: " . ListarJanelasDominio())
-    if !TrocarEmpresa(codigo) {
-        Logar("Empresa " . codigo . ": NAO conseguiu trocar de empresa (janela aberta no Dominio) - nao gera o relatorio")
-        LimparTelas()
-        return "sem_troca"
-    }
-    Logar("  [2] apos F8/troca empresa: " . ListarJanelasDominio())
-    ChecarParada()
-    AbrirComparativo()
-    Logar("  [3] apos Favoritos/Comparativo: " . ListarJanelasDominio())
-    st := PreencherEGerar(compIni, compFim)
-    Logar("  [4] apos gerar: " . st)
-    if (st != "ok") {
-        ; "Sem dados para emitir" OU Favoritos nao abriu a tela do Comparativo.
-        ; Streaming: a tecla so pega com FOCO -> clica no dialogo antes do Enter (OK).
-        ; Sequencia: clica+OK -> 5s -> Esc, Esc (volta pra tela zerada) -> proxima empresa.
-        Logar("Empresa " . codigo . ": sem relatorio (" . st . ") - OK/Esc e proxima")
-        Click(SEMDADOS_X . " " . SEMDADOS_Y)   ; foca o dialogo "Sem dados para emitir"
-        Sleep 600
-        Send "{Enter}"                          ; OK
-        Sleep 5000                              ; espera 5s
-        Send "{Esc}"
-        Sleep T_CURTO
-        Send "{Esc}"                            ; Esc x2 -> tela zerada
-        Sleep 2000
-        LimparTelas()                           ; garante tela limpa antes da proxima empresa
-        return "pular"
-    }
-    ; --- Salvar em PDF ---
-    ; Relatorios GRANDES demoram pra terminar de desenhar: espera antes de mandar o Ctrl+D.
-    ChecarParada()
-    Sleep 8000
-    Click("700 260")
-    Sleep T_CURTO
-    Send "^d"
-    ; ESPERA a janela "Salvar em PDF" abrir DE VERDADE (relatorio grande gera o PDF e demora ate ~30s).
-    ini := A_TickCount
-    while (!WinExist("Salvar em PDF") && (A_TickCount - ini) < 30000) {
-        ChecarParada()
-        Sleep 500
-    }
-    if !WinExist("Salvar em PDF") {   ; nao abriu -> pode ser erro de caminho: OK e espera de novo
-        Send "{Enter}"
-        Sleep 5000
-        ini := A_TickCount
-        while (!WinExist("Salvar em PDF") && (A_TickCount - ini) < 20000)
-            Sleep 500
-    }
-    Sleep 4000                        ; folga pra a lista de "This PC" carregar antes de navegar
-    NavegarAtePasta()
-    Sleep T_MEDIO
-    try WinActivate("Salvar em PDF")
-    Sleep 500
-    MouseMove(CAMPO_NOME_X, CAMPO_NOME_Y)
-    Sleep 400
-    Click(CAMPO_NOME_X . " " . CAMPO_NOME_Y)
-    Sleep 500
-    Click(CAMPO_NOME_X . " " . CAMPO_NOME_Y)
-    Sleep 500
-    LimparCampoNome()
-    DigitarTexto(MontarNome(codigo, compIni, compFim))
-    Sleep T_CURTO
-    Send "{Enter}"
-    Sleep T_CURTO
-    Send "{Enter}"
-    Sleep T_GERAR_PDF
-    FecharPrevia()
-    Logar("Empresa " . codigo . ": fluxo concluido")
-    return "ok"
-}
-
-; Roda a empresa e CONFIRMA que o PDF apareceu no Google Drive local. Se nao aparecer
-; (navegacao/periodo/nome falhou por causa do streaming), reseta e REPETE ate MAX_TENTATIVAS.
-ProcessarEmpresaVerificado(codigo, compIni, compFim) {
-    global PASTA_LOCAL, MAX_TENTATIVAS, T_MEDIO
-    caminho := PASTA_LOCAL . "\" . MontarNome(codigo, compIni, compFim)
-    Loop MAX_TENTATIVAS {
-        ChecarParada()
-        try FileDelete(caminho)          ; remove a versao anterior (vamos regerar)
-        st := ProcessarEmpresa(codigo, compIni, compFim)
-        if (st = "pular") {              ; sem dados / tela nao abriu -> NAO repete, segue pra proxima
-            Logar("Empresa " . codigo . ": pulada (sem dados / tela nao abriu)")
-            return "pular"
-        }
-        if (st = "sem_troca") {          ; Dominio nao deixou trocar -> tenta de novo do zero
-            Sleep T_MEDIO
-            continue
-        }
-        inicio := A_TickCount
-        while (A_TickCount - inicio < 60000) {   ; espera o PDF aparecer no Drive (ate 60s)
-            if (FileExist(caminho)) {
-                Logar("Empresa " . codigo . ": PDF confirmado (tentativa " . A_Index . ")")
-                return "ok"
-            }
-            ChecarParada()
-            Sleep 2000
-        }
-        ; Diagnostico do Bug 1 (1a empresa as vezes nao confirma): lista o que TEM na pasta com esse codigo,
-        ; pra ver se salvou com nome/pasta errado ou nao salvou.
-        naPasta := ""
-        try {
-            Loop Files, PASTA_LOCAL . "\*_" . codigo . "_*.pdf"
-                naPasta .= A_LoopFileName . "; "
-        }
-        Logar("Empresa " . codigo . ": PDF NAO apareceu (tentativa " . A_Index . "/" . MAX_TENTATIVAS . ") - esperava '" . MontarNome(codigo, compIni, compFim) . "' - na pasta c/ codigo: " . (naPasta != "" ? naPasta : "(nenhum)"))
-        LimparTelas()
-        Sleep T_MEDIO
-    }
-    Logar("Empresa " . codigo . ": FALHOU apos " . MAX_TENTATIVAS . " tentativas")
-    return "falhou"
-}
-
-; ------------------------------------------------------------- SITE (comandos)
-; Extrai o valor string de uma chave do JSON: "chave":"valor"
-ExtrairStr(body, chave) {
-    if RegExMatch(body, '"' . chave . '":"([^"]*)"', &m)
-        return m[1]
+Arg(nome) {
+    for i, a in A_Args
+        if (a = nome)
+            return A_Args.Length > i ? A_Args[i + 1] : "sim"
     return ""
 }
 
-; Extrai o valor numerico de uma chave do JSON: "chave":123
-ExtrairNum(body, chave) {
-    if RegExMatch(body, '"' . chave . '":(\d+)', &m)
-        return Integer(m[1])
+; ------------------------------------------------- o que muda de um robo para outro
+NOME          := "Comparativo de Movimento"
+CHAVE         := "comparativo"                        ; nome nas rotas do site
+MODULO_TITULO := "i)Contabilidade"
+MODULO_MENU   := "i)^\W*Contabilidade"
+ITEM_FAVORITO := "i)comparativo\s+de\s+mov"
+FAV_X         := 577
+JANELA_PARAM  := { x: 990, y: 530, w: 440, h: 28, t: "i)comparativo\s+de" }
+OK_X := 1507, OK_Y := 590
+FECHAR_X := 1507, FECHAR_Y := 624
+LER_PARAM     := [1020, 612, 390, 52]
+TITULO_REL    := "comparativo\s+de"
+; ---------------------------------------------------------------------------------
+
+EXE        := "ahk_exe AppController.exe"
+CFG        := Arg("/cfg") != "" ? Arg("/cfg") : A_ScriptDir "\config.ini"
+TOKEN      := Trim(IniRead(CFG, "Robo", "Token", ""))
+if (TOKEN = "" && Arg("/cfg") = "")               ; usa o mesmo token ja guardado no robo de Ferias
+    TOKEN  := Trim(IniRead(A_ScriptDir "\..\Robo-Programacao-Ferias\config.ini", "Robo", "Token", ""))
+SITE       := RTrim(IniRead(CFG, "Robo", "Site", "https://simplescontabeis.com.br"), "/")
+PASTA      := RTrim(IniRead(CFG, "Robo", "Pasta", "G:\Meu Drive\Relatorios Dominio"), "\")
+LIMITE_MIN := Number(IniRead(CFG, "Robo", "LimiteRepeticaoMinutos", "120"))
+MODO_LIGADO     := Arg("/ligado") != ""
+SO         := Arg("/so")
+HOJE := "", HOJE_BARRA := "", PER_INI := "", PER_FIM := "", ARQ_LOG := ""
+RODANDO := false, PARAR := ""                     ; PARAR = quem mandou parar
+P_TOTAL := 0, P_FEITAS := 0, P_ATUAL := ""        ; andamento mostrado no site
+ULT_CMD := 0, ULT_PROG := 0
+DirCreate(A_ScriptDir "\logs")
+DirCreate(A_ScriptDir "\guardados")
+NovoDia()
+
+NovoDia() {
+    global HOJE, HOJE_BARRA, ARQ_LOG
+    HOJE := FormatTime(A_Now, "ddMMyyyy"), HOJE_BARRA := FormatTime(A_Now, "dd/MM/yyyy")
+    ARQ_LOG := A_ScriptDir "\logs\" FormatTime(A_Now, "yyyy-MM-dd_HHmmss") ".txt"
+}
+
+; So o robo que esta trabalhando responde as teclas (os outros ligados ignoram)
+#HotIf RODANDO
+^!q:: {
+    global PARAR
+    PARAR := "voce (Ctrl+Alt+Q)"
+}
+^!p:: Pause(-1)
+#HotIf
+
+; ------------------------------------------------------------------------ site
+Http(metodo, rota, corpo := "") {
+    q := ComObject("WinHttp.WinHttpRequest.5.1")
+    if InStr(SITE, "https:")
+        q.Option[9] := 0x800
+    q.Open(metodo, SITE rota, false)
+    q.SetTimeouts(5000, 5000, 8000, 10000)
+    q.SetRequestHeader("X-Agent-Token", TOKEN)
+    if (corpo != "")
+        q.SetRequestHeader("Content-Type", "application/json; charset=utf-8")
+    q.Send(corpo)
+    if (q.Status != 200)
+        throw Error("o site respondeu " q.Status (q.Status = 401 || q.Status = 403 ? " (token recusado)" : ""))
+    return q.ResponseText
+}
+
+J(t) {
+    t := StrReplace(StrReplace(t, "\", "\\"), '"', '\"')
+    return '"' RegExReplace(t, "[\x00-\x1F]", " ") '"'
+}
+
+UsaSite() => TOKEN != "" && SO = ""
+
+Progresso(rodando, iniciando := false) {
+    global ULT_PROG
+    if !UsaSite()
+        return
+    ULT_PROG := A_TickCount
+    try Http("POST", "/api/dominio-agent/" CHAVE "-progresso", '{"rodando":' (rodando ? "true" : "false")
+        . ',"total":' P_TOTAL ',"feitas":' P_FEITAS ',"atual":' (P_ATUAL = "" ? "null" : J(P_ATUAL))
+        . ',"iniciando":' (iniciando ? "true" : "false") "}")
+    catch as e
+        Logar("   site: " e.Message)
+}
+
+Resultado(codigo, ok, erro := "") {
+    if !UsaSite()
+        return
+    try Http("POST", "/api/dominio-agent/" CHAVE "-status", '{"itens":[{"codigoDominio":' J(codigo)
+        . ',"ok":' (ok ? "true" : "false") (erro != "" ? ',"erro":' J(erro) : "") "}]}")
+    catch as e
+        Logar("   site: " e.Message)
+}
+
+; Mantem o robo "online" no site e obedece ao botao Parar. Chamado o tempo todo durante o trabalho.
+Checar() {
+    global ULT_CMD, PARAR
+    if (UsaSite() && RODANDO) {
+        if (A_TickCount - ULT_CMD > 20000) {
+            ULT_CMD := A_TickCount
+            try if InStr(Http("GET", "/api/dominio-agent/" CHAVE "-comando"), '"parar":true')
+                PARAR := "site (botao Parar)"
+        }
+        if (A_TickCount - ULT_PROG > 60000)
+            Progresso(true)
+    }
+    if (PARAR != "")
+        throw Error("parado por: " PARAR)
+}
+
+Aguardar(ms) {
+    fim := A_TickCount + ms
+    while (A_TickCount < fim) {
+        Checar()
+        Sleep Min(1000, Max(1, fim - A_TickCount))
+    }
+}
+
+; ---------------------------------------------------------------- utilidades
+Logar(t) => FileAppend(FormatTime(A_Now, "HH:mm:ss") "  " t "`n", ARQ_LOG, "UTF-8")
+
+Status(t) {
+    static g := 0, c := 0
+    A_IconTip := "Robo " NOME ": " SubStr(t, 1, 100)
+    if (t = "") {
+        if g
+            g.Hide()
+        return
+    }
+    if !g {
+        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000020")   ; nao rouba foco nem clique
+        g.BackColor := "202020"
+        g.SetFont("s11 cWhite", "Segoe UI")
+        c := g.AddText("w620 h24", "")
+    }
+    c.Text := t
+    g.Show("NoActivate x" (A_ScreenWidth - 660) " y" (A_ScreenHeight - 110))
+}
+
+Titulo(h) {
+    try return WinGetTitle("ahk_id " h)
+    return ""
+}
+
+; O Dominio Web desenha tudo dentro de UMA janela grande e sem titulo; as janelinhas
+; (F8, parametros, avisos) nao existem para o Windows. Por isso sao reconhecidas pela imagem.
+JanelaPrincipal() {
+    for h in WinGetList(EXE) {
+        try {
+            WinGetPos(, , &w, , "ahk_id " h)
+            if ((w > 1500 || WinGetMinMax("ahk_id " h) = -1) && !InStr(Titulo(h), "Lista de Programas"))
+                return h
+        }
+    }
     return 0
 }
 
-; Atualiza os tempos (T_CURTO, T_MEDIO etc.) com o que a tela mandou no /comparativo-comando — assim
-; da pra editar esses tempos no site (Configuracoes) sem precisar baixar o robo de novo. Se a chave nao
-; vier no JSON (robo antigo/site antigo), mantem o valor atual (fallback dos defaults la em cima).
-AtualizarTempos(body) {
-    global T_CURTO, T_MEDIO, T_LONGO, T_GERAR_PDF, T_ENTRE_EMPRESAS, T_RENDER_TIMEOUT, T_MODULO_CARGA
-    v := ExtrairNum(body, "tCurtoMs")
-    if (v > 0)
-        T_CURTO := v
-    v := ExtrairNum(body, "tMedioMs")
-    if (v > 0)
-        T_MEDIO := v
-    v := ExtrairNum(body, "tLongoMs")
-    if (v > 0)
-        T_LONGO := v
-    v := ExtrairNum(body, "tGerarPdfMs")
-    if (v > 0)
-        T_GERAR_PDF := v
-    v := ExtrairNum(body, "tEntreEmpresasMs")
-    if (v > 0)
-        T_ENTRE_EMPRESAS := v
-    v := ExtrairNum(body, "tRenderTimeoutMs")
-    if (v > 0)
-        T_RENDER_TIMEOUT := v
-    v := ExtrairNum(body, "tModuloCargaMs")
-    if (v > 0)
-        T_MODULO_CARGA := v
+; Onde cada janelinha aparece (tela 2560x1440) e o texto que a identifica
+JANELAS := Map(
+    "troca",  { x: 1020, y: 148, w: 420, h: 34, t: "i)troca\s+de\s+emp" },
+    "param",  JANELA_PARAM,
+    "info",   { x: 1037, y: 640, w: 490, h: 165, t: "i)on\s*balance" },
+    "erro",   { x: 1086, y: 645, w: 395, h: 100, t: "i)erro\s+na\s+grava" },
+    "aviso",  { x: 1150, y: 640, w: 270, h: 165, t: "i)sem\s*dados|aviso" },
+    "salvar", { x: 0,    y: 22,  w: 330, h: 32, t: "i)salvar\s+em" })
+
+Aberta(nome) {
+    j := JANELAS[nome]
+    return RegExMatch(Texto(Ler(j.x, j.y, j.w, j.h)), j.t) > 0
 }
 
-; Pergunta ao site se o usuario clicou "Parar robo" (freio de emergencia).
-DevePararSite() {
-    body := HttpReq("GET", "/api/dominio-agent/comparativo-comando")
-    return InStr(body, '"parar":true') ? true : false
+TituloTela() => Texto(Ler(0, 0, 900, 23))
+
+; Tela inicial limpa = nada branco/cinza sobre o fundo verde
+Limpa() {
+    return !PixelSearch(&a, &b, 110, 135, 2450, 1310, 0xF0F0F0, 2)
+        && !PixelSearch(&a, &b, 110, 135, 2450, 1310, 0xFFFFFF, 2)
 }
 
-; FREIO no meio da empresa: antes o "Parar robo" do site so era olhado ENTRE uma empresa e
-; outra, e uma empresa pode levar varios minutos (render, PDF, ate 3 tentativas). Agora as
-; esperas chamam isto; no maximo 1 consulta ao site a cada 5s. Se o site mandou parar, lanca
-; "PARADO" e o RodarCiclo encerra a execucao na hora.
-ChecarParada() {
-    static ultimo := 0
-    if (A_TickCount - ultimo < 5000)
-        return
-    ultimo := A_TickCount
-    if (DevePararSite())
-        throw Error("PARADO")
-}
-
-ReportarProgresso(rodando, total, feitas, atual, iniciando) {
-    atualJson := atual != "" ? '"' . JsonEscape(atual) . '"' : "null"
-    json := '{"rodando":' . (rodando ? "true" : "false") . ',"total":' . total . ',"feitas":' . feitas
-          . ',"atual":' . atualJson . ',"iniciando":' . (iniciando ? "true" : "false") . "}"
-    HttpReq("POST", "/api/dominio-agent/comparativo-progresso", json)
-}
-
-PegarEmpresas() {
-    body := HttpReq("GET", "/api/dominio-agent/empresas-comparativo")
-    lista := []
-    pos := 1
-    pat := '"codigoDominio":"([^"]*)","nome":"([^"]*)"'
-    while (pos := RegExMatch(body, pat, &m, pos)) {
-        lista.Push({ codigo: m[1], nome: m[2] })
-        pos += StrLen(m[0])
+Esperar(nome, seg, sumir := false) {
+    fim := A_TickCount + seg * 1000
+    while (A_TickCount < fim) {
+        if (sumir ? !Aberta(nome) : Aberta(nome))
+            return true
+        Sleep 300
     }
-    return lista
+    return false
 }
 
-ReportarStatus(itens) {
-    if (itens.Length = 0)
+ConexaoCaiu() => WinExist("GO-Global", "reconnect") || WinExist("GO-Global", "dropped")
+
+; So digita/clica se o Dominio estiver na frente. Se voce mexer em outra janela, ele traz de volta.
+Foco() {
+    Checar()
+    if ConexaoCaiu()
+        throw Error("a conexao do Dominio Web caiu")
+    p := JanelaPrincipal()
+    if !p
+        throw Error("o Dominio foi fechado")
+    if WinActive(EXE) && !InStr(Titulo(WinExist("A")), "Lista de Programas")
         return
-    partes := []
-    for it in itens {
-        erroJson := it.HasOwnProp("erro") && it.erro != "" ? ',"erro":"' . JsonEscape(it.erro) . '"' : ""
-        partes.Push('{"codigoDominio":"' . it.codigo . '","ok":' . (it.ok ? "true" : "false") . erroJson . "}")
+    try WinActivate("ahk_id " p)
+    if !WinWaitActive("ahk_id " p, , 5)
+        throw Error("nao consegui trazer o Dominio para a frente")
+    Sleep 500
+}
+
+Tecla(k) {
+    Foco()
+    Send k
+    Sleep 250
+}
+
+Digitar(t) {
+    Foco()
+    SendText t
+    Sleep 400
+}
+
+Clicar(x, y) {
+    Foco()
+    Click(x, y)
+    Sleep 400
+}
+
+; ------------------------------------------------------------- leitura de tela
+Ler(x, y, w, h, zoom := 3) {
+    saida := A_Temp "\robo-" CHAVE "-ocr.txt"
+    try FileDelete(saida)
+    RunWait('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' A_ScriptDir '\ler-tela.ps1" '
+        . x " " y " " w " " h ' "' saida '" ' zoom, , "Hide")
+    r := []
+    if !FileExist(saida)
+        return r
+    for l in StrSplit(FileRead(saida, "UTF-8"), "`n", "`r") {
+        p := StrSplit(l, "|", , 5)
+        if (p.Length = 5)
+            r.Push({ x: Integer(p[1]), y: Integer(p[2]), w: Integer(p[3]), h: Integer(p[4]), t: p[5] })
     }
+    return r
+}
+
+Texto(linhas) {
     s := ""
-    for i, v in partes
-        s .= (i > 1 ? "," : "") . v
-    HttpReq("POST", "/api/dominio-agent/comparativo-status", '{"itens":[' . s . "]}")
+    for l in linhas
+        s .= l.t " / "
+    return s
 }
 
-RodarCiclo(compIni, compFim) {
-    global DOMINIO_WIN, T_ENTRE_EMPRESAS, SELECIONAR_MODULO
-    if !DominioAberto() {
-        Logar("ERRO: Dominio nao esta aberto - execucao cancelada.")
-        ReportarProgresso(true, 0, 0, "", true)
-        ReportarProgresso(false, 0, 0, "", false)
-        MsgBox("A Dominio nao esta aberta.`n`nAbra o Dominio Web, faca o login e tente de novo.", "Robo do Comparativo de Movimento", "Icon! T60")
-        return
-    }
-    empresas := PegarEmpresas()
-    total := empresas.Length
-    Logar("=== EXECUCAO: " . total . " empresa(s), periodo " . compIni . " a " . compFim . " ===")
-    ReportarProgresso(true, total, 0, "", true)      ; iniciando (limpa "executar agora" no site)
-    if (total = 0) {
-        ReportarProgresso(false, 0, 0, "", false)
-        return
-    }
-    if (ConexaoCaiu()) {
-        Logar("ERRO: Conexao do GO-Global caiu (reconectando) - execucao cancelada.")
-        ReportarProgresso(false, total, 0, "", false)
-        return
-    }
-    AtivarApp()                      ; traz o APP pra frente (nao o launcher)
-    Sleep 1500
-    Logar("Janelas: " . ListarJanelasDominio())
-    ; TRAVA: se o launcher (app fechado/sessao caiu) estiver na frente, cancela.
-    if NoLauncher() {
-        Logar("ERRO: Dominio no launcher (Lista de Programas) - app nao esta aberto. Cancelado.")
-        ReportarProgresso(false, total, 0, "", false)
-        return
-    }
-    if (SELECIONAR_MODULO) {
-        Logar("Selecionando modulo Contabilidade...")
-        SelecionarModulo()
-    }
-    FecharErroSistema()
-    resultados := []
-    feitas := 0
-    for e in empresas {
-        if (DevePararSite()) {           ; FREIO: usuario clicou "Parar robo" no site
-            Logar("=== PARADO pelo site (freio de emergencia) apos " . feitas . "/" . total . " ===")
-            break
+; A empresa ativa aparece no canto superior direito: "NOME - 137"
+EmpresaAtiva(codigo) {
+    lido := ""
+    ; 1o a linha inteira; depois so o pedaco do codigo, bem ampliado (com nome curto e codigo
+    ; afastado, ex. "JB RODRIGUES      - 14012", o OCR perde o codigo na linha inteira)
+    for r in [[290, 66, 285, 30, 3], [290, 66, 285, 30, 4], [80, 64, 76, 34, 8], [60, 64, 56, 34, 8], [90, 64, 86, 34, 8], [70, 64, 66, 34, 10]] {
+        for l in Ler(A_ScreenWidth - r[1], r[2], r[3], r[4], r[5]) {
+            lido .= l.t " / "
+            t := RegExReplace(l.t, "[\s.]")
+            t := StrReplace(StrReplace(StrReplace(t, "O", "0", true), "l", "1", true), "I", "1", true)
+            if RegExMatch(t, "[-–—¯−_~](\d+)$", &m) && m[1] = codigo
+                return true
         }
-        if (ConexaoCaiu()) {             ; streaming caiu -> para de clicar as cegas
-            Logar("=== PARADO: conexao do GO-Global caiu apos " . feitas . "/" . total . " ===")
-            break
+    }
+    Logar("   canto da tela: " lido "(esperava " codigo ")")
+    return false
+}
+
+; --------------------------------------------------------------------- passos
+; Aviso so informativo da Escrita Fiscal ("A integracao com o OnBalance sera descontinuada"): da OK
+FecharInfo() {
+    if !Aberta("info")
+        return false
+    Clicar(1470, 779)
+    Sleep 3000
+    return true
+}
+
+; Espera sumir qualquer janela inesperada (rotina automatica do Dominio etc.). Nao clica nela.
+TelaLivre() {
+    fim := A_TickCount + 15 * 60000
+    Loop {
+        if Limpa()
+            return
+        if FecharInfo()
+            continue
+        if (A_Index <= 3) {                       ; avisos simples fecham com Esc
+            Tecla("{Esc}")
+            Sleep 1200
+            continue
         }
-        if (feitas > 0)
-            Sleep T_ENTRE_EMPRESAS
-        ReportarProgresso(true, total, feitas, e.codigo . " - " . e.nome, false)
-        res := "falhou"
-        try {
-            res := ProcessarEmpresaVerificado(e.codigo, compIni, compFim)
-        } catch as err {
-            if (err.Message = "PARADO") {
-                Logar("=== PARADO pelo site (freio) no meio da empresa " . e.codigo . " apos " . feitas . "/" . total . " ===")
-                try LimparTelas()
+        if (A_Index = 4)
+            Logar("   janela inesperada: " SubStr(Texto(Ler(110, 135, 2340, 1170, 2)), 1, 600) " - aguardo fechar (ate 15 min)")
+        Status("Ha uma janela aberta no Dominio. Aguardando fechar...")
+        Checar()
+        if (A_TickCount > fim)
+            throw Error("uma janela inesperada continua aberta no Dominio")
+        Sleep 5000
+    }
+}
+
+FecharTudo() {
+    Foco()
+    if Limpa()
+        return
+    FecharInfo()
+    if Aberta("salvar")
+        Tecla("{Esc}"), Sleep(1200)
+    if Aberta("erro")
+        Clicar(1426, 775), Sleep(1500)
+    if Aberta("aviso")
+        Clicar(1334, 772), Sleep(1500)            ; OK do aviso
+    if InStr(TituloTela(), "[") || PreviaAberta() {
+        Clicar(49, 141)                           ; X pequeno da previa do relatorio
+        Sleep 2500
+    }
+    Loop 3 {
+        if !Aberta("param")
+            break
+        Clicar(FECHAR_X, FECHAR_Y)
+        Sleep 1500
+    }
+}
+
+; Previa do relatorio: folha branca encostada na barra lateral
+PreviaAberta() => PixelGetColor(2000, 1000) = 0xFFFFFF && PixelGetColor(2300, 1000) = 0xFFFFFF
+
+TrocarEmpresa(codigo) {
+    Clicar(1230, 1250)                            ; area vazia: da foco
+    Tecla("{F8}")
+    if !Esperar("troca", 20)
+        throw Error("a troca de empresa (F8) nao abriu")
+    Sleep 800
+    Tecla("^a")
+    Digitar(codigo)
+    Sleep 1800
+    Tecla("{Enter}")
+    fim := A_TickCount + 45000
+    Loop {
+        Sleep 500
+        if FecharInfo()
+            continue
+        if !Aberta("troca")
+            break
+        if (A_TickCount > fim)
+            throw Error("a troca de empresa nao fechou (o codigo existe neste modulo?)")
+    }
+    Sleep 4000
+    TelaLivre()                                   ; avisos de vencimento de contrato etc.
+    Loop 4 {
+        if EmpresaAtiva(codigo) {
+            TelaLivre()
+            return
+        }
+        Sleep 3000
+        TelaLivre()
+    }
+    throw Error("nao confirmei a empresa " codigo " no canto da tela")
+}
+
+; Le o menu Favoritos e clica no item certo, em qualquer posicao que ele esteja
+AbrirRelatorio() {
+    Loop 2 {
+        Clicar(FAV_X, 53)                           ; menu Favoritos
+        Sleep 1500
+        linhas := Ler(FAV_X - 36, 68, 420, 420)
+        for l in linhas {
+            if RegExMatch(l.t, ITEM_FAVORITO) {
+                Clicar(l.x + l.w // 2, l.y + l.h // 2)
+                if Esperar("param", 20) {
+                    Sleep 800
+                    return
+                }
                 break
             }
-            Logar("Empresa " . e.codigo . ": ERRO " . err.Message)
         }
-        if (res = "ok")
-            resultados.Push({ codigo: e.codigo, ok: true })
-        else if (res = "pular")
-            resultados.Push({ codigo: e.codigo, ok: false, erro: "Sem dados / tela nao abriu - pulada" })
+        Logar("   menu Favoritos lido: " Texto(linhas))
+        Tecla("{Esc}"), Tecla("{Esc}")
+        Sleep 1000
+    }
+    throw Error("nao achei '" NOME "' em Favoritos")
+}
+
+; "ok" = tem relatorio; "vazio" = Sem dados para emitir
+Gerar() {
+    PreencherParametros()
+    Logar("   tela de parametros: " Texto(Ler(LER_PARAM*)))
+    Clicar(OK_X, OK_Y)
+    fim := A_TickCount + 300000
+    pronto := 0
+    while (A_TickCount < fim) {
+        Checar()
+        Sleep 800
+        if Aberta("aviso") {
+            t := Texto(Ler(1150, 640, 270, 165))
+            if RegExMatch(t, "i)sem\s*dados|emitir")
+                return "vazio"
+            throw Error("aviso do Dominio: " t)
+        }
+        if Aberta("param") {                      ; o clique se perdeu
+            if (Mod(A_Index, 5) = 0)
+                Clicar(OK_X, OK_Y)
+            continue
+        }
+        if (PreviaAberta() && RegExMatch(Texto(Ler(66, 129, 1440, 130, 2)), "i)emiss.o|" TITULO_REL)) {
+            if (++pronto >= 2)
+                return "ok"
+        } else
+            pronto := 0
+    }
+    throw Error("o relatorio nao apareceu em 5 minutos")
+}
+
+; O OCR troca letras (leu "Relatonos" por "Relatorios"): aceita ate 3 diferencas
+Parecido(a, b) {
+    a := RegExReplace(StrLower(a), "[^\p{L}\d]"), b := RegExReplace(StrLower(b), "[^\p{L}\d]")
+    ant := []
+    Loop StrLen(b) + 1
+        ant.Push(A_Index - 1)
+    Loop Parse, a {
+        i := A_Index, ca := A_LoopField, cur := [i]
+        Loop Parse, b
+            cur.Push(Min(ant[A_Index + 1] + 1, cur[A_Index] + 1, ant[A_Index] + (ca = A_LoopField ? 0 : 1)))
+        ant := cur
+    }
+    return ant[ant.Length] <= 3
+}
+
+; Ctrl+D. Se o Dominio responder "Ocorreu um erro na gravacao do relatorio", da OK e pede de novo
+AbrirSalvar() {
+    Loop 3 {
+        if (CHAVE = "comparativo")                ; na Contabilidade: botao PDF da lateral
+            Clicar(33, 348)
         else
-            resultados.Push({ codigo: e.codigo, ok: false, erro: "PDF nao confirmado apos as tentativas" })
-        feitas++
-        ReportarProgresso(true, total, feitas, "", false)
+            Tecla("^d")
+        fim := A_TickCount + 90000
+        while (A_TickCount < fim) {
+            Checar()
+            if Aberta("salvar")
+                return
+            if Aberta("erro") {
+                Logar("   o Dominio avisou erro na gravacao do relatorio - dei OK e vou tentar salvar de novo")
+                Clicar(1426, 775)
+                if Esperar("salvar", 8)
+                    return
+                break
+            }
+            Sleep 500
+        }
     }
-    ReportarStatus(resultados)
-    ReportarProgresso(false, total, feitas, "", false)
-    Logar("=== EXECUCAO concluida (" . feitas . "/" . total . ") ===")
+    throw Error("a janela Salvar em PDF nao abriu")
 }
 
-; ==================================================================== MAIN
-Logar("=== Agente iniciado ===")
-SetTimer(FecharErroSistema, 400)     ; vigia do erro do chatbot, sempre ativo
-; Ao sair (Ctrl+Alt+Q, Reload, fechar): avisa o site que parou -> a barra do site reseta.
-OnExit(AoSair)
+IrParaPasta() {
+    nome := RegExReplace(PASTA, "^.*\\")
+    Loop 2 {
+        linhas := Ler(100, 54, 262, 28), lido := Texto(linhas)
+        for l in linhas
+            if Parecido(l.t, nome)
+                return
+        Logar("   pasta na janela de salvar: " lido)
+        if (A_Index = 2)
+            break
+        Clicar(52, 265)                           ; This PC
+        Sleep 4000
+        Tecla("+{Tab}")
+        Sleep 1500
+        for parte in StrSplit("client " StrLower(StrReplace(PASTA, ":")), "\") {
+            for ch in StrSplit(parte)
+                Foco(), SendText(ch), Sleep(80)
+            Sleep 1200
+            Tecla("{Enter}")
+            Sleep 4000
+        }
+    }
+    throw Error("a janela de salvar nao esta na pasta " nome)
+}
+
+Salvar(codigo, arquivo) {
+    if !EmpresaAtiva(codigo)
+        throw Error("empresa na tela diferente de " codigo " - nao salvei")
+    AbrirSalvar()
+    Sleep 2500
+    IrParaPasta()
+    Clicar(299, 388)                              ; campo File name
+    Tecla("{Home}")
+    Tecla("+{End}")
+    Digitar(arquivo)
+    Tecla("{Enter}")
+    fim := A_TickCount + 90000
+    while (A_TickCount < fim) {
+        Checar()
+        if FileExist(PASTA "\" arquivo) && FileGetSize(PASTA "\" arquivo) > 0 {
+            Sleep 1500
+            return
+        }
+        Sleep 1000
+    }
+    throw Error("o PDF nao apareceu na pasta")
+}
+
+; Confere a data dentro do PDF (usa o pdftotext do Git, se existir)
+ConferirPdf(caminho) {
+    exe := "C:\Program Files\Git\mingw64\bin\pdftotext.exe"
+    if !FileExist(exe)
+        return "sem conferencia do conteudo"
+    out := A_Temp "\robo-" CHAVE "-pdf.txt"
+    try FileDelete(out)
+    RunWait('"' exe '" -layout -enc UTF-8 "' caminho '" "' out '"', , "Hide")
+    t := FileExist(out) ? FileRead(out, "UTF-8") : ""
+    if !RegExMatch(t, PadraoPdf())
+        throw Error("o PDF nao esta com a data/periodo pedido")
+    return "data/periodo conferido"
+}
+
+Processar(codigo, tentativas) {
+    arquivo := NomeArquivo(codigo)
+    destino := PASTA "\" arquivo
+    guardado := ""
+    if FileExist(destino) {                       ; ja existe de hoje: guarda copia ate o novo dar certo
+        guardado := A_ScriptDir "\guardados\" A_TickCount "_" arquivo
+        FileMove(destino, guardado)
+    }
+    erro := "", res := ""
+    Loop tentativas {
+        try {
+            FecharTudo()
+            TelaLivre()
+            TrocarEmpresa(codigo)
+            AbrirRelatorio()
+            res := Gerar()
+            if (res = "ok") {
+                Salvar(codigo, arquivo)
+                Logar("   PDF salvo, " ConferirPdf(destino))
+            } else if !EmpresaAtiva(codigo)
+                throw Error("sem dados, mas a empresa na tela nao e a " codigo)
+            FecharTudo()
+            return { r: res, e: "" }
+        } catch as e {
+            erro := e.Message, res := ""
+            Logar("   tentativa " A_Index " falhou: " erro)
+            if FileExist(destino)                 ; salvou algo que nao passou na conferencia
+                FileMove(destino, A_ScriptDir "\guardados\SUSPEITO_" A_TickCount "_" arquivo)
+            if (PARAR != "" || ConexaoCaiu() || !JanelaPrincipal())
+                break
+            Sleep 3000
+        }
+    }
+    if (guardado != "" && !FileExist(destino))
+        FileMove(guardado, destino)
+    try FecharTudo()
+    return { r: "falhou", e: erro }
+}
+
+PreencherParametros() {
+    Clicar(1100, 644)                               ; periodo inicial
+    Tecla("{Home}")
+    Digitar(StrReplace(PER_INI, "/"))
+    Clicar(1343, 644)                               ; periodo final
+    Tecla("{Home}")
+    Digitar(StrReplace(PER_FIM, "/"))
+}
+NomeArquivo(codigo) => "comparativo_" codigo "_" StrReplace(PER_INI, "/") "_" StrReplace(PER_FIM, "/") ".pdf"
+PadraoPdf() => "i)\b01/" PER_INI "\s*(a|-)\s*" UltimoDia(PER_FIM)
+DescPeriodo() => ", periodo " PER_INI " a " PER_FIM
+
+; Periodo "MM/AAAA" mandado pelo site; sem site: janeiro ate o mes anterior
+DefinirPeriodo(body) {
+    global PER_INI, PER_FIM
+    PER_FIM := FormatTime(DateAdd(FormatTime(A_Now, "yyyyMM") "01", -1, "Days"), "MM/yyyy")
+    PER_INI := "01/" SubStr(PER_FIM, 4)
+    if RegExMatch(body, '"periodoFim":"(\d\d/\d{4})"', &f) && RegExMatch(body, '"periodoIni":"(\d\d/\d{4})"', &i)
+        PER_INI := i[1], PER_FIM := f[1]
+    ; em janeiro o padrao do site sai invertido (01/2027 a 12/2026): usa o ano do mes final
+    if (SubStr(PER_INI, 4) SubStr(PER_INI, 1, 2) > SubStr(PER_FIM, 4) SubStr(PER_FIM, 1, 2))
+        PER_INI := "01/" SubStr(PER_FIM, 4)
+}
+
+UltimoDia(mmaaaa) {
+    d := SubStr(mmaaaa, 4) SubStr(mmaaaa, 1, 2) "01"
+    return FormatTime(DateAdd(SubStr(DateAdd(d, 32, "Days"), 1, 6) "01", -1, "Days"), "dd/MM/yyyy")
+}
+
+; ------------------------------------------------------------ lista de empresas
+ListaEmpresas() {
+    r := []
+    if (TOKEN != "") {
+        body := Http("GET", "/api/dominio-agent/empresas-" CHAVE), pos := 1
+        while (pos := RegExMatch(body, '"codigoDominio":"(\d+)","nome":"((?:[^"\\]|\\.)*)"', &m, pos))
+            r.Push({ c: m[1], n: StrReplace(StrReplace(m[2], '\"', '"'), "\\", "\") }), pos += m.Len[0]
+        return r
+    }
+    for l in StrSplit(FileRead(A_ScriptDir "\empresas.txt", "UTF-8"), "`n", "`r")
+        if RegExMatch(l, "^\s*(\d+)\s*;?\s*(.*)$", &m)
+            r.Push({ c: m[1], n: m[2] })
+    return r
+}
+
+Diagnostico() {
+    s := "Tela " A_ScreenWidth "x" A_ScreenHeight " escala " Round(A_ScreenDPI / 96 * 100) "%`n"
+    p := JanelaPrincipal()
+    s .= "Dominio: " (p ? "aberto" : "NAO ENCONTRADO") "`n"
+    s .= "Barra de titulo: " TituloTela() "`n"
+    s .= "Tela limpa: " (Limpa() ? "sim" : "nao") "`n"
+    s .= "Canto direito: " Texto(Ler(A_ScreenWidth - 290, 66, 285, 30)) "`n"
+    Logar(s)
+    FileOpen(A_ScriptDir "\diagnostico.txt", "w", "UTF-8").Write(s)
+}
+
+; ------------------------------------------------------------------- principal
+; Clica no logo DOMINIO e escolhe o modulo pelo nome lido no menu
+EntrarNoModulo() {
+    if PreviaAberta() {
+        Clicar(49, 141)
+        Sleep 2500
+    }
+    TelaLivre()
+    Logar("entrando no modulo (estava em: " TituloTela() ")")
+    Clicar(49, 77)
+    Sleep 2500
+    linhas := Ler(50, 178, 125, 560)
+    for l in linhas {
+        if RegExMatch(l.t, MODULO_MENU) {
+            Clicar(l.x + l.w // 2, l.y + l.h // 2)
+            fim := A_TickCount + 60000
+            while (A_TickCount < fim) {
+                Aguardar(2000)
+                FecharInfo()
+                if RegExMatch(TituloTela(), MODULO_TITULO) {
+                    Aguardar(5000)
+                    TelaLivre()
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    Logar("menu de modulos lido: " Texto(linhas))
+    Tecla("{Esc}")
+    return false
+}
+
+; Traz o Dominio (no modulo certo) para a frente; se estiver fechado, espera voce abrir ate o prazo
+EsperarDominio(fim) {
+    global P_ATUAL
+    Loop {
+        Checar()
+        p := ConexaoCaiu() ? 0 : JanelaPrincipal()
+        if p {
+            try {
+                WinActivate("ahk_id " p)
+                WinMaximize("ahk_id " p)
+                Sleep 1500
+                t := TituloTela()
+                if RegExMatch(t, MODULO_TITULO)
+                    return
+                if RegExMatch(t, "i)vers.o") && EntrarNoModulo()
+                    return
+            }
+        }
+        if (A_TickCount > fim)
+            throw Error("o Dominio nao esta aberto na tela")
+        if (A_Index = 1)
+            Logar("aguardando o Dominio aberto e logado")
+        P_ATUAL := "Aguardando o Dominio ser aberto"
+        Status("Abra o Dominio e faca o login. Eu continuo sozinho.")
+        Aguardar(10000)
+    }
+}
+
+; Executa tudo: 1a passada em todas e depois repete so as que deram erro.
+; Devolve o texto do resultado.
+Executar(body := "") {
+    static trava := DllCall("CreateMutex", "ptr", 0, "int", 0, "str", "RoboDominioTela", "ptr")
+    global RODANDO, PARAR, P_TOTAL, P_FEITAS, P_ATUAL
+    NovoDia()
+    RODANDO := true, PARAR := "", P_TOTAL := 0, P_FEITAS := 0, P_ATUAL := "Preparando"
+    com := "", sem := "", motivo := "", nc := 0, ns := 0, fila := [], erros := Map()
+    DllCall("SetThreadExecutionState", "uint", 0x80000003)          ; nao deixa a tela apagar
+    Progresso(true, MODO_LIGADO)                                         ; avisa o site que comecou
+    comTrava := false
+    try {
+        while !comTrava {                                           ; nunca dois robos na tela ao mesmo tempo
+            x := DllCall("WaitForSingleObject", "ptr", trava, "uint", 0, "uint")
+            if (comTrava := (x = 0 || x = 0x80))
+                break
+            if (A_Index = 1)
+                Logar("esperando outro robo do Dominio terminar")
+            P_ATUAL := "Esperando outro robo terminar"
+            Status(P_ATUAL "...")
+            Aguardar(5000)
+        }
+        if (body = "" && UsaSite())
+            body := Http("GET", "/api/dominio-agent/" CHAVE "-comando")
+        DefinirPeriodo(body)
+        if !DirExist(PASTA)
+            throw Error("nao encontrei a pasta " PASTA " - abra o Google Drive")
+        if (A_ScreenWidth != 2560 || A_ScreenHeight != 1440 || A_ScreenDPI != 96)
+            throw Error("a tela precisa estar em 2560x1440, escala 100% (agora " A_ScreenWidth "x" A_ScreenHeight ", " Round(A_ScreenDPI / 96 * 100) "%)")
+        if (SO != "") {
+            for c in StrSplit(SO, ",", " ")
+                fila.Push({ c: c, n: "(teste)" })
+        } else
+            fila := ListaEmpresas()
+        if (fila.Length = 0)
+            throw Error("nenhuma empresa marcada para exportar")
+        P_TOTAL := fila.Length
+        Logar("Lista: " fila.Length " empresa(s), origem: " (SO != "" ? "teste" : TOKEN != "" ? "site" : "empresas.txt") DescPeriodo())
+        EsperarDominio(A_TickCount + 15 * 60000)
+        limite := 0
+        Loop {
+            rodada := A_Index, falhas := []
+            if (rodada > 1) {
+                if !limite
+                    limite := A_TickCount + Round(LIMITE_MIN * 60000)
+                if (A_TickCount >= limite) {
+                    motivo := "Repeti as que falharam por " LIMITE_MIN " minutos e parei."
+                    break
+                }
+                espera := Min([15, 60, 120, 300][Min(rodada - 1, 4)] * 1000, Max(1000, limite - A_TickCount))
+                P_ATUAL := "Vou repetir " fila.Length " empresa(s) com erro"
+                Status(P_ATUAL " (rodada " rodada ")")
+                Logar("--- rodada " rodada ": repetindo " fila.Length " com erro, em " espera // 1000 " s")
+                Aguardar(espera)
+                EsperarDominio(Max(limite, A_TickCount + 1000))
+            }
+            for i, e in fila {
+                P_ATUAL := e.c " - " e.n (rodada > 1 ? " (repeticao " rodada - 1 ")" : "")
+                Status(i "/" fila.Length "  " P_ATUAL "   (parar: Ctrl+Alt+Q)")
+                Logar(i "/" fila.Length " empresa " P_ATUAL)
+                Progresso(true)
+                try
+                    x := (ConexaoCaiu() || !JanelaPrincipal()) ? { r: "falhou", e: "o Dominio fechou ou a conexao caiu" }
+                        : Processar(e.c, rodada = 1 ? 2 : 1)
+                catch as er
+                    x := { r: "falhou", e: er.Message }
+                Logar("   resultado: " x.r " " x.e)
+                if (x.r = "falhou") {
+                    falhas.Push(e), erros[e.c] := x.e
+                    if (PARAR != "") {                              ; as que nem comecaram tambem ficam pendentes
+                        Loop fila.Length - i
+                            falhas.Push(fila[i + A_Index]), erros[fila[i + A_Index].c] := "nao processada"
+                        fila := falhas
+                        Checar()
+                    }
+                    continue
+                }
+                if (x.r = "ok")
+                    com .= "   " e.c " - " e.n "`n", nc++, Resultado(e.c, true)
+                else
+                    sem .= "   " e.c " - " e.n "`n", ns++, Resultado(e.c, false, "Sem dados para emitir")
+                P_FEITAS++
+            }
+            fila := falhas
+            if (fila.Length = 0)
+                break
+        }
+    } catch as err
+        motivo := err.Message
+    fal := ""
+    for e in fila {
+        m := erros.Has(e.c) ? erros[e.c] : "nao processada"
+        fal .= "   " e.c " - " e.n ": " m "`n"
+        if (m != "nao processada" && !InStr(m, "parado por"))      ; so erro de verdade vai para o site
+            Resultado(e.c, false, m)
+    }
+    rel := StrUpper(NOME) " - " FormatTime(A_Now, "dd/MM/yyyy HH:mm") "`n"
+        . (motivo != "" ? "ATENCAO: " motivo "`n" : "") "`n"
+        . "PDF SALVO (" nc ")`n" com "`nSEM DADOS PARA EMITIR (" ns ")`n" sem "`nFALTARAM (" fila.Length ")`n" fal
+    arq := A_ScriptDir "\logs\resultado_" FormatTime(A_Now, "yyyy-MM-dd_HHmmss") ".txt"
+    FileAppend(rel, arq, "UTF-8")
+    Logar("concluido: " nc " salvos, " ns " sem dados, " fila.Length " faltaram. " motivo)
+    RODANDO := false, PARAR := "", P_ATUAL := ""
+    if comTrava
+        DllCall("ReleaseMutex", "ptr", trava)
+    Progresso(false)                                                ; por ultimo: libera os outros robos
+    DllCall("SetThreadExecutionState", "uint", 0x80000000)
+    Status("")
+    return arq
+}
+
+PedirToken() {
+    global TOKEN
+    c := InputBox("Cole aqui o token do agente do Dominio.`nE o mesmo dos seus outros robos (linha AGENTE_TOKEN).`n`nEle fica guardado so neste computador, no config.ini.",
+        "Robo " NOME " - ligar ao site", "w460 h190 Password")
+    if (c.Result != "OK" || Trim(c.Value, " `t`"") = "")
+        return false
+    TOKEN := Trim(c.Value, " `t`"")
+    try Http("GET", "/api/dominio-agent/empresas-" CHAVE)
+    catch as e {
+        TOKEN := ""
+        MsgBox("Nao deu certo: " e.Message "`n`nConfira o token e tente de novo.", "Robo " NOME, "Icon! 0x40000")
+        return PedirToken()
+    }
+    IniWrite(TOKEN, CFG, "Robo", "Token")
+    return true
+}
+
+; Fica ligado: pergunta ao site a cada 10 s
+Ligado() {
+    global TOKEN
+    while (TOKEN = "")
+        if !PedirToken()
+            ExitApp
+    ultimo := ""
+    zerou := false
+    Loop {
+        aviso := "ligado, aguardando a ordem do site"
+        try {
+            if !zerou {                           ; ligar o robo nunca dispara um pedido antigo
+                Http("POST", "/api/dominio-agent/" CHAVE "/boot", "{}")
+                zerou := true
+            }
+            body := Http("GET", "/api/dominio-agent/" CHAVE "-comando")
+            if InStr(body, '"deveRodar":true')
+                Executar(body)
+        } catch as e {
+            aviso := "sem contato com o site: " e.Message
+        }
+        if (aviso != ultimo) {
+            Logar(aviso)
+            ultimo := aviso
+        }
+        A_IconTip := "Robo " NOME ": " SubStr(aviso, 1, 100)
+        Sleep 10000
+    }
+}
+
 AoSair(*) {
-    try ReportarProgresso(false, 0, 0, "", false)
+    if RODANDO
+        Progresso(false)
 }
+OnExit(AoSair)
 
-; STANDBY no boot: ao abrir o robo, avisa o site e zera os gatilhos pendentes (um "Executar agora"
-; antigo, o intervalo automatico "vencido", a agenda do dia ja vencida). Assim ABRIR o robo nunca
-; dispara execucao -> so roda em comando NOVO do site ("Executar agora") ou no proximo horario/intervalo.
-HttpReq("POST", "/api/dominio-agent/comparativo/boot")
-
-Loop {
-    body := HttpReq("GET", "/api/dominio-agent/comparativo-comando")
-    AtualizarTempos(body)
-    if (InStr(body, '"deveRodar":true')) {
-        compIni := ExtrairStr(body, "periodoIni")
-        compFim := ExtrairStr(body, "periodoFim")
-        if (compIni = "" || compFim = "")
-            CalcularPeriodo(&compIni, &compFim)   ; fallback se o site nao mandou
-        RodarCiclo(compIni, compFim)
-    }
-    Sleep POLL_SEGUNDOS * 1000
+if (Arg("/diagnostico") != "") {
+    Diagnostico()
+    ExitApp
 }
+if MODO_LIGADO
+    Ligado()
+arq := Executar()
+Run('notepad.exe "' arq '"')
+if UsaSite()                                      ; volta a ficar ligado, esperando o site
+    Run('"' A_AhkPath '" "' A_ScriptFullPath '" /ligado')
+ExitApp

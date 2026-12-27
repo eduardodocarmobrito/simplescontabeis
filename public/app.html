@@ -30129,24 +30129,20 @@ function renderCfgDomRelatorios(box, sub, dados){
     </div>
     <div class="card" id="cardRoboComp">
       <h3>Robô do Comparativo de Movimento</h3>
-      <p style="font-size:12px; color:var(--ink-soft); margin-top:-6px;">
-        Gera o Comparativo de Movimento de cada empresa marcada (em <b>Empresas › Editar</b> → "Exportar Comparativo
-        de Movimento diariamente", com o Código do Domínio preenchido) direto no Domínio e salva na pasta do Google
-        Drive acima. Controle o robô aqui.
-      </p>
       <div id="roboCompStatus" style="font-size:13px; margin-bottom:8px;">Carregando…</div>
-      <div class="row" style="align-items:center; gap:10px; flex-wrap:wrap;">
-        <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="roboCompAgendaAtivo"> Rodar automaticamente todo dia às</label>
-        <input type="number" class="inp" id="roboCompAgendaHora" min="0" max="23" style="width:54px;"> :
-        <input type="number" class="inp" id="roboCompAgendaMinuto" min="0" max="59" style="width:54px;">
-        <span style="font-size:11.5px; color:var(--ink-soft);">(horário de Brasília)</span>
-      </div>
       <div class="row" style="margin-top:8px; align-items:center; gap:8px; flex-wrap:wrap;">
         <span style="font-size:12.5px; color:var(--ink-soft);">Período (mm/aaaa) de</span>
         <input id="roboCompPerIni" class="inp" style="width:85px;">
         <span style="font-size:12.5px; color:var(--ink-soft);">até</span>
         <input id="roboCompPerFim" class="inp" style="width:85px;">
         <span style="font-size:11.5px; color:var(--ink-soft);">— em branco = padrão (01/ano vigente até a competência anterior).</span>
+      </div>
+      <div style="display:none;">
+      <div class="row" style="align-items:center; gap:10px; flex-wrap:wrap;">
+        <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="roboCompAgendaAtivo"> Rodar automaticamente todo dia às</label>
+        <input type="number" class="inp" id="roboCompAgendaHora" min="0" max="23" style="width:54px;"> :
+        <input type="number" class="inp" id="roboCompAgendaMinuto" min="0" max="59" style="width:54px;">
+        <span style="font-size:11.5px; color:var(--ink-soft);">(horário de Brasília)</span>
       </div>
       <p style="font-size:11.5px; color:var(--ink-soft); margin:8px 0 0;">Os dois robôs mexem no mesmo Domínio, então nunca rodam juntos: assim que um termina, o outro já pode começar — em sequência, sem espera. O Comparativo tem prioridade.</p>
       <div style="margin-top:10px; overflow-x:auto;">
@@ -30163,10 +30159,15 @@ function renderCfgDomRelatorios(box, sub, dados){
       </div>
       <div class="row" style="margin-top:8px;">
         <button class="btn primary" id="btnRoboCompSalvar" disabled>Salvar</button>
-        <button class="btn" id="btnRoboCompExecutar">Executar agora</button>
+        <button class="btn" id="btnRoboCompExecutarAntigo">Executar agora</button>
         <button class="btn" id="btnRoboCompParar" style="background:#c0392b; border-color:#c0392b; color:#fff;" title="Freia o robô imediatamente (aborta a execução em andamento e desliga o automático)">⛔ Parar robô</button>
         <button class="btn" id="btnRoboCompMarcadas">📋 Empresas marcadas / resultado</button>
-        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/comparativo-movimento/robo" download>⬇ Baixar robô (instalar em outro servidor)</a>':''}
+        
+      </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn primary" id="btnRoboCompExecutar">▶ Ligar robô</button>
+        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/comparativo-movimento/robo" download>⬇ Baixar robô</a>':''}
       </div>
       <div id="roboCompProgresso" style="margin-top:12px;"></div>
       <div id="roboCompCadastroDiag" style="margin-top:12px;"></div>
@@ -30209,20 +30210,17 @@ function renderCfgDomRelatorios(box, sub, dados){
     </div>
     <div class="card" id="cardRoboDemo">
       <h3>Robô do Demonstrativo Mensal</h3>
-      <p style="font-size:12px; color:var(--ink-soft); margin-top:-6px;">
-        Gera o Demonstrativo Mensal de cada empresa marcada (em <b>Empresas › Editar</b> → "Exportar Demonstrativo
-        Mensal", com o Código do Domínio preenchido) no módulo <b>Escrita Fiscal</b> e salva na pasta do Google Drive acima.
-      </p>
       <div id="roboDemoStatus" style="font-size:13px; margin-bottom:8px;">Carregando…</div>
-      <div class="row" style="align-items:center;">
-        <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="roboDemoEncadeado"> Começar sozinho assim que a Programação de Férias terminar a execução (rodar em sequência)</label>
-      </div>
       <div class="row" style="margin-top:8px; align-items:center; gap:8px; flex-wrap:wrap;">
         <span style="font-size:12.5px; color:var(--ink-soft);">Período (mm/aaaa) de</span>
         <input id="roboDemoPerIni" class="inp" style="width:85px;">
         <span style="font-size:12.5px; color:var(--ink-soft);">até</span>
         <input id="roboDemoPerFim" class="inp" style="width:85px;">
         <span style="font-size:11.5px; color:var(--ink-soft);">— em branco = padrão do diálogo (01/ano vigente até o mês atual).</span>
+      </div>
+      <div style="display:none;">
+      <div class="row" style="align-items:center;">
+        <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="roboDemoEncadeado"> Começar sozinho assim que a Programação de Férias terminar a execução (rodar em sequência)</label>
       </div>
       <p style="font-size:11.5px; color:var(--ink-soft); margin:8px 0 0;">Os três robôs mexem no mesmo Domínio, então nunca rodam juntos. O Demonstrativo tem a menor prioridade: cede ao Comparativo e à Programação de Férias.</p>
       <div style="margin-top:10px; overflow-x:auto;">
@@ -30239,10 +30237,15 @@ function renderCfgDomRelatorios(box, sub, dados){
       </div>
       <div class="row" style="margin-top:8px;">
         <button class="btn primary" id="btnRoboDemoSalvar" disabled>Salvar</button>
-        <button class="btn" id="btnRoboDemoExecutar">Executar agora</button>
+        <button class="btn" id="btnRoboDemoExecutarAntigo">Executar agora</button>
         <button class="btn" id="btnRoboDemoParar" style="background:#c0392b; border-color:#c0392b; color:#fff;" title="Freia o robô imediatamente">⛔ Parar robô</button>
         <button class="btn" id="btnRoboDemoMarcadas">📋 Empresas marcadas / resultado</button>
-        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/demonstrativo-mensal/robo" download>⬇ Baixar robô (instalar em outro servidor)</a>':''}
+        
+      </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn primary" id="btnRoboDemoExecutar">▶ Ligar robô</button>
+        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/demonstrativo-mensal/robo" download>⬇ Baixar robô</a>':''}
       </div>
       <div id="roboDemoProgresso" style="margin-top:12px;"></div>
     </div>

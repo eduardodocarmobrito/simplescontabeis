@@ -1,57 +1,38 @@
-ROBO "COMPARATIVO DE MOVIMENTO" - DOMINIO WEB (modo AGENTE)
-============================================================
+﻿INSTALAR: descompacte numa pasta fixa e de dois cliques em instalar-atalhos.bat
+(cria os atalhos e liga junto com o Windows).
 
-O QUE ELE FAZ
--------------
-Fica rodando no servidor Windows onde o Dominio esta instalado e, sozinho,
-PERGUNTA AO SITE a cada 10 segundos se deve rodar. Ele roda quando:
-  - Voce clica "Executar agora" em Configuracoes > Relatorios > Robo do
-    Comparativo de Movimento; ou
-  - O modo automatico esta ligado e passou o intervalo configurado (ex.: 15 min).
+ROBO DO COMPARATIVO DE MOVIMENTO
 
-Ao rodar, ele puxa do site as empresas marcadas (Empresas > Editar > "Exportar
-Comparativo de Movimento diariamente", com o Codigo do Dominio preenchido),
-gera o Comparativo de cada uma no Dominio, salva o PDF na pasta do Google Drive
-(Relatorios Dominio) e REPORTA O PROGRESSO pro site (barra empresa a empresa).
-A Importacao de Relatorios do site le esses PDFs automaticamente.
+COMO USAR
+1) Abra o Dominio Web e faca o login (qualquer modulo: ele entra sozinho em Contabilidade).
+2) De dois cliques em "Robo Comparativo" na Area de Trabalho.
+3) Nao use o mouse nem o teclado ate abrir o resultado no Bloco de Notas.
+   Parar: Ctrl+Alt+Q      Pausar/continuar: Ctrl+Alt+P   (so enquanto ele trabalha)
 
-INSTALACAO (1x)
----------------
-1) Instale o AutoHotkey v2 (gratis): https://www.autohotkey.com
-2) Abra o arquivo robo-comparativo.ahk num editor de texto e cole, na linha
-   AGENTE_TOKEN, o token do agente do Dominio (o mesmo usado pelo agente do
-   Dominio Web / variavel DOMINIO_AGENT_TOKEN do site).
-3) Deixe estes PRE-REQUISITOS prontos no Dominio, 1x na mao:
-   - Dominio ABERTO e LOGADO.
-   - Tela de troca de empresa (F8) deixada no modo "Codigo" (ele lembra).
-   - "Comparativo de Movimento" adicionado ao menu FAVORITOS do Dominio.
-   - A janela "Salvar em PDF" configurada 1x pra pasta certa nao e necessario:
-     o robo navega sozinho ate Client G (N:) > Meu Drive > Relatorios Dominio.
-4) IMPORTANTE: enquanto o robo trabalha, NAO pode ter outra janela (Explorer,
-   navegador) cobrindo o canto SUPERIOR ESQUERDO da tela - e onde a janela
-   "Salvar em PDF" abre. Deixe so o Dominio na frente.
+O QUE ELE FAZ, PARA CADA EMPRESA
+F8 > codigo > confere a empresa no canto da tela > Favoritos > Comparativo de Movimentos >
+digita o periodo > OK > espera o relatorio aparecer > salva o PDF como
+comparativo_<codigo>_MMAAAA_MMAAAA.pdf em G:\Meu Drive\Relatorios Dominio
+> confere se o periodo dentro do PDF esta certo.
+Periodo: o que estiver no site; sem isso, janeiro ate o mes anterior.
+Se o Dominio avisar "erro na gravacao do relatorio", ele da OK e tenta de novo.
 
-COMO RODAR
-----------
-- Manual: de duplo-clique no robo-comparativo.ahk. Ele fica em segundo plano
-  perguntando ao site. Controle tudo pela tela do site.
-- Para SAIR: Ctrl+Alt+Q.
+MODO LIGADO (o site manda rodar)
+- Inicia com o Windows e pergunta ao site a cada 10 segundos se deve rodar.
+- Religar: atalho "Robo Comparativo Ligado". Desligar: botao direito no icone verde
+  "H" perto do relogio > Exit.
+- Token: usa o que ja esta guardado no robo de Ferias. Se quiser um proprio,
+  preencha Token= no config.ini.
+- O computador precisa estar ligado, desbloqueado e com o Dominio logado.
+- Se outro robo novo estiver trabalhando, ele espera a vez.
 
-INICIAR SOZINHO NO LOGIN (Agendador de Tarefas do Windows)
-----------------------------------------------------------
-1) Abra o "Agendador de Tarefas".
-2) Criar Tarefa (nao "basica").
-   - Geral: marque "Executar somente quando o usuario estiver conectado".
-   - Disparadores: Novo > "Ao fazer logon".
-   - Acoes: Novo > "Iniciar um programa":
-       Programa:  C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe
-       Argumentos: "C:\caminho\para\robo-comparativo.ahk"   (com aspas)
-   - Condicoes: desmarque "Iniciar a tarefa somente se o computador estiver
-     usando energia CA" (se for notebook).
-3) OK. No proximo login o robo sobe sozinho.
-   (Ou rode o instalar-agendador.bat que acompanha, ajustando os caminhos.)
+EMPRESAS QUE DERAM ERRO
+Repete no final so as que falharam, ate dar certo ou ate 2 horas
+(LimiteRepeticaoMinutos no config.ini). "Sem dados" nao e erro.
 
-SEGURANCA
----------
-- O token da acesso so pra listar as empresas marcadas, reportar progresso e
-  status. Nao compartilhe o .ahk depois de colar o token.
+PRECISA ESTAR ASSIM
+Tela 2560x1440, escala 100%; "Comparativo de Movimentos" nos Favoritos; Google Drive aberto (G:).
+
+ARQUIVOS
+logs\       historico e resultado de cada execucao
+guardados\  PDFs substituidos ou suspeitos (nada e apagado)
