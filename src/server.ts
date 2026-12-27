@@ -7930,7 +7930,7 @@ function zipPastaRoboComToken(zip: any, pasta: string, sub = "") {
     const full = path.join(pasta, nome);
     if (fs.statSync(full).isDirectory()) { zipPastaRoboComToken(zip, full, sub ? sub + "/" + nome : nome); continue; }
     const destino = sub ? sub + "/" + nome : nome;
-    if (nome.toLowerCase().endsWith(".ahk") && DOMINIO_AGENT_TOKEN) {
+    if (/\.(ahk|ini)$/i.test(nome) && DOMINIO_AGENT_TOKEN) {
       const conteudo = fs.readFileSync(full, "utf8").split("COLE_AQUI_O_TOKEN_DO_AGENTE").join(DOMINIO_AGENT_TOKEN);
       zip.append(conteudo, { name: destino });
     } else {

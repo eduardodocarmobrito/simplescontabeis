@@ -30173,12 +30173,9 @@ function renderCfgDomRelatorios(box, sub, dados){
     </div>
     <div class="card" id="cardRoboFerias">
       <h3>Robô da Programação de Férias</h3>
-      <p style="font-size:12px; color:var(--ink-soft); margin-top:-6px;">
-        Gera a Programação de Férias (módulo Folha) de cada empresa marcada (em <b>Empresas › Editar</b> →
-        "Exportar Programação de Férias", com o Código do Domínio preenchido) e salva na pasta do Google Drive acima.
-        Usa sempre a <b>data de hoje</b> como data-base do cálculo.
-      </p>
       <div id="roboFeriasStatus" style="font-size:13px; margin-bottom:8px;">Carregando…</div>
+      <!-- Robô novo (2026-12-26): configurações antigas ficam ocultas; os ids continuam aqui pros handlers. -->
+      <div style="display:none;">
       <div class="row" style="align-items:center; gap:10px; flex-wrap:wrap;">
         <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="roboFeriasEncadeado"> Começar sozinho assim que o robô do Comparativo terminar a execução agendada dele</label>
       </div>
@@ -30198,10 +30195,15 @@ function renderCfgDomRelatorios(box, sub, dados){
       </div>
       <div class="row" style="margin-top:8px;">
         <button class="btn primary" id="btnRoboFeriasSalvar" disabled>Salvar</button>
-        <button class="btn" id="btnRoboFeriasExecutar">Executar agora</button>
+        <button class="btn" id="btnRoboFeriasExecutarAntigo">Executar agora</button>
         <button class="btn" id="btnRoboFeriasParar" style="background:#c0392b; border-color:#c0392b; color:#fff;" title="Freia o robô imediatamente (aborta a execução em andamento e desliga o automático)">⛔ Parar robô</button>
         <button class="btn" id="btnRoboFeriasMarcadas">📋 Empresas marcadas / resultado</button>
-        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/programacao-ferias/robo" download>⬇ Baixar robô (instalar em outro servidor)</a>':''}
+        
+      </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn primary" id="btnRoboFeriasExecutar">▶ Ligar robô</button>
+        ${STATE.user.perfil==='Administrador'?'<a class="btn" href="/api/empresas/programacao-ferias/robo" download>⬇ Baixar robô</a>':''}
       </div>
       <div id="roboFeriasProgresso" style="margin-top:12px;"></div>
     </div>

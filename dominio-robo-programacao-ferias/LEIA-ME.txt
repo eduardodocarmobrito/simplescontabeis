@@ -1,51 +1,50 @@
-ROBO "PROGRAMACAO DE FERIAS" - DOMINIO FOLHA (modo AGENTE)
-==========================================================
+﻿INSTALAR: descompacte numa pasta fixa (ex.: C:\Users\<voce>\Robo-Programacao-Ferias)
+e de dois cliques em instalar-atalhos.bat (cria os atalhos e liga com o Windows).
 
-O QUE ELE FAZ
--------------
-Fica rodando no servidor Windows onde o Dominio esta instalado e, sozinho,
-PERGUNTA AO SITE a cada 10 segundos se deve rodar. Ele roda quando:
-  - Voce clica "Executar agora" em Configuracoes > Relatorios > Robo da
-    Programacao de Ferias; ou
-  - O modo automatico esta ligado e passou o intervalo configurado (ex.: 15 min).
+ROBO DA PROGRAMACAO DE FERIAS
 
-Ao rodar, ele puxa do site as empresas marcadas (Empresas > Editar > "Exportar
-Programacao de Ferias", com o Codigo do Dominio preenchido), gera a Programacao
-de Ferias de cada uma no modulo FOLHA do Dominio, salva o PDF na pasta do Google
-Drive (Relatorios Dominio) e REPORTA O PROGRESSO pro site (barra empresa a
-empresa). A tela "Programacao de Ferias" em Relatorios le esses PDFs.
+COMO USAR
+1) Abra o Dominio Web, entre no modulo FOLHA e faca o login.
+2) De dois cliques em "Robo Ferias" na Area de Trabalho.
+3) Nao use o mouse nem o teclado ate abrir o resultado no Bloco de Notas.
+   Parar: Ctrl+Alt+Q      Pausar/continuar: Ctrl+Alt+P
 
-DIFERENCAS PRO ROBO DO COMPARATIVO
-----------------------------------
-- Modulo: FOLHA (nao Contabilidade).
-- Favoritos: "Programacao de Ferias" (2o item do submenu).
-- Tela de parametros: so clica OK (a "Data base para o calculo" ja vem com a
-  data de hoje por padrao). Sem periodo MM/AAAA.
-- Nome do arquivo: Programacao_de_Ferias_<codigo>_<DDMMAAAA de hoje>.pdf
+O QUE ELE FAZ, PARA CADA EMPRESA
+F8 > digita o codigo > confere o codigo no canto da tela > Favoritos >
+Programacao de Ferias > digita a data de hoje > OK > Ctrl+D > salva como
+programacao_de_ferias_<codigo>_<ddmmaaaa>.pdf em G:\Meu Drive\Relatorios Dominio
+> confere se o PDF chegou e se a data base esta certa.
+Se algo falhar, tenta 2 vezes, segue para a proxima e volta nela no final.
 
-INSTALACAO (1x)
----------------
-1) Instale o AutoHotkey v2 (gratis): https://www.autohotkey.com
-2) Abra o robo-programacao-ferias.ahk num editor e cole, na linha AGENTE_TOKEN,
-   o token do agente do Dominio (mesmo do site / variavel DOMINIO_AGENT_TOKEN).
-3) Deixe estes PRE-REQUISITOS prontos no Dominio, 1x na mao:
-   - Dominio ABERTO e LOGADO.
-   - Tela de troca de empresa (F8) no modo "Codigo".
-   - "Programacao de Ferias" adicionado ao menu FAVORITOS (modulo Folha).
-4) IMPORTANTE: enquanto o robo trabalha, NAO pode ter outra janela cobrindo o
-   canto SUPERIOR ESQUERDO da tela - e onde a janela "Salvar em PDF" abre.
+MODO LIGADO (o site manda rodar)
+- Inicia sozinho com o Windows (icone verde "H" perto do relogio) e pergunta ao
+  site a cada 10 segundos se deve rodar.
+- Para mandar: no site, Configuracoes > Robo da Programacao de Ferias >
+  "Ligar robo".
+- O TOKEN do agente ja vem preenchido no config.ini quando voce baixa pelo site.
+- O computador precisa estar ligado, desbloqueado, com o Dominio Folha aberto e
+  logado. Se o Dominio estiver fechado, ele espera 15 minutos voce abrir.
+- Para desligar: Ctrl+Alt+Q com ele parado. Religar: atalho "Robo Ferias Ligado".
+- Depois de rodar pelo atalho "Robo Ferias", ele volta sozinho ao modo ligado.
 
-COMO RODAR
-----------
-- Manual: duplo-clique no robo-programacao-ferias.ahk. Controle tudo pelo site.
-- Para SAIR: Ctrl+Alt+Q.
+EMPRESAS QUE DERAM ERRO
+Terminada a lista, ele repete so as que falharam, quantas vezes for preciso, ate
+dar certo ou ate 2 horas (LimiteRepeticaoMinutos no config.ini). O que ainda
+faltar aparece no resultado e no site. "Sem dados" nao e erro e nao se repete.
+DE ONDE VEM A LISTA DE EMPRESAS
+- Com Token no config.ini: as empresas marcadas no site, na hora.
+- Sem Token: o arquivo empresas.txt (codigo;nome, uma por linha).
+O Token e o mesmo dos outros robos do Dominio. Nao mande esse arquivo a ninguem.
 
-INICIAR SOZINHO NO LOGIN
-------------------------
-Rode o instalar-agendador.bat (como Administrador) ou crie a tarefa no
-Agendador apontando pra:
-    C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe
-    "C:\caminho\para\robo-programacao-ferias.ahk"
+PRECISA ESTAR ASSIM
+- Tela 2560x1440, escala 100%.
+- F8 no modo "Codigo"; "Programacao de Ferias" nos Favoritos.
+- Google Drive aberto (pasta G:).
+- Nao rodar junto com outro robo do Dominio.
 
-OBS: pode rodar junto com o robo do Comparativo (sao dois agentes, cada um
-pergunta ao site pela sua propria fila).
+O QUE ELE NAO FAZ
+- Nao faz login e nao desmarca empresas no site: as sem dados saem no resultado.
+
+ARQUIVOS
+logs\       historico e resultado de cada execucao
+guardados\  PDFs substituidos ou suspeitos (nada e apagado)
