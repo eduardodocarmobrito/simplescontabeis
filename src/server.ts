@@ -25,7 +25,7 @@ import { MODELOS_CONTRATO_PRONTOS } from "./contrato-modelos-prontos";
 import * as reformaAuditoria from "./reforma-auditoria";
 import { gerarPdfRelatorioReforma } from "./reforma-relatorio";
 import { gerarPdfFichasReforma, FornecedorFicha } from "./reforma-fichas";
-import { gerarPdfNotificacaoFornecedores, gerarPdfMapaNcm } from "./reforma-notificacao";
+import { gerarPdfNotificacaoFornecedores, gerarPdfMapaNcm, gerarPdfTabelaTimbrado } from "./reforma-notificacao";
 import * as reformaDiagnostico from "./reforma-diagnostico";
 import * as reformaDiagPdf from "./reforma-diagnostico-pdf";
 import * as danfse from "./danfse";
@@ -35552,6 +35552,21 @@ function brandingConfig(escritorioId: number): { logoPath: string | null; logoCl
 // Usado pelas rotas que geram PDF (contratos, relatórios da Reforma Tributária etc.) — resolve o
 // papel timbrado PRÓPRIO do escritório, com fallback pro padrão do Simples Contábeis dentro do
 // próprio contratos.timbradoDataUri() quando não houver path configurado.
+// PDF do Rastro dos certificados com o timbrado do escritório (as linhas vêm já filtradas da tela).
+app.post("/api/certificados/rastro/pdf", blockCliente, requireAdmin, async (req, res) => {
+  try {
+    const user = (req as any).user;
+    const b = req.body || {};
+    const linhas = (Array.isArray(b.linhas) ? b.linhas : []).slice(0, 5000).map((l: any) => (Array.isArray(l) ? l.slice(0, 6) : []));
+    const cab = [{ nome: "Quando", largura: "13%" }, { nome: "Colaborador", largura: "13%" }, { nome: "Empresa", largura: "17%" }, { nome: "O quê", largura: "27%" }, { nome: "Computador", largura: "11%" }, { nome: "Programa / janela", largura: "19%" }];
+    const pdf = await gerarPdfTabelaTimbrado("Rastro dos certificados digitais", String(b.subtitulo || "").slice(0, 300), cab, linhas, contratos.timbradoDataUri(timbradoParaEscritorio(user.escritorioId)));
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="rastro-certificados.pdf"`);
+    res.send(pdf);
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
 function timbradoParaEscritorio(escritorioId: number): string | null {
   return brandingConfig(escritorioId).timbradoPath;
 }

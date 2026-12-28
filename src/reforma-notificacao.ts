@@ -154,3 +154,14 @@ export function htmlMapaNcm(emp: { nome: string; cnpj: string }, periodo: { de: 
 export function gerarPdfMapaNcm(...args: Parameters<typeof htmlMapaNcm>) {
   return pdf(htmlMapaNcm(...args));
 }
+
+// Tabela genérica com o timbrado do escritório (ex.: Rastro dos certificados digitais). Cada célula é
+// texto puro (escapado aqui) ou { t, s } = texto principal + linha menor embaixo.
+export function gerarPdfTabelaTimbrado(titulo: string, subtitulo: string, cabecalhos: { nome: string; largura: string }[], linhas: any[][], timbrado: string | null) {
+  const cel = (c: any) => (c && typeof c === "object" ? `${esc(c.t)}${c.s ? `<br><span class="mut">${esc(c.s)}</span>` : ""}` : esc(c));
+  const corpo = `<h1>${esc(titulo)}</h1><p class="sub">${esc(subtitulo)}</p>
+    <table class="t"><colgroup>${cabecalhos.map((h) => `<col style="width:${esc(h.largura)}">`).join("")}</colgroup>
+      <thead><tr>${cabecalhos.map((h) => `<th>${esc(h.nome)}</th>`).join("")}</tr></thead>
+      <tbody>${linhas.length ? linhas.map((l) => `<tr>${l.map((c) => `<td>${cel(c)}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${cabecalhos.length}">Nada registrado.</td></tr>`}</tbody></table>`;
+  return pdf(pagina(corpo, titulo, "", timbrado));
+}

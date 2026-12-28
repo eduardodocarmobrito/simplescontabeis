@@ -21544,23 +21544,19 @@ async function renderCertRastro(){
   document.getElementById('btnCertRasPdf').addEventListener('click', ()=>certRastroPdf());
   carregar();
 }
-function certRastroPdf(){
+async function certRastroPdf(){
   const f = CERT_RASTRO_F;
   const periodo = (f.de?fmtDate(f.de):'início')+' a '+(f.ate?fmtDate(f.ate):'hoje');
-  const linhas = CERT_RASTRO_ITENS.map(r=>`<tr><td>${esc(fmtDateHora(r.quando))}</td><td>${esc(r.colaborador||'—')}</td><td>${esc(r.empresa||'—')}</td><td>${esc(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)}${r.operacoes>1?' ('+r.operacoes+')':''}${r.detalhe?'<br><small>'+esc(r.detalhe)+'</small>':''}${r.arquivoNome?'<br><small>Arquivo: '+esc(r.arquivoNome)+'</small>':''}</td><td>${esc(r.computador||'—')}</td><td>${esc((r.processo?r.processo+' — ':'')+(r.janela||''))}</td></tr>`).join('');
-  const w = window.open('', '_blank');
-  if(!w){ toast('Libere as janelas pop-up para gerar o PDF.','err'); return; }
-  w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Rastro dos certificados digitais</title><style>
-    body{font-family:Inter,Arial,sans-serif;color:#1f2a37;margin:24px;font-size:11px}
-    h1{font-size:17px;margin:0 0 2px;color:#0f5132} .sub{color:#667085;margin-bottom:14px}
-    table{width:100%;border-collapse:collapse} th{background:#0f5132;color:#fff;text-align:left;padding:6px;font-size:10.5px}
-    td{padding:5px 6px;border-bottom:1px solid #e5e7eb;vertical-align:top;text-align:left} tr:nth-child(even) td{background:#f6f8f7}
-    small{color:#667085} @page{size:A4 landscape;margin:12mm}
-  </style></head><body><h1>Rastro dos certificados digitais</h1>
-  <div class="sub">Período: ${esc(periodo)} · ${CERT_RASTRO_ITENS.length} registro(s) · gerado em ${esc(new Date().toLocaleString('pt-BR'))}</div>
-  <table><thead><tr><th>Quando</th><th>Colaborador</th><th>Empresa</th><th>O quê</th><th>Computador</th><th>Programa / janela</th></tr></thead><tbody>${linhas||'<tr><td colspan="6">Nada registrado.</td></tr>'}</tbody></table>
-  <script>setTimeout(()=>print(),300)<\/script></body></html>`);
-  w.document.close();
+  const linhas = CERT_RASTRO_ITENS.map(r=>[fmtDateHora(r.quando), r.colaborador||'—', r.empresa||'—',
+    { t:(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)+(r.operacoes>1?' ('+r.operacoes+')':''), s:[r.detalhe, r.arquivoNome?'Arquivo: '+r.arquivoNome:''].filter(Boolean).join(' · ') },
+    r.computador||'—', (r.processo?r.processo+' — ':'')+(r.janela||'')]);
+  const btn = document.getElementById('btnCertRasPdf'); if(btn) btn.disabled = true;
+  try{
+    const r = await fetch('/api/certificados/rastro/pdf', { method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ subtitulo:'Período: '+periodo+' · '+linhas.length+' registro(s) · gerado em '+new Date().toLocaleString('pt-BR'), linhas }) });
+    if(!r.ok){ let m='Não foi possível gerar o PDF.'; try{ m=(await r.json()).error||m; }catch{} throw new Error(m); }
+    const blob = await r.blob(); window.open(URL.createObjectURL(blob), '_blank');
+  }catch(e){ toast(e.message,'err'); }
+  finally{ if(btn) btn.disabled = false; }
 }
 async function certAgenteCardHtml(){
   let c = { maxMaquinas:2, offlineDias:3, copiarDocumentos:true };
