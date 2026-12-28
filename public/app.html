@@ -30301,7 +30301,7 @@ function renderCfgDomRelatorios(box, sub, dados){
   sub.innerHTML = `
     <div class="card">
       <h3>Executar todos os robôs agora</h3>
-      <p style="font-size:12px; color:var(--ink-soft); margin-top:-6px;">Pede a execução dos três robôs abaixo em sequência — Comparativo, depois Férias, depois Demonstrativo (mesma ordem da tela). A prioridade entre eles já garante que nunca rodam juntos: cada um só começa quando o anterior termina.</p>
+      <p style="font-size:12px; color:var(--ink-soft); margin-top:-6px;">Pede a execução dos quatro robôs abaixo em sequência — Comparativo, Férias, Demonstrativo e Quantidade de Funcionários (mesma ordem da tela). A prioridade entre eles já garante que nunca rodam juntos: cada um só começa quando o anterior termina.</p>
       <button class="btn primary" id="btnExecutarTodosRobos">▶ Executar todos os robôs agora</button>
       <div id="executarTodosRobosResultado" style="margin-top:10px; font-size:12.5px;"></div>
     </div>
@@ -30428,21 +30428,33 @@ function renderCfgDomRelatorios(box, sub, dados){
       </div>
       <div id="roboDemoProgresso" style="margin-top:12px;"></div>
     </div>
+    <div id="cardRoboQtd" style="border-top:1px solid var(--line, #e3e6ea); margin-top:14px; padding-top:14px;">
+      <h3 style="font-size:13.5px; margin:0 0 4px;">Robô da Quantidade de Funcionários</h3>
+      <div id="roboQtdStatus" style="font-size:12px; margin-bottom:6px;">Carregando…</div>
+      <p style="font-size:12px; color:var(--ink-soft); margin:0;">Conta os empregados ativos, de férias e afastados de todas as empresas da Folha e salva uma planilha no Google Drive.</p>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn primary" id="btnRoboQtdExecutar" style="font-size:12px; padding:6px 14px;">▶ Ligar robô</button>
+        ${STATE.user.perfil==='Administrador'?'<a class="btn" style="font-size:12px; padding:6px 14px;" href="/api/empresas/quantidade-funcionarios/robo" download>⬇ Baixar robô</a>':''}
+      </div>
+      <div id="roboQtdProgresso" style="margin-top:12px;"></div>
+      <div id="roboQtdResultado" style="font-size:12.5px;"></div>
+    </div>
     </div>
   `;
   document.getElementById('btnExecutarTodosRobos')?.addEventListener('click', async (ev)=>{
-    if(!confirmar('Isso vai pedir a execução dos 3 robôs em sequência (Comparativo, Férias, Demonstrativo) — não é uma simulação. Confirma?')) return;
+    if(!confirmar('Isso vai pedir a execução dos 4 robôs em sequência (Comparativo, Férias, Demonstrativo, Quantidade de Funcionários) — não é uma simulação. Confirma?')) return;
     const btn = ev.target;
     btn.disabled = true;
     const resultado = document.getElementById('executarTodosRobosResultado');
     resultado.innerHTML = '';
     // Só pede a execução de cada um (grava o pedido) — quem efetivamente roda em sequência é a
-    // prioridade que o backend já aplica entre os robôs (Comparativo > Férias > Demonstrativo), a
+    // prioridade que o backend já aplica entre os robôs (Comparativo > Férias > Demonstrativo > Quantidade), a
     // mesma que impede dois rodarem juntos. Não precisa esperar um terminar pra pedir o próximo.
     const passos = [
       { nome:'Comparativo de Movimento', rota:'/comparativo-robo/executar', body:{ periodoIni:document.getElementById('roboCompPerIni').value.trim(), periodoFim:document.getElementById('roboCompPerFim').value.trim() } },
       { nome:'Programação de Férias', rota:'/ferias-robo/executar' },
       { nome:'Demonstrativo Mensal', rota:'/demonstrativo-robo/executar', body:{ periodoIni:document.getElementById('roboDemoPerIni').value.trim(), periodoFim:document.getElementById('roboDemoPerFim').value.trim() } },
+      { nome:'Quantidade de Funcionários', rota:'/quantidade-robo/executar' },
     ];
     for(const p of passos){
       const linha = document.createElement('div');
@@ -30455,7 +30467,7 @@ function renderCfgDomRelatorios(box, sub, dados){
         linha.textContent = `❌ ${p.nome}: ${e.message}`;
       }
     }
-    toast('Pedido enviado pros 3 robôs — a prioridade entre eles garante que rodam um de cada vez, na ordem.','ok');
+    toast('Pedido enviado pros 4 robôs — a prioridade entre eles garante que rodam um de cada vez, na ordem.','ok');
     btn.disabled = false;
   });
   // ---- Robô do Comparativo de Movimento (controle + progresso ao vivo) ----
@@ -30688,6 +30700,42 @@ function renderCfgDomRelatorios(box, sub, dados){
     $('btnRoboDemoMarcadas')?.addEventListener('click', ()=>abrirRoboMarcadasModal('demonstrativo-mensal', 'Demonstrativo Mensal'));
     try{ clearInterval(window.__roboDemoPoll); }catch(e){}
     window.__roboDemoPoll = setInterval(()=>{ if(document.getElementById('roboDemoStatus')) carregar(); else { try{ clearInterval(window.__roboDemoPoll); }catch(e){} } }, 3000);
+  })();
+  // ---- Robô da Quantidade de Funcionários (uma contagem só, sem lista de empresas) ----
+  (function(){
+    const $ = id => document.getElementById(id);
+    function pintar(e){
+      const st = $('roboQtdStatus');
+      if(st){
+        const on = e.agenteOnline ? '<span class="tag ok">Robô online</span>' : '<span class="tag bad">Robô offline</span>';
+        const ult = e.ultimaExecEm ? ' · Última execução: '+fmtDateHora(e.ultimaExecEm) : '';
+        st.innerHTML = on + (e.rodando?' <span class="tag">Rodando…</span>':'') + (e.pararPendente?' <span class="tag bad">Parando…</span>':'') + ult;
+      }
+      const prog = $('roboQtdProgresso');
+      if(prog){
+        if(e.rodando && e.total>0){
+          const pct = Math.round((e.feitas/e.total)*100);
+          prog.innerHTML = '<div style="font-size:12.5px; margin-bottom:4px;">Etapa '+Math.min(e.feitas+1,e.total)+' de '+e.total+(e.atual?' — '+esc(e.atual):'')+'</div>'+
+            '<div style="background:var(--rule); border-radius:6px; height:12px; overflow:hidden; margin-bottom:10px;"><div style="width:'+pct+'%; height:100%; background:var(--accent); transition:width .4s;"></div></div>';
+        } else if(e.runNowPendente){
+          prog.innerHTML = '<div style="font-size:12.5px; color:var(--ink-soft); margin-bottom:10px;">Pedido enviado — aguardando o robô pegar…</div>';
+        } else { prog.innerHTML = ''; }
+      }
+      const r = e.resultado, res = $('roboQtdResultado');
+      if(res) res.innerHTML =
+        (e.erro && !e.rodando ? '<div style="color:var(--debit); margin-bottom:4px;">A última execução não terminou: '+esc(e.erro)+'</div>' : '')+
+        (r ? 'Contagem de '+fmtDateHora(r.em)+': <b>'+r.ativos+'</b> ativos, <b>'+r.ferias+'</b> de férias e <b>'+r.afastados+'</b> afastados em '+r.empresas+' empresas.' : '');
+    }
+    async function carregar(){ try{ pintar(await api('/quantidade-robo/estado')); }catch(e){ const st=$('roboQtdStatus'); if(st && st.textContent==='Carregando…') st.textContent = e.message; } }
+    carregar();
+    $('btnRoboQtdExecutar')?.addEventListener('click', async (ev)=>{
+      const b = ev.target; b.disabled = true;
+      try{ const r = await api('/quantidade-robo/executar', { method:'POST' }); toast(r.agenteOnline?'Rodando agora…':'Pedido enviado — o robô vai pegar quando estiver online.','ok'); }
+      catch(e){ toast(e.message,'err'); }
+      finally{ setTimeout(()=>{ b.disabled = false; }, 1500); carregar(); }
+    });
+    try{ clearInterval(window.__roboQtdPoll); }catch(e){}
+    window.__roboQtdPoll = setInterval(()=>{ if(document.getElementById('roboQtdStatus')) carregar(); else { try{ clearInterval(window.__roboQtdPoll); }catch(e){} } }, 3000);
   })();
 }
 // Modal com duas listas lado a lado, pros robôs do Domínio (Comparativo de Movimento / Programação de

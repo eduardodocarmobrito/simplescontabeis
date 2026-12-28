@@ -1,0 +1,49 @@
+﻿ROBÔ: QUANTIDADE DE FUNCIONÁRIOS POR EMPRESA
+
+O que ele faz
+  Emite dois relatórios no Domínio Folha e monta uma planilha com, para cada empresa:
+  ativos (trabalhando), de férias, afastados, total e o motivo do afastamento.
+  Ele só emite relatório. Não altera nada no Domínio.
+
+Como usar
+  1. Deixe o Domínio aberto e logado (se estiver em outro módulo, ele entra na Folha).
+  2. Dois cliques em "Robo Quantidade de Funcionarios", na Área de Trabalho.
+  3. Não use mouse e teclado enquanto ele trabalha.
+     No fim, a planilha abre sozinha.
+  Parar: Ctrl+Alt+Q      Pausar/continuar: Ctrl+Alt+P
+
+Modo ligado (o site manda rodar)
+  O atalho "Robo Quantidade de Funcionarios Ligado" inicia com o Windows e pergunta ao site,
+  a cada 10 segundos, se deve rodar. No site: Configurações > Domínio > Relatórios >
+  Robô da Quantidade de Funcionários > Ligar robô. O site mostra o andamento e os totais.
+  Ele espera os outros robôs terminarem. O PC precisa estar ligado e desbloqueado, com o
+  Domínio aberto e logado. Pelo site, a planilha é salva mas não abre na tela.
+  O config.ini baixado do site contém o token do agente: não mande esse arquivo a ninguém.
+
+Onde fica a planilha
+  G:\Meu Drive\Relatorios Dominio\quantidade_de_funcionarios_DDMMAAAA.xlsx
+  Rodando de novo no mesmo dia, ela é atualizada.
+
+Caminho usado no Domínio
+  Relatórios > Cadastrais > Empresas                   (código e nome)
+  Relatórios > Cadastrais > Empregados, modelo Simples (todas as empresas de uma vez)
+
+Como ele conta (código da situação no Domínio)
+  Ativos ....... 1 (trabalhando)
+  Férias ....... 9 (férias) e 30 (recesso do estagiário)
+  Afastados .... todas as outras (doença, acidente, maternidade, invalidez etc.)
+  Fora ......... 8 (demitido) e 23 (transferido)
+  Sócios com pró-labore não entram. As empresas de exemplo do Domínio também não.
+  A situação é a do dia em que o robô roda. Para ter o número de outro dia, rode no dia.
+
+Conferência
+  Para cada empresa, a contagem precisa bater com o "Total de empregados" que o próprio
+  Domínio imprime. Se não bater, ou faltar página, ele não salva a planilha e tenta de novo.
+  Se houver dúvida no código de uma empresa, a coluna Observação avisa.
+
+Pastas
+  guardados\  os PDFs do Domínio usados na contagem (têm nomes de empregados)
+  logs\       o que foi feito em cada vez
+
+Precisa de: tela 2560x1440 em 100%, Google Drive aberto, Python com openpyxl e Git para Windows.
+Instalar em outro PC: descompacte numa pasta fixa e dê dois cliques em instalar-atalhos.bat.

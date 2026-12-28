@@ -7994,7 +7994,7 @@ app.get("/api/dominio-agent/comparativo-comando", requireDominioAgent, (_req, re
   const { deve: devePorAgenda, hojeSp } = agendaDeveRodarAgora(c);
   // Só um robô por vez: segura se o Férias estiver rodando ou tiver terminado há menos que o intervalo.
   // (Comparativo tem prioridade: NÃO cede a um Férias só "pendente".)
-  const segurar = outroRoboOcupado("ferias_robo_estado", false) || outroRoboOcupado("demonstrativo_robo_estado", false);
+  const segurar = outroRoboOcupado("ferias_robo_estado", false) || outroRoboOcupado("demonstrativo_robo_estado", false) || outroRoboOcupado("quantidade_robo_estado", false);
   const deveRodar = (!!c.runNow || !!c.devePorTempo || devePorAgenda) && !segurar;
   const motivo = c.runNow ? "manual" : (devePorAgenda ? "agenda" : (c.devePorTempo ? "automatico" : null));
   // Qualquer disparo do dia (manual "Executar agora" ou automático) consome o agendamento daquele dia —
@@ -8025,12 +8025,14 @@ const ROBO_ESTADO_TABELA: Record<string, string> = {
   comparativo: "comparativo_robo_estado",
   demonstrativo: "demonstrativo_robo_estado",
   ferias: "ferias_robo_estado",
+  quantidade: "quantidade_robo_estado",
 };
 app.post("/api/dominio-agent/:robo/boot", requireDominioAgent, (req, res) => {
   const tabela = ROBO_ESTADO_TABELA[String(req.params.robo)];
   if (!tabela) return res.status(404).json({ error: "Robô desconhecido." });
   if (tabela === "comparativo_robo_estado") garantirRoboEstado(1);
   else if (tabela === "demonstrativo_robo_estado") garantirDemonstrativoEstado(1);
+  else if (tabela === "quantidade_robo_estado") garantirQuantidadeEstado(1);
   else garantirFeriasEstado(1);
   const c = sqlite
     .prepare(`SELECT agenda_ativo AS agendaAtivo, agenda_hora AS agendaHora, agenda_minuto AS agendaMinuto, agenda_ultimo_dia AS agendaUltimoDia FROM ${tabela} WHERE escritorio_id = 1`)
@@ -8246,7 +8248,7 @@ app.get("/api/dominio-agent/demonstrativo-comando", requireDominioAgent, (_req, 
   const { deve: devePorAgenda, hojeSp } = agendaDeveRodarAgora(c);
   if (devePorAgenda) sqlite.prepare(`UPDATE demonstrativo_robo_estado SET agenda_ultimo_dia = ? WHERE escritorio_id = 1`).run(hojeSp);
   // Menor prioridade: cede a Comparativo (rodando/pendente) E a Férias (rodando/pendente).
-  const segurar = outroRoboOcupado("comparativo_robo_estado", true) || outroRoboOcupado("ferias_robo_estado", true);
+  const segurar = outroRoboOcupado("comparativo_robo_estado", true) || outroRoboOcupado("ferias_robo_estado", true) || outroRoboOcupado("quantidade_robo_estado", false);
   const deveRodar = (!!c.runNow || !!c.devePorTempo || devePorAgenda) && !segurar;
   res.json({
     deveRodar, motivo: segurar ? "aguardando_outro_robo" : (c.runNow ? "manual" : (devePorAgenda ? "agenda" : (c.devePorTempo ? "automatico" : null))),
@@ -8445,7 +8447,7 @@ app.get("/api/dominio-agent/ferias-comando", requireDominioAgent, (_req, res) =>
   `).get() as any;
   const { deve: devePorAgenda, hojeSp } = agendaDeveRodarAgora(c);
   // Só um robô por vez: o Férias CEDE ao Comparativo rodando, pendente (run/por-tempo) OU recém-terminado.
-  const segurar = outroRoboOcupado("comparativo_robo_estado", true) || outroRoboOcupado("demonstrativo_robo_estado", false);
+  const segurar = outroRoboOcupado("comparativo_robo_estado", true) || outroRoboOcupado("demonstrativo_robo_estado", false) || outroRoboOcupado("quantidade_robo_estado", false);
   const deveRodar = (!!c.runNow || !!c.devePorTempo || devePorAgenda) && !segurar;
   // Qualquer disparo do dia (manual "Executar agora" ou automático) consome o agendamento daquele dia —
   // achado ao vivo: um "Executar agora" clicado antes das 19:30 não marcava o dia, e quando o horário
@@ -8559,6 +8561,120 @@ app.post("/api/ferias-robo/parar", blockCliente, requirePermissao("configuracoes
   // nunca tivesse sido parado. Achado em auditoria (2026-11-09).
   sqlite.prepare(`UPDATE ferias_robo_estado SET parar_em = datetime('now'), ligado = 0, encadeado_apos_comparativo = 0, run_now_em = NULL WHERE escritorio_id = 1`).run();
   res.json({ ok: true });
+});
+// ================== ROBÔ "QUANTIDADE DE FUNCIONÁRIOS" (módulo Folha) ==================
+// 4º robô. Diferente dos outros três, não vai de empresa em empresa: emite a relação de empregados de
+// TODAS as empresas de uma vez e monta uma planilha só (ativos, de férias, afastados). Por isso não tem
+// lista de empresas marcadas, período nem log por empresa — só o resultado da última contagem.
+// Só roda por comando manual e cede aos outros três (rodando ou pendentes). As colunas ligado/intervalo_min/
+// agenda_* ficam sempre desligadas: existem porque outroRoboOcupado e o /boot genérico leem todas.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS quantidade_robo_estado (
+    escritorio_id INTEGER PRIMARY KEY,
+    ligado INTEGER NOT NULL DEFAULT 0,
+    intervalo_min INTEGER NOT NULL DEFAULT 15,
+    run_now_em TEXT,
+    parar_em TEXT,
+    ultima_exec_em TEXT,
+    prog_rodando INTEGER NOT NULL DEFAULT 0,
+    prog_total INTEGER NOT NULL DEFAULT 0,
+    prog_feitas INTEGER NOT NULL DEFAULT 0,
+    prog_atual TEXT,
+    prog_em TEXT,
+    agente_visto_em TEXT,
+    agenda_ativo INTEGER NOT NULL DEFAULT 0,
+    agenda_hora INTEGER NOT NULL DEFAULT 6,
+    agenda_minuto INTEGER NOT NULL DEFAULT 0,
+    agenda_ultimo_dia TEXT,
+    res_em TEXT,
+    res_empresas INTEGER,
+    res_ativos INTEGER,
+    res_ferias INTEGER,
+    res_afastados INTEGER,
+    res_erro TEXT -- erro da última tentativa; NULL = deu certo (os números são sempre da última que deu certo)
+  );
+`);
+function garantirQuantidadeEstado(escritorioId: number) {
+  sqlite.prepare(`INSERT OR IGNORE INTO quantidade_robo_estado (escritorio_id) VALUES (?)`).run(escritorioId);
+}
+// ---- Agente ----
+app.get("/api/dominio-agent/quantidade-comando", requireDominioAgent, (_req, res) => {
+  garantirQuantidadeEstado(1);
+  sqlite.prepare(`UPDATE quantidade_robo_estado SET agente_visto_em = datetime('now') WHERE escritorio_id = 1`).run();
+  const c = sqlite.prepare(`SELECT (run_now_em IS NOT NULL) AS runNow, (parar_em IS NOT NULL) AS parar FROM quantidade_robo_estado WHERE escritorio_id = 1`).get() as any;
+  const segurar = outroRoboOcupado("comparativo_robo_estado", true) || outroRoboOcupado("ferias_robo_estado", true) || outroRoboOcupado("demonstrativo_robo_estado", true);
+  res.json({ deveRodar: !!c.runNow && !segurar, motivo: segurar ? "aguardando_outro_robo" : c.runNow ? "manual" : null, parar: !!c.parar });
+});
+app.post("/api/dominio-agent/quantidade-progresso", requireDominioAgent, (req, res) => {
+  garantirQuantidadeEstado(1);
+  const b = req.body || {};
+  if (b.iniciando) {
+    sqlite.prepare(`UPDATE quantidade_robo_estado SET run_now_em = NULL, parar_em = NULL, ultima_exec_em = datetime('now') WHERE escritorio_id = 1`).run();
+  }
+  sqlite.prepare(`
+    UPDATE quantidade_robo_estado
+       SET prog_rodando = ?, prog_total = ?, prog_feitas = ?, prog_atual = ?, prog_em = datetime('now')
+     WHERE escritorio_id = 1
+  `).run(b.rodando ? 1 : 0, Number(b.total) || 0, Number(b.feitas) || 0, b.atual ? String(b.atual).slice(0, 200) : null);
+  if (!b.rodando) sqlite.prepare(`UPDATE quantidade_robo_estado SET parar_em = NULL WHERE escritorio_id = 1`).run();
+  res.json({ ok: true });
+});
+// Resultado da contagem: só os totais. A planilha com as empresas fica no Google Drive.
+app.post("/api/dominio-agent/quantidade-resultado", requireDominioAgent, (req, res) => {
+  garantirQuantidadeEstado(1);
+  const b = req.body || {};
+  if (!b.ok) {
+    sqlite.prepare(`UPDATE quantidade_robo_estado SET res_erro = ? WHERE escritorio_id = 1`).run(String(b.erro || "Não concluiu.").slice(0, 300));
+    return res.json({ ok: true });
+  }
+  const nums = [b.empresas, b.ativos, b.ferias, b.afastados];
+  if (!nums.every((n) => Number.isInteger(n) && n >= 0)) return res.status(400).json({ error: "Totais inválidos." });
+  sqlite.prepare(`
+    UPDATE quantidade_robo_estado SET res_em = datetime('now'), res_empresas = ?, res_ativos = ?, res_ferias = ?, res_afastados = ?, res_erro = NULL
+     WHERE escritorio_id = 1
+  `).run(...nums);
+  res.json({ ok: true });
+});
+// ---- Tela (Configurações › Relatórios) ----
+app.get("/api/quantidade-robo/estado", blockCliente, requirePermissao("configuracoes", "visualizar"), requireEscritorioPrincipalDominio, (_req, res) => {
+  garantirQuantidadeEstado(1);
+  const c = sqlite.prepare(`
+    SELECT ultima_exec_em AS ultimaExecEm, prog_total AS total, prog_feitas AS feitas, prog_atual AS atual,
+      (run_now_em IS NOT NULL) AS runNowPendente, (parar_em IS NOT NULL) AS pararPendente,
+      (prog_rodando = 1 AND prog_em IS NOT NULL AND datetime(prog_em, '+5 minutes') >= datetime('now')) AS rodando,
+      (agente_visto_em IS NOT NULL AND datetime(agente_visto_em, '+40 seconds') >= datetime('now')) AS agenteOnline,
+      res_em AS resEm, res_empresas AS empresas, res_ativos AS ativos, res_ferias AS ferias, res_afastados AS afastados, res_erro AS erro
+    FROM quantidade_robo_estado WHERE escritorio_id = 1
+  `).get() as any;
+  res.json({
+    rodando: !!c.rodando, total: c.total, feitas: c.feitas, atual: c.atual, ultimaExecEm: c.ultimaExecEm,
+    runNowPendente: !!c.runNowPendente, pararPendente: !!c.pararPendente, agenteOnline: !!c.agenteOnline,
+    resultado: c.resEm ? { em: c.resEm, empresas: c.empresas, ativos: c.ativos, ferias: c.ferias, afastados: c.afastados } : null,
+    erro: c.erro,
+  });
+});
+app.post("/api/quantidade-robo/executar", blockCliente, requirePermissao("configuracoes", "editar"), requireEscritorioPrincipalDominio, (_req, res) => {
+  garantirQuantidadeEstado(1);
+  const online = sqlite.prepare(`SELECT (agente_visto_em IS NOT NULL AND datetime(agente_visto_em, '+40 seconds') >= datetime('now')) AS agenteOn FROM quantidade_robo_estado WHERE escritorio_id = 1`).get() as any;
+  sqlite.prepare(`UPDATE quantidade_robo_estado SET run_now_em = datetime('now'), parar_em = NULL WHERE escritorio_id = 1`).run();
+  res.json({ ok: true, agenteOnline: !!online.agenteOn });
+});
+app.post("/api/quantidade-robo/parar", blockCliente, requirePermissao("configuracoes", "editar"), requireEscritorioPrincipalDominio, (_req, res) => {
+  garantirQuantidadeEstado(1);
+  sqlite.prepare(`UPDATE quantidade_robo_estado SET parar_em = datetime('now'), run_now_em = NULL WHERE escritorio_id = 1`).run();
+  res.json({ ok: true });
+});
+// ---- Download do pacote do robô (leva o token do agente: só o escritório principal) ----
+app.get("/api/empresas/quantidade-funcionarios/robo", blockCliente, requireAdmin, requireEscritorioPrincipalDominio, (_req, res) => {
+  const pasta = [path.join(__dirname, "..", "dominio-robo-quantidade-funcionarios"), path.join(__dirname, "dominio-robo-quantidade-funcionarios")].find((p) => fs.existsSync(p));
+  if (!pasta) return res.status(500).json({ error: "Pacote do robô não está disponível nesta versão do servidor." });
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", 'attachment; filename="Robo-Quantidade-Funcionarios.zip"');
+  const zip: any = archiver("zip", { zlib: { level: 9 } });
+  zip.on("error", (e: any) => { console.error("[quantidade-funcionarios] zip do robô:", e.message); res.destroy(); });
+  zip.pipe(res);
+  zipPastaRoboComToken(zip, pasta);
+  zip.finalize();
 });
 app.get("/api/empresas/comparativo-movimento/log", blockCliente, requirePermissao("empresas", "visualizar"), (req, res) => {
   const rows = sqlite
@@ -16839,7 +16955,8 @@ async function dominioRelatoriosSincronizar(
     do {
       const q = `'${cfg.relatorios_drive_pasta_id}' in parents and trashed=false` + (desde ? ` and modifiedTime > '${desde}'` : "");
       const j: any = await driveGet(escritorioId, credDrive, "files", { q, orderBy: "modifiedTime", pageSize: "200", fields: "nextPageToken,files(id,name,modifiedTime,md5Checksum)", ...(pagina ? { pageToken: pagina } : {}) });
-      for (const f of j.files || []) if (/\.pdf$/i.test(f.name)) itens.push({ id: `gdrive:${f.id}`, nome: f.name, modificadoEm: f.modifiedTime, md5: f.md5Checksum || null, origem: "gdrive", baixar: () => driveBaixar(escritorioId, credDrive, f.id) });
+      // robo_empregados_/robo_empresas_: temporarios do robo da Quantidade de Funcionarios, nao sao relatorio de cliente.
+      for (const f of j.files || []) if (/\.pdf$/i.test(f.name) && !/^robo_(empregados|empresas)_/i.test(f.name)) itens.push({ id: `gdrive:${f.id}`, nome: f.name, modificadoEm: f.modifiedTime, md5: f.md5Checksum || null, origem: "gdrive", baixar: () => driveBaixar(escritorioId, credDrive, f.id) });
       pagina = j.nextPageToken;
     } while (pagina);
   }
