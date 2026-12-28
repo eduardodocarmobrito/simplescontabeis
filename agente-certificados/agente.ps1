@@ -3,7 +3,7 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.2'
+$VERSAO = '1.0.3'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -211,6 +211,20 @@ function Sincronizar {
     }
   }
   $script:Monitorados = $mon
+  # Certificados do Windows que NAO sao de empresa liberada no site -> rastro como "externo".
+  $ext = @{}
+  try {
+    foreach ($c in (Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.HasPrivateKey })) {
+      if ($permitidos.ContainsKey($c.Thumbprint)) { continue }
+      if (-not $script:CacheChave.ContainsKey($c.Thumbprint)) { $script:CacheChave[$c.Thumbprint] = NomeChave $c.Thumbprint }
+      $kn = $script:CacheChave[$c.Thumbprint]
+      if ($kn -and -not $mon.ContainsKey($kn)) {
+        $cn = $c.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        $ext[$kn] = @{ empresaId = $null; externo = $true; nome = $cn; id = ('ext:' + $c.Thumbprint) }
+      }
+    }
+  } catch { Log ("falha ao listar certificados externos: " + $_.Exception.Message) }
+  $script:Externos = $ext
   SalvarEstado
 }
 
@@ -241,44 +255,56 @@ function TratarUso($rec) {
     $nome = $dados['KeyName']
     $alvo = $null
     if ($nome -and $script:Monitorados -and $script:Monitorados.ContainsKey($nome)) { $alvo = $script:Monitorados[$nome] }
+    if (-not $alvo -and $nome -and $script:Externos -and $script:Externos.ContainsKey($nome)) { $alvo = $script:Externos[$nome] }
     if (-not $alvo) { return }
+    $id = if ($alvo.externo) { $alvo.id } else { [string]$alvo.empresaId }
+    $tipoUso = if ($alvo.externo) { 'uso_externo' } else { 'uso' }
+    $desc = if ($alvo.externo) { 'Certificado externo do site: ' + $alvo.nome } else { 'Operacao com a chave privada (assinatura)' }
     $janela = [JanelaAtiva]::Titulo()
     $proc = ''
     try { $proc = (Get-Process -Id ([JanelaAtiva]::Pid())).ProcessName } catch {}
     # Com a pessoa na tela: janela de site/programa fiscal, ou 1o uso depois de 5 min parado.
     # O resto (renovacao automatica de conexao, a cada ~1 min) vai pra "segundo plano", agrupado.
     $agora = Get-Date
-    $ultimo = $script:UltimoUso[[string]$alvo.empresaId]
-    $script:UltimoUso[[string]$alvo.empresaId] = $agora
+    $ultimo = $script:UltimoUso[$id]
+    $script:UltimoUso[$id] = $agora
     $fiscal = $janela -match $PADRAO_FISCAL
+    $navegador = $NAVEGADORES -contains $proc.ToLower()
+    # programa de assinatura (Adobe, Foxit, assinadores...) ou janela com documento aberto
+    $assinando = (-not $navegador) -and ($janela -match $PADRAO_DOC)
+    if ($script:CopiarDocs -and -not $navegador -and -not $script:BuscaRecente.ContainsKey($id)) {
+      foreach ($at in 20, 120) { $script:BuscarDocs += , @{ quando = $agora; atraso = $at; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; certificado = $alvo.nome } }
+      $script:BuscaRecente[$id] = $agora
+    }
     $aposPausa = (-not $ultimo) -or (($agora - $ultimo).TotalMinutes -ge 5)
-    if (-not $fiscal -and -not $aposPausa) {
-      $kf = [string]$alvo.empresaId
-      if (-not $script:Fundo.ContainsKey($kf)) { $script:Fundo[$kf] = @{ empresaId = $alvo.empresaId; n = 0; de = $agora; ate = $agora; janelas = @{} } }
+    if (-not $fiscal -and -not $assinando -and -not $aposPausa) {
+      $kf = $id
+      if (-not $script:Fundo.ContainsKey($kf)) { $script:Fundo[$kf] = @{ empresaId = $alvo.empresaId; nome = $alvo.nome; externo = [bool]$alvo.externo; n = 0; de = $agora; ate = $agora; janelas = @{} } }
       $f = $script:Fundo[$kf]; $f.n++; $f.ate = $agora
       if ($janela -and $f.janelas.Count -lt 3) { $f.janelas[$janela] = 1 }
       return
     }
-    $k = [string]$alvo.empresaId + '|' + $proc + '|' + $janela
+    $k = $id + '|' + $proc + '|' + $janela
     if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++ }
     else {
-      $script:Agreg[$k] = @{ tipo = 'uso'; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = 'Operacao com a chave privada (assinatura)'; inicio = Get-Date }
-      if ($script:CopiarDocs -and ($NAVEGADORES -notcontains $proc.ToLower())) {
-        $script:BuscarDocs += , @{ quando = Get-Date; empresaId = $alvo.empresaId; processo = $proc; janela = $janela }
-      }
+      $script:Agreg[$k] = @{ tipo = $tipoUso; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = $desc; inicio = Get-Date }
     }
   } catch { Log ("erro lendo evento de uso: " + $_.Exception.Message) }
 }
 
 $PADRAO_FISCAL = '(?i)gov\.br|e-?cac|receita|sefaz|nf-?e|nfs-?e|nfc-?e|prefeitura|esocial|e-social|sped|fgts|caixa|conectividade|dom[ií]nio|receitanet|pgfn|regularize|simples nacional|junta comercial|jucesp|jucego|redesim|detran|sintegra|tribut|fazenda|dctf|reinf|gissonline|assinador'
+$PADRAO_DOC = '(?i)\.pdf|\.xml|\.docx?|\.p7s|acrobat|adobe|foxit|assinador|signer|assinatura|pdf'
 $script:UltimoUso = @{}
+$script:BuscaRecente = @{}
+$script:CacheChave = @{}
+$script:Externos = @{}
 $script:Fundo = @{}
 function FecharFundo {
   foreach ($kf in @($script:Fundo.Keys)) {
     $f = $script:Fundo[$kf]
     if (((Get-Date) - $f.de).TotalMinutes -ge 10) {
       Enfileirar @{ tipo = 'uso_fundo'; empresaId = $f.empresaId; operacoes = $f.n; quando = $f.de.ToString('o')
-        detalhe = ('' + $f.n + ' uso(s) automatico(s) em segundo plano entre ' + $f.de.ToString('HH:mm') + ' e ' + $f.ate.ToString('HH:mm'))
+        detalhe = ($(if ($f.externo) { 'Certificado externo do site: ' + $f.nome + ' - ' } else { '' }) + $f.n + ' uso(s) automatico(s) em segundo plano entre ' + $f.de.ToString('HH:mm') + ' e ' + $f.ate.ToString('HH:mm'))
         janela = ('Janelas na frente: ' + (($f.janelas.Keys) -join ' | ')) }
       $script:Fundo.Remove($kf)
     }
@@ -286,6 +312,7 @@ function FecharFundo {
 }
 function FecharAgregados {
   FecharFundo
+  foreach ($b in @($script:BuscaRecente.Keys)) { if (((Get-Date) - $script:BuscaRecente[$b]).TotalMinutes -ge 2) { $script:BuscaRecente.Remove($b) } }
   foreach ($k in @($script:Agreg.Keys)) {
     $a = $script:Agreg[$k]
     if (((Get-Date) - $a.inicio).TotalSeconds -ge 60) {
@@ -314,7 +341,7 @@ function ProcessarDocs {
   $pend = @()
   foreach ($b in $script:BuscarDocs) {
     $idade = ((Get-Date) - $b.quando).TotalSeconds
-    if ($idade -lt 20) { $pend += , $b; continue }   # da tempo do programa gravar o arquivo
+    if ($idade -lt $(if ($b.atraso) { $b.atraso } else { 20 })) { $pend += , $b; continue }   # da tempo do programa gravar o arquivo
     try {
       $desde = $b.quando.AddMinutes(-3)
       $arqs = foreach ($pasta in (PastasUsuario)) {
@@ -326,7 +353,7 @@ function ProcessarDocs {
         $bytes = [IO.File]::ReadAllBytes($a.FullName)
         $hash = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash($bytes)).Replace('-', '').ToLower()
         if ($script:E.enviados.ContainsKey($hash)) { continue }
-        Api 'POST' '/cert-agente/documento' @{ nome = $a.Name; conteudoBase64 = [Convert]::ToBase64String($bytes); empresaId = $b.empresaId; processo = $b.processo; janela = $b.janela; quando = $a.LastWriteTime.ToString('o'); detalhe = ('Arquivo assinado encontrado em ' + $a.DirectoryName) } | Out-Null
+        Api 'POST' '/cert-agente/documento' @{ nome = $a.Name; conteudoBase64 = [Convert]::ToBase64String($bytes); empresaId = $b.empresaId; processo = $b.processo; janela = $b.janela; quando = $a.LastWriteTime.ToString('o'); detalhe = ($(if ($b.certificado) { 'Certificado externo do site: ' + $b.certificado + ' - ' } else { '' }) + 'Arquivo assinado encontrado em ' + $a.DirectoryName) } | Out-Null
         $script:E.enviados[$hash] = 1
         Log ("copia enviada: " + $a.Name)
       }

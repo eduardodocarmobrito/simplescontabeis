@@ -240,7 +240,7 @@ export function registerCertificadosAgente(app: express.Express, d: Deps) {
     }
   });
 
-  const TIPOS_AGENTE = new Set(["instalado", "removido", "uso", "uso_fundo", "erro"]);
+  const TIPOS_AGENTE = new Set(["instalado", "removido", "uso", "uso_fundo", "uso_externo", "erro"]);
   app.post("/api/cert-agente/eventos", requireMaquina, (req, res) => {
     const maq = (req as any).maquina;
     const lista = Array.isArray(req.body?.eventos) ? req.body.eventos.slice(0, 500) : [];
