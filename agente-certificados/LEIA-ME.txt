@@ -1,0 +1,26 @@
+AGENTE DE CERTIFICADOS - SIMPLES CONTABEIS
+===========================================
+
+O que faz
+- Instala neste computador SO os certificados digitais das empresas liberadas
+  para a sua chave, como NAO exportaveis (nao da para copiar o arquivo .pfx).
+- Funcionam normalmente no e-CAC, SEFAZ, prefeituras, Dominio, Receitanet etc.
+- Quando o administrador retira uma empresa, bloqueia a sua chave ou este
+  computador, o certificado e apagado daqui automaticamente (em ate 1 minuto).
+- Sem contato com o servidor por alguns dias, os certificados sao apagados.
+- Registra no Simples Contabeis cada uso do certificado (data, hora, programa
+  e janela/site em uso) e guarda copia dos documentos assinados fora do
+  navegador (PDF/XML/P7S assinados nas pastas Area de Trabalho, Documentos e
+  Downloads).
+
+Como instalar
+1. Extraia este .zip numa pasta.
+2. Clique duas vezes em instalar.bat.
+3. Aceite o pedido de administrador (uma unica vez).
+4. Digite a sua chave (fornecida pelo administrador).
+5. Saia do Windows e entre de novo (para o registro de uso funcionar).
+
+O agente inicia sozinho junto com o Windows. Log: %LOCALAPPDATA%\AgenteCertificados\agente.log
+Para remover: %LOCALAPPDATA%\AgenteCertificados\desinstalar.bat
+
+Uso pessoal e intransferivel. Todo uso fica registrado.

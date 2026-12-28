@@ -25,6 +25,7 @@ import { P12Signer } from "@signpdf/signer-p12";
 import { pdflibAddPlaceholder } from "@signpdf/placeholder-pdf-lib";
 import { SUBFILTER_ETSI_CADES_DETACHED } from "@signpdf/utils";
 import { getCertStatus } from "easy-ocsp";
+import { registerCertificadosAgente, SQL_CERT_EMPRESA } from "./certificados-agente";
 
 type CertificadoInfo = { privateKeyPem: string; certPem: string; titular: string | null; cnpjCertificado: string | null; validadeAte: Date | null };
 
@@ -147,7 +148,7 @@ export function registerCertificados(app: express.Express, d: Deps) {
 
   const configDe = (escritorioId: number): any => sqlite.prepare(`SELECT * FROM certificados_config WHERE escritorio_id = ?`).get(escritorioId);
   const chaveAtivaDoUsuario = (userId: number): any => sqlite.prepare(`SELECT * FROM certificados_colaboradores WHERE user_id = ? AND ativo = 1`).get(userId);
-  const certificadoEmpresaDe = (empresaId: number): any => sqlite.prepare(`SELECT * FROM certificados_empresas WHERE empresa_id = ?`).get(empresaId);
+  const certificadoEmpresaDe = (empresaId: number): any => sqlite.prepare(`SELECT *, 1 as ativo FROM (${SQL_CERT_EMPRESA}) WHERE empresa_id = ?`).get(empresaId);
   const colaboradorPodeAssinarEmpresa = (userId: number, empresaId: number): boolean =>
     !!sqlite.prepare(`SELECT 1 FROM certificados_colaboradores_empresas WHERE user_id = ? AND empresa_id = ?`).get(userId, empresaId);
   const gerarChave = (): string => "COL-" + crypto.randomBytes(4).toString("hex").toUpperCase();
@@ -211,10 +212,11 @@ export function registerCertificados(app: express.Express, d: Deps) {
     const user = (req as any).user;
     const rows = sqlite
       .prepare(
-        `SELECT ce.empresa_id as empresaId, e.nome as empresaNome, ce.titular, ce.cnpj_certificado as cnpj,
-                ce.validade_ate as validadeAte, ce.ativo
-         FROM certificados_empresas ce JOIN empresas e ON e.id = ce.empresa_id
-         WHERE ce.escritorio_id = ? ORDER BY e.nome`
+        `SELECT ce.empresa_id as empresaId, e.nome as empresaNome, e.cnpj as empresaCnpj, ce.titular, ce.cnpj_certificado as cnpj,
+                ce.validade_ate as validadeAte, 1 as ativo, ce.origem,
+                (SELECT COUNT(*) FROM certificados_colaboradores_empresas x WHERE x.empresa_id = ce.empresa_id) as colaboradores
+         FROM (${SQL_CERT_EMPRESA}) ce JOIN empresas e ON e.id = ce.empresa_id
+         WHERE e.escritorio_id = ? ORDER BY e.nome`
       )
       .all(user.escritorioId) as any[];
     res.json({
@@ -239,7 +241,7 @@ export function registerCertificados(app: express.Express, d: Deps) {
     } catch (e: any) {
       return res.status(400).json({ error: e.message });
     }
-    const atual = certificadoEmpresaDe(empresaId);
+    const atual = sqlite.prepare(`SELECT * FROM certificados_empresas WHERE empresa_id = ?`).get(empresaId) as any; // só o deste módulo — nunca apagar o .pfx da Busca de NF-e
     if (atual?.arquivo_path) d.excluirCertificadoDoDisco(atual.arquivo_path);
     const arquivoPath = d.salvarCertificadoCifrado(req.file.buffer, req.file.originalname);
     sqlite
@@ -332,8 +334,8 @@ export function registerCertificados(app: express.Express, d: Deps) {
         `SELECT e.id as empresaId, e.nome as empresaNome, ce.validade_ate as validadeAte
          FROM certificados_colaboradores_empresas cce
          JOIN empresas e ON e.id = cce.empresa_id
-         JOIN certificados_empresas ce ON ce.empresa_id = cce.empresa_id
-         WHERE cce.user_id = ? AND ce.ativo = 1 AND e.escritorio_id = ?
+         JOIN (${SQL_CERT_EMPRESA}) ce ON ce.empresa_id = cce.empresa_id
+         WHERE cce.user_id = ? AND e.escritorio_id = ?
          ORDER BY e.nome`
       )
       .all(user.id, user.escritorioId) as any[];
@@ -499,4 +501,5 @@ export function registerCertificados(app: express.Express, d: Deps) {
       certificado: cfg?.arquivo_path ? { titular: cfg.titular, diasRestantes, avisoVencimento: diasRestantes !== null && diasRestantes <= 30 } : null,
     });
   });
+  registerCertificadosAgente(app, d);
 }

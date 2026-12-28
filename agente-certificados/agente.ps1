@@ -1,0 +1,330 @@
+﻿# Agente de Certificados - Simples Contabeis
+# Instala no Windows (usuario atual, chave NAO exportavel) so os certificados liberados pra chave do
+# colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
+# documentos assinados fora do navegador.
+$ErrorActionPreference = 'Stop'
+$VERSAO = '1.0.0'
+$SERVIDOR = '__SERVIDOR__'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$DIR = Join-Path $env:LOCALAPPDATA 'AgenteCertificados'
+New-Item -ItemType Directory -Force -Path $DIR | Out-Null
+$ARQ_ESTADO = Join-Path $DIR 'estado.json'
+$ARQ_LOG = Join-Path $DIR 'agente.log'
+
+# uma instancia so
+$mutexNovo = $false
+$mutex = New-Object System.Threading.Mutex($true, 'Local\AgenteCertificadosSimples', [ref]$mutexNovo)
+if (-not $mutexNovo) { exit 0 }
+
+Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class JanelaAtiva {
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public static string Titulo(){ var h=GetForegroundWindow(); var sb=new StringBuilder(512); GetWindowText(h,sb,512); return sb.ToString(); }
+  public static uint Pid(){ uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
+}
+'@
+
+function Log($msg) {
+  try {
+    $linha = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $msg
+    Add-Content -Path $ARQ_LOG -Value $linha -Encoding UTF8
+    if ((Get-Item $ARQ_LOG).Length -gt 2MB) { Move-Item $ARQ_LOG ($ARQ_LOG + '.old') -Force }
+  } catch {}
+}
+function Aviso($msg, $titulo = 'Agente de Certificados') {
+  try { [System.Windows.Forms.MessageBox]::Show($msg, $titulo, 'OK', 'Information') | Out-Null } catch {}
+}
+
+function LerEstado {
+  if (Test-Path $ARQ_ESTADO) {
+    try {
+      $j = Get-Content $ARQ_ESTADO -Raw -Encoding UTF8 | ConvertFrom-Json
+      $inst = @{}
+      if ($j.instalados) { foreach ($p in $j.instalados.PSObject.Properties) { $inst[$p.Name] = $p.Value } }
+      $env = @{}
+      if ($j.enviados) { foreach ($h in $j.enviados) { $env[$h] = 1 } }
+      return @{ token = $j.token; colaborador = $j.colaborador; ultimoSyncOk = $j.ultimoSyncOk; offlineDias = $j.offlineDias; instalados = $inst; enviados = $env }
+    } catch { Log "estado corrompido: $_" }
+  }
+  return @{ token = $null; colaborador = ''; ultimoSyncOk = $null; offlineDias = 3; instalados = @{}; enviados = @{} }
+}
+function SalvarEstado {
+  $obj = [ordered]@{
+    token = $script:E.token; colaborador = $script:E.colaborador; ultimoSyncOk = $script:E.ultimoSyncOk
+    offlineDias = $script:E.offlineDias; instalados = $script:E.instalados
+    enviados = @($script:E.enviados.Keys | Select-Object -Last 2000)
+  }
+  $tmp = $ARQ_ESTADO + '.tmp'
+  ($obj | ConvertTo-Json -Depth 6) | Set-Content -Path $tmp -Encoding UTF8
+  Move-Item $tmp $ARQ_ESTADO -Force
+}
+
+function Api($metodo, $caminho, $corpo = $null) {
+  $h = @{}
+  if ($script:E.token) { $h['Authorization'] = 'Bearer ' + $script:E.token }
+  $p = @{ Method = $metodo; Uri = ($SERVIDOR + '/api' + $caminho); Headers = $h; TimeoutSec = 60; UseBasicParsing = $true }
+  if ($corpo -ne $null) {
+    $p['Body'] = [Text.Encoding]::UTF8.GetBytes(($corpo | ConvertTo-Json -Depth 6 -Compress))
+    $p['ContentType'] = 'application/json; charset=utf-8'
+  }
+  try { return Invoke-RestMethod @p }
+  catch {
+    $status = $null
+    try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+    $err = New-Object Exception ("HTTP " + $status + ": " + $_.Exception.Message)
+    $err.Data['status'] = $status
+    throw $err
+  }
+}
+
+function IdMaquina {
+  try { return (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid } catch { return $env:COMPUTERNAME }
+}
+
+function Registrar {
+  while ($true) {
+    $chave = [Microsoft.VisualBasic.Interaction]::InputBox("Digite a sua chave de acesso aos certificados (ex.: COL-1A2B3C4D).`n`nA chave e fornecida pelo administrador em Simples Contabeis > Certificados > Colaboradores.", 'Agente de Certificados', '')
+    if (-not $chave) { return $false }
+    try {
+      $r = Api 'POST' '/cert-agente/registrar' @{ chave = $chave.Trim(); maquinaId = (IdMaquina); nomeMaquina = $env:COMPUTERNAME; usuarioWindows = $env:USERNAME; versao = $VERSAO }
+      $script:E.token = $r.token; $script:E.colaborador = $r.colaborador; SalvarEstado
+      Aviso ("Conectado como " + $r.colaborador + ".`nOs certificados liberados serao instalados em instantes.")
+      return $true
+    } catch {
+      $m = $_.Exception.Message
+      Aviso ("Nao foi possivel conectar: " + $m)
+    }
+  }
+}
+
+# ------------------------------------------------ certificados
+function NomeChave($thumb) {
+  try {
+    $c = Get-Item ("Cert:\CurrentUser\My\" + $thumb) -ErrorAction Stop
+    $k = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c)
+    if ($k -and $k.Key) { return $k.Key.KeyName }
+  } catch {}
+  return $null
+}
+
+function Instalar($item) {
+  $tmp = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName() + '.pfx')
+  try {
+    $r = Api 'GET' ('/cert-agente/certificado/' + $item.empresaId)
+    [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String($r.pfxBase64))
+    $saida = & certutil.exe -f -user -p $r.senha -csp 'Microsoft Software Key Storage Provider' -importPFX My $tmp NoExport 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ("certutil: " + (($saida | Out-String).Trim())) }
+    if (-not (Test-Path ("Cert:\CurrentUser\My\" + $r.thumbprint))) { throw 'certificado nao apareceu no repositorio' }
+    $script:E.instalados[$r.thumbprint] = @{ empresaId = $item.empresaId; empresa = $item.empresaNome; chave = (NomeChave $r.thumbprint) }
+    SalvarEstado
+    Log ("instalado " + $item.empresaNome)
+    return @{ tipo = 'instalado'; empresaId = $item.empresaId; detalhe = ('Certificado instalado (nao exportavel) - validade ' + $item.validadeAte); quando = (Get-Date).ToString('o') }
+  } catch {
+    Log ("ERRO instalando " + $item.empresaNome + ": " + $_.Exception.Message)
+    return @{ tipo = 'erro'; empresaId = $item.empresaId; detalhe = ('Falha ao instalar: ' + $_.Exception.Message); quando = (Get-Date).ToString('o') }
+  } finally {
+    if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Remover($thumb, $motivo) {
+  $info = $script:E.instalados[$thumb]
+  try {
+    $p = "Cert:\CurrentUser\My\" + $thumb
+    if (Test-Path $p) { Remove-Item $p -DeleteKey -Force }
+    $script:E.instalados.Remove($thumb); SalvarEstado
+    Log ("removido " + $info.empresa + " (" + $motivo + ")")
+    return @{ tipo = 'removido'; empresaId = $info.empresaId; detalhe = ('Certificado removido: ' + $motivo); quando = (Get-Date).ToString('o') }
+  } catch {
+    Log ("ERRO removendo " + $thumb + ": " + $_.Exception.Message)
+    return @{ tipo = 'erro'; empresaId = $info.empresaId; detalhe = ('Falha ao remover: ' + $_.Exception.Message); quando = (Get-Date).ToString('o') }
+  }
+}
+
+function RemoverTodos($motivo) {
+  $evs = @()
+  foreach ($t in @($script:E.instalados.Keys)) { $evs += Remover $t $motivo }
+  return $evs
+}
+
+$script:Fila = New-Object System.Collections.ArrayList
+function Enfileirar($ev) { if ($ev) { [void]$script:Fila.Add($ev) } }
+function EnviarFila {
+  if ($script:Fila.Count -eq 0 -or -not $script:E.token) { return }
+  $lote = @($script:Fila | Select-Object -First 400)
+  try {
+    Api 'POST' '/cert-agente/eventos' @{ eventos = $lote } | Out-Null
+    $script:Fila.RemoveRange(0, $lote.Count)
+  } catch { Log ("falha ao enviar rastro (vai tentar de novo): " + $_.Exception.Message) }
+}
+
+function Sincronizar {
+  try {
+    $r = Api 'GET' '/cert-agente/sync'
+  } catch {
+    if ($_.Exception.Data['status'] -eq 401) {
+      Log 'chave/maquina revogada - removendo tudo'
+      foreach ($ev in (RemoverTodos 'acesso revogado')) { }  # servidor ja nao aceita eventos deste token
+      $script:E.token = $null; SalvarEstado
+      Aviso 'Seu acesso aos certificados foi revogado. Os certificados foram removidos deste computador.'
+      return
+    }
+    Log ("sem contato com o servidor: " + $_.Exception.Message)
+    if ($script:E.ultimoSyncOk) {
+      $dias = ((Get-Date) - [datetime]$script:E.ultimoSyncOk).TotalDays
+      if ($dias -gt [double]$script:E.offlineDias -and $script:E.instalados.Count -gt 0) {
+        foreach ($ev in (RemoverTodos ('sem contato com o servidor ha mais de ' + $script:E.offlineDias + ' dia(s)'))) { Enfileirar $ev }
+      }
+    }
+    return
+  }
+  $script:E.ultimoSyncOk = (Get-Date).ToString('o'); $script:E.offlineDias = $r.offlineDias; $script:E.colaborador = $r.colaborador
+  $script:CopiarDocs = [bool]$r.copiarDocumentos
+  $permitidos = @{}
+  foreach ($c in $r.certificados) { $permitidos[$c.thumbprint.ToUpper()] = $c }
+  foreach ($t in @($script:E.instalados.Keys)) {
+    if (-not $permitidos.ContainsKey($t)) { Enfileirar (Remover $t 'acesso retirado, trocado ou vencido') }
+  }
+  foreach ($t in $permitidos.Keys) {
+    $jaNoWindows = Test-Path ("Cert:\CurrentUser\My\" + $t)
+    if ($script:E.instalados.ContainsKey($t)) {
+      if (-not $jaNoWindows) { $script:E.instalados.Remove($t); Enfileirar (Instalar $permitidos[$t]) }
+      elseif (-not $script:E.instalados[$t].chave) { $script:E.instalados[$t].chave = NomeChave $t }
+    } elseif (-not $jaNoWindows) {
+      Enfileirar (Instalar $permitidos[$t])
+    }
+  }
+  SalvarEstado
+}
+
+# ------------------------------------------------ rastro de uso (evento 5061 = operacao com a chave)
+$script:Agreg = @{}
+$NAVEGADORES = @('chrome', 'msedge', 'firefox', 'opera', 'brave', 'iexplore', 'vivaldi')
+$script:Vigia = $null
+function LigarVigia {
+  try {
+    $q = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery('Security', [System.Diagnostics.Eventing.Reader.PathType]::LogName, '*[System[(EventID=5061)]]')
+    $script:Vigia = New-Object System.Diagnostics.Eventing.Reader.EventLogWatcher($q)
+    Register-ObjectEvent -InputObject $script:Vigia -EventName EventRecordWritten -SourceIdentifier 'CertUso' | Out-Null
+    $script:Vigia.Enabled = $true
+    Log 'rastro de uso ligado'
+    return $true
+  } catch {
+    Log ("rastro de uso indisponivel (rode o instalar.bat como administrador e reinicie a sessao): " + $_.Exception.Message)
+    return $false
+  }
+}
+
+function TratarUso($rec) {
+  try {
+    $xml = [xml]$rec.ToXml()
+    $dados = @{}
+    foreach ($dd in $xml.Event.EventData.Data) { $dados[$dd.Name] = $dd.'#text' }
+    if ($dados['SubjectUserName'] -and $dados['SubjectUserName'] -ne $env:USERNAME) { return }
+    $nome = $dados['KeyName']
+    $alvo = $null
+    foreach ($t in $script:E.instalados.Keys) { if ($script:E.instalados[$t].chave -and $script:E.instalados[$t].chave -eq $nome) { $alvo = $script:E.instalados[$t] } }
+    if (-not $alvo) { return }
+    $janela = [JanelaAtiva]::Titulo()
+    $proc = ''
+    try { $proc = (Get-Process -Id ([JanelaAtiva]::Pid())).ProcessName } catch {}
+    $k = [string]$alvo.empresaId + '|' + $proc + '|' + $janela
+    if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++ }
+    else {
+      $script:Agreg[$k] = @{ tipo = 'uso'; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = $dados['Operation']; inicio = Get-Date }
+      if ($script:CopiarDocs -and ($NAVEGADORES -notcontains $proc.ToLower())) {
+        $script:BuscarDocs += , @{ quando = Get-Date; empresaId = $alvo.empresaId; processo = $proc; janela = $janela }
+      }
+    }
+  } catch { Log ("erro lendo evento de uso: " + $_.Exception.Message) }
+}
+
+function FecharAgregados {
+  foreach ($k in @($script:Agreg.Keys)) {
+    $a = $script:Agreg[$k]
+    if (((Get-Date) - $a.inicio).TotalSeconds -ge 60) {
+      $a.Remove('inicio'); Enfileirar $a; $script:Agreg.Remove($k)
+    }
+  }
+}
+
+# ------------------------------------------------ copia dos documentos assinados fora do navegador
+$script:BuscarDocs = @()
+function PastasUsuario {
+  $p = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'), (Join-Path $env:USERPROFILE 'Downloads'))
+  return $p | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+}
+function PareceAssinado($arq) {
+  $ext = $arq.Extension.ToLower()
+  if ($ext -eq '.p7s' -or $ext -eq '.p7m') { return $true }
+  try {
+    $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($arq.FullName))
+    if ($ext -eq '.pdf') { return $txt.Contains('/ByteRange') }
+    if ($ext -eq '.xml') { return $txt.Contains('<Signature') }
+  } catch {}
+  return $false
+}
+function ProcessarDocs {
+  $pend = @()
+  foreach ($b in $script:BuscarDocs) {
+    $idade = ((Get-Date) - $b.quando).TotalSeconds
+    if ($idade -lt 20) { $pend += , $b; continue }   # da tempo do programa gravar o arquivo
+    try {
+      $desde = $b.quando.AddMinutes(-3)
+      $arqs = foreach ($pasta in (PastasUsuario)) {
+        Get-ChildItem -Path $pasta -File -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+          Where-Object { $_.LastWriteTime -ge $desde -and $_.Length -gt 0 -and $_.Length -le 12MB -and @('.pdf', '.xml', '.p7s', '.p7m') -contains $_.Extension.ToLower() }
+      }
+      foreach ($a in ($arqs | Sort-Object LastWriteTime -Descending | Select-Object -First 5)) {
+        if (-not (PareceAssinado $a)) { continue }
+        $bytes = [IO.File]::ReadAllBytes($a.FullName)
+        $hash = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash($bytes)).Replace('-', '').ToLower()
+        if ($script:E.enviados.ContainsKey($hash)) { continue }
+        Api 'POST' '/cert-agente/documento' @{ nome = $a.Name; conteudoBase64 = [Convert]::ToBase64String($bytes); empresaId = $b.empresaId; processo = $b.processo; janela = $b.janela; quando = $a.LastWriteTime.ToString('o'); detalhe = ('Arquivo assinado encontrado em ' + $a.DirectoryName) } | Out-Null
+        $script:E.enviados[$hash] = 1
+        Log ("copia enviada: " + $a.Name)
+      }
+      SalvarEstado
+    } catch { Log ("falha ao copiar documento: " + $_.Exception.Message) }
+  }
+  $script:BuscarDocs = $pend
+}
+
+# ------------------------------------------------ laco principal
+$script:E = LerEstado
+$script:CopiarDocs = $true
+Log ("agente iniciado v" + $VERSAO)
+if (-not $script:E.token) {
+  if (-not (Registrar)) { Log 'sem chave - encerrando'; exit 0 }
+}
+$script:VigiaOk = LigarVigia
+$proxSync = Get-Date
+while ($true) {
+  try {
+    if ((Get-Date) -ge $proxSync) {
+      Sincronizar
+      if (-not $script:VigiaOk) { try { Unregister-Event -SourceIdentifier 'CertUso' -ErrorAction SilentlyContinue } catch {}; $script:VigiaOk = LigarVigia }
+      if (-not $script:E.token) { break }
+      $proxSync = (Get-Date).AddSeconds(60)
+    }
+    $ev = Wait-Event -SourceIdentifier 'CertUso' -Timeout 5 -ErrorAction SilentlyContinue
+    while ($ev) {
+      if ($ev.SourceEventArgs.EventRecord) { TratarUso $ev.SourceEventArgs.EventRecord }
+      Remove-Event -EventIdentifier $ev.EventIdentifier
+      $ev = Get-Event -SourceIdentifier 'CertUso' -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    FecharAgregados
+    ProcessarDocs
+    EnviarFila
+  } catch {
+    Log ("erro no laco: " + $_.Exception.Message)
+    Start-Sleep -Seconds 10
+  }
+}
+Log 'agente encerrado (acesso revogado)'

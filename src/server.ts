@@ -4830,6 +4830,7 @@ app.use("/api", (req, res, next) => {
     req.path.startsWith("/auth/") ||
     req.path === "/health" ||
     req.path.startsWith("/dominio-agent/") ||
+    req.path.startsWith("/cert-agente/") ||
     req.path.startsWith("/externa/") ||
     req.path === "/asaas/webhook" ||
     req.path === "/asaas/webhook-honorarios" ||
