@@ -20,7 +20,7 @@ MODO LIGADO (o site manda rodar)
 - Inicia sozinho com o Windows (icone verde "H" perto do relogio) e pergunta ao
   site a cada 10 segundos se deve rodar.
 - Para mandar: no site, Configuracoes > Robo da Programacao de Ferias >
-  "Ligar robo".
+  "Executar so este robo".
 - O TOKEN do agente ja vem preenchido no config.ini quando voce baixa pelo site.
 - O computador precisa estar ligado, desbloqueado, com o Dominio Folha aberto e
   logado. Se o Dominio estiver fechado, ele espera 15 minutos voce abrir.

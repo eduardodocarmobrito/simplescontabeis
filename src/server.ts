@@ -8079,7 +8079,7 @@ app.post("/api/dominio-agent/comparativo-progresso", requireDominioAgent, (req, 
       const hojeSp = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
       const f = sqlite.prepare(`SELECT encadeado_apos_comparativo AS encadeado, encadeado_ultimo_dia AS encadeadoUltimoDia FROM ferias_robo_estado WHERE escritorio_id = 1`).get() as any;
       if (f?.encadeado && f.encadeadoUltimoDia !== hojeSp) {
-        sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = datetime('now'), parar_em = NULL, encadeado_ultimo_dia = ? WHERE escritorio_id = 1`).run(hojeSp);
+        sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = datetime('now'), parar_em = NULL, encadeado_ultimo_dia = ?, pedido_manual = 0 WHERE escritorio_id = 1`).run(hojeSp);
       }
     }
   }
@@ -8399,6 +8399,8 @@ sqlite.exec(`
   // /api/dominio-agent/comparativo-progresso. "encadeado_ultimo_dia" evita disparar 2x no mesmo dia.
   if (!colsFeriasRobo.some((c) => c.name === "encadeado_apos_comparativo")) sqlite.exec(`ALTER TABLE ferias_robo_estado ADD COLUMN encadeado_apos_comparativo INTEGER NOT NULL DEFAULT 0`);
   if (!colsFeriasRobo.some((c) => c.name === "encadeado_ultimo_dia")) sqlite.exec(`ALTER TABLE ferias_robo_estado ADD COLUMN encadeado_ultimo_dia TEXT`);
+  // 1 = o pedido pendente veio do botão da tela ("Executar só este robô"): esse roda sozinho, sem chamar o Demonstrativo.
+  if (!colsFeriasRobo.some((c) => c.name === "pedido_manual")) sqlite.exec(`ALTER TABLE ferias_robo_estado ADD COLUMN pedido_manual INTEGER NOT NULL DEFAULT 0`);
 }
 function garantirFeriasEstado(escritorioId: number) {
   sqlite.prepare(`INSERT OR IGNORE INTO ferias_robo_estado (escritorio_id) VALUES (?)`).run(escritorioId);
@@ -8468,9 +8470,10 @@ app.post("/api/dominio-agent/ferias-progresso", requireDominioAgent, (req, res) 
   const b = req.body || {};
   if (b.iniciando) {
     // Ao começar o Férias, "arma" o encadeamento do Demonstrativo se ele estiver ligado pra rodar em
-    // sequência — fotografa a config agora pra disparar quando o Férias terminar (sem "Parar").
+    // sequência — fotografa a config agora pra disparar quando o Férias terminar (sem "Parar"). Pedido pelo
+    // botão não arma: ali roda só o Férias ("Executar todos" já pede o Demonstrativo por conta própria).
     const demoChain = (sqlite.prepare(`SELECT encadeado_apos_ferias AS on_ FROM demonstrativo_robo_estado WHERE escritorio_id = 1`).get() as any)?.on_ ? 1 : 0;
-    sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = NULL, parar_em = NULL, ultima_exec_em = datetime('now'), encadeia_demo_pendente = ? WHERE escritorio_id = 1`).run(demoChain);
+    sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = NULL, parar_em = NULL, ultima_exec_em = datetime('now'), encadeia_demo_pendente = CASE WHEN pedido_manual = 1 THEN 0 ELSE ? END, pedido_manual = 0 WHERE escritorio_id = 1`).run(demoChain);
   }
   // Lido ANTES de sobrescrever — "estava rodando (prog_rodando=1) e ninguém pediu Parar (parar_em NULL)"
   // distingue "terminou de verdade" de "nunca começou"/"foi freado na mão", pra decidir se encadeia o Demo.
@@ -8548,7 +8551,7 @@ app.post("/api/ferias-robo/executar", blockCliente, requirePermissao("configurac
   // dia — exatamente a classe de bug de "rodar 2x no mesmo dia" já corrigida hoje mais cedo pros dois
   // robôs. Qualquer disparo de verdade (manual ou encadeado) agora consome o dia igual.
   const hojeSp = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
-  sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = datetime('now'), parar_em = NULL, encadeado_ultimo_dia = ? WHERE escritorio_id = 1`).run(hojeSp);
+  sqlite.prepare(`UPDATE ferias_robo_estado SET run_now_em = datetime('now'), parar_em = NULL, encadeado_ultimo_dia = ?, pedido_manual = 1 WHERE escritorio_id = 1`).run(hojeSp);
   res.json({ ok: true, agenteOnline: !!online.agenteOn });
 });
 app.post("/api/ferias-robo/parar", blockCliente, requirePermissao("configuracoes", "editar"), requireEscritorioPrincipalDominio, (_req, res) => {

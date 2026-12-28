@@ -15,7 +15,7 @@ Como usar
 Modo ligado (o site manda rodar)
   O atalho "Robo Quantidade de Funcionarios Ligado" inicia com o Windows e pergunta ao site,
   a cada 10 segundos, se deve rodar. No site: Configurações > Domínio > Relatórios >
-  Robô da Quantidade de Funcionários > Ligar robô. O site mostra o andamento e os totais.
+  Robô da Quantidade de Funcionários > Executar só este robô. O site mostra o andamento e os totais.
   Ele espera os outros robôs terminarem. O PC precisa estar ligado e desbloqueado, com o
   Domínio aberto e logado. Pelo site, a planilha é salva mas não abre na tela.
   O config.ini baixado do site contém o token do agente: não mande esse arquivo a ninguém.
