@@ -4672,7 +4672,9 @@ app.get("/api/auth/me", (req, res) => {
 app.get("/api/auth/minhas-empresas", requireAuth, (req, res) => {
   const user = (req as any).user;
   if (user.perfil !== "Cliente") return res.json({ items: [], empresaAtivaId: null });
-  res.json({ items: clienteEmpresasDoUsuario(user.id), empresaAtivaId: user.empresaId });
+  const ieDe = sqlite.prepare(`SELECT inscricao_estadual FROM empresas WHERE id = ?`);
+  const items = clienteEmpresasDoUsuario(user.id).map((e) => ({ ...e, ie: String((ieDe.get(e.id) as any)?.inscricao_estadual || "").trim() || null }));
+  res.json({ items, empresaAtivaId: user.empresaId });
 });
 app.post("/api/auth/empresa-ativa", requireAuth, (req, res) => {
   const user = (req as any).user;

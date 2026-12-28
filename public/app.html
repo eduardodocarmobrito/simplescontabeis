@@ -2705,7 +2705,7 @@ async function renderEmpresaSwitch(){
     }
     wrap.innerHTML = `
       <div class="eyebrow">Empresa ativa</div>
-      <select id="empresaSwitchSelect" style="font-size:15px; font-weight:700; border:none; background:transparent; padding:3px 0 0; width:100%;">${items.map(e=>`<option value="${e.id}" ${e.id===empresaAtivaId?'selected':''}>${esc(e.nome)}</option>`).join('')}</select>
+      <select id="empresaSwitchSelect" style="font-size:12px; font-weight:700; border:none; background:transparent; padding:3px 0 0; width:100%;">${items.map(e=>`<option value="${e.id}" ${e.id===empresaAtivaId?'selected':''} style="font-size:12px;">${esc(e.nome)}${e.ie?' · IE '+esc(e.ie):''}</option>`).join('')}</select>
     `;
     document.getElementById('empresaSwitchSelect').addEventListener('change', async (ev)=>{
       try{
