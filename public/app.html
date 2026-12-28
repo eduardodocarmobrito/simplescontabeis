@@ -2726,6 +2726,7 @@ function can(modulo, acao){
 // admin liberar em Usuários → "Permissões especiais"; Painel de TV e Cliente nunca. O servidor trava igual.
 const PERMISSOES_ESPECIAIS_UI = [
   { chave:'das_dispensar', label:'Dispensar competência no card "DAS que Falta Entregar"', ajuda:'O ✕ ao lado da competência — tira a pendência como entregue sem movimento (sem DAS a pagar).' },
+  { chave:'paralegal_excluir', label:'Excluir no Para-Legal', ajuda:'Excluir anexos e documentos, cancelar e excluir processos.' },
 ];
 function canEspecial(chave){
   if(STATE.user.perfil==='Administrador') return true;
@@ -12053,12 +12054,13 @@ async function plDetalhe(id){
     return `<div class="pl-doc" data-doc="${x.id}">
       <div><div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">${tag}<span style="font-weight:600;">${esc(x.nome)}</span><span class="tag" style="font-size:10.5px;">${x.quem==='cliente'?'Cliente':'Escritório'}</span>${x.peloCliente?'<span class="tag ok" style="font-size:10.5px;">enviado pelo cliente</span>':''}</div>
         ${x.dica?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">${esc(x.dica)}</div>`:''}
-        ${x.arquivoNome?`<div style="font-size:11.5px; margin-top:2px;">📎 <a href="/api/paralegal/documentos/${x.id}/arquivo" target="_blank" rel="noopener">${esc(x.arquivoNome)}</a> <span style="color:var(--ink-soft);">· ${esc(x.atualizadoPor||'')} ${x.atualizadoEm?fmtDateHora(x.atualizadoEm):''}</span></div>`:''}
+        ${(x.arquivos||[]).map(a=>`<div style="font-size:11.5px; margin-top:2px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">📎 <a href="/api/paralegal/arquivos/${a.id}" target="_blank" rel="noopener">${esc(a.nome||'arquivo')}</a> <span style="color:var(--ink-soft);">· ${esc(a.por||'')}${a.peloCliente?' (cliente)':''} ${a.em?fmtDateHora(a.em):''}</span>${p.podeExcluir&&ativo?`<button class="btn small danger plArqDel" data-arq="${a.id}" data-nome="${esc(a.nome||'arquivo')}" title="Excluir este arquivo" style="padding:1px 7px; font-size:11px;">🗑</button>`:''}</div>`).join('')}
         ${x.observacao?`<div style="font-size:11.5px; color:var(--ink-soft); margin-top:2px;">${esc(x.observacao)}</div>`:''}${lerBtn}
       </div>
       <div class="acoes">${podeP && ativo ? `
-        <label class="btn small" style="margin:0;">${x.arquivoNome?'Trocar':'Anexar'}<input type="file" class="plUp" style="display:none;"></label>
-        ${x.status==='pendente'?'<button class="btn small plDisp">Dispensar</button>':'<button class="btn small plPend" title="Volta o documento para pendente">Desfazer</button>'}` : ''}</div>
+        <label class="btn small" style="margin:0;" title="Pode escolher vários arquivos de uma vez">${(x.arquivos||[]).length?'+ Anexar mais':'Anexar'}<input type="file" class="plUp" multiple style="display:none;"></label>
+        ${x.status==='pendente'?'<button class="btn small plDisp">Dispensar</button>':(x.status==='dispensado'||p.podeExcluir)?'<button class="btn small plPend" title="Volta o documento para pendente">Desfazer</button>':''}
+        ${p.podeExcluir?'<button class="btn small danger plDocDel" title="Excluir este documento da lista">Excluir</button>':''}` : ''}</div>
     </div>`;
   };
   const etapaHtml = e=>{
@@ -12100,11 +12102,14 @@ async function plDetalhe(id){
     <div class="card" style="padding-bottom:6px;">
       <div class="pl-steps">${p.etapas.map(e=>`<div class="pl-step ${e.status==='concluida'?'ok':e.status==='andamento'?'atual':''}" title="${esc(e.nome)}"><div class="n">${e.status==='concluida'?'✓':e.ordem}</div>${esc(e.nome)}${e.prazo&&e.status!=='concluida'?`<div style="font-weight:400; font-size:10.5px;">até ${fmtDateIso(e.prazo)}</div>`:''}</div>`).join('')}</div>
       <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end; border-top:1px solid rgba(120,130,125,.18); padding-top:10px;">
-        <div class="field" style="margin-bottom:6px; min-width:220px;"><label>Responsável pelo processo</label><select id="plResp2" ${podeE&&ativo?'':'disabled'}>${plEquipeOptions(p.responsavelId)}</select></div>
+        <div class="field" style="margin-bottom:6px; min-width:220px;"><label>Responsável pelo processo</label><div style="display:flex; gap:6px; align-items:center;"><input value="${esc(p.responsavelNome||'—')}" disabled style="flex:1;">${podeE&&ativo?'<button class="btn small" id="plTransferir" title="Transferir o processo para outra pessoa">Transferir</button>':''}</div></div>
         <div class="field" style="margin-bottom:6px; width:170px;"><label>Prazo final</label><input type="date" id="plPrazo2" value="${p.prazoFinal||''}" ${podeE&&ativo?'':'disabled'}></div>
         ${endTxt?`<div style="font-size:12.5px; padding-bottom:12px; flex:1; min-width:220px;"><div style="font-size:11px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.05em; font-weight:700;">Novo endereço</div>${esc(endTxt)}</div>`:'<span style="flex:1;"></span>'}
-        ${podeE?(ativo?'<button class="btn small danger" id="plCancelarProc" style="margin-bottom:10px;">Cancelar processo</button>':'<button class="btn small" id="plReabrirProc" style="margin-bottom:10px;">Reabrir processo</button>'):''}
+        ${podeE?(ativo?(p.podeExcluir?'<button class="btn small danger" id="plCancelarProc" style="margin-bottom:10px;">Cancelar processo</button>':''):'<button class="btn small" id="plReabrirProc" style="margin-bottom:10px;">Reabrir processo</button>'):''}
+        ${p.podeExcluir?'<button class="btn small danger" id="plExcluirProc" style="margin-bottom:10px;" title="Apaga o processo, documentos e linha do tempo — não tem volta">Excluir processo</button>':''}
       </div>
+      <div style="font-size:12.5px; margin:2px 0 8px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><span style="font-size:11px; color:var(--ink-soft); text-transform:uppercase; letter-spacing:.05em; font-weight:700;">Trajetória</span>${(p.trajetoria||[]).map((n,i,a)=>`<span class="tag ${i===a.length-1?'ok':'muted'}">${esc(n)}</span>${i<a.length-1?'<span style="color:var(--ink-soft);">→</span>':''}`).join('')}${(p.transferencias||[]).length?`<a href="#" id="plVerTransf" style="font-size:12px; margin-left:4px;">ver detalhes (${p.transferencias.length})</a>`:''}</div>
+      ${(p.transferencias||[]).length?`<div id="plTransfBox" style="display:none; font-size:12px; margin:0 0 8px;">${p.transferencias.map(t=>`<div class="pl-ev"><div>👤 ${esc(t.de)} → <b>${esc(t.para)}</b>${t.motivo?` — ${esc(t.motivo)}`:''}</div><div class="q">${esc(t.quem)} · ${fmtDateHora(t.em)}</div></div>`).join('')}</div>`:''}
       ${p.descricao?`<div style="font-size:12.5px; white-space:pre-wrap; margin:4px 0 8px;"><b>Observações:</b> ${esc(p.descricao)}</div>`:''}
     </div>
     <div class="pl-grid">
@@ -12133,7 +12138,9 @@ async function plDetalhe(id){
     </div>`;
   const recarregar = ()=>plDetalhe(id);
   document.getElementById('plVoltar').addEventListener('click', e=>{ e.preventDefault(); PL.aberto = null; plLista(); });
-  document.getElementById('plResp2')?.addEventListener('change', async e=>{ try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ responsavelId:Number(e.target.value) } }); toast('Responsável atualizado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
+  document.getElementById('plTransferir')?.addEventListener('click', ()=>plTransferirModal(p, recarregar));
+  document.getElementById('plVerTransf')?.addEventListener('click', e=>{ e.preventDefault(); const b = document.getElementById('plTransfBox'); b.style.display = b.style.display==='none' ? '' : 'none'; });
+  document.getElementById('plExcluirProc')?.addEventListener('click', async ()=>{ if(!confirmar(`Excluir de vez o processo "${p.titulo}"?\n\nApaga etapas, documentos anexados e a linha do tempo. Não dá para desfazer.`)) return; try{ await api('/paralegal/processos/'+id, { method:'DELETE' }); toast('Processo excluído.','ok'); PL.aberto = null; plLista(); }catch(err){ toast(err.message,'err'); } });
   document.getElementById('plPrazo2')?.addEventListener('change', async e=>{ if(!e.target.value) return; try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ prazoFinal:e.target.value } }); toast('Prazo atualizado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
   document.getElementById('plCancelarProc')?.addEventListener('click', ()=>plTextoModal('Cancelar processo', 'Motivo do cancelamento', 'Cancelar processo', async motivo=>{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ status:'cancelado', motivo } }); toast('Processo cancelado.','ok'); recarregar(); }));
   document.getElementById('plReabrirProc')?.addEventListener('click', async ()=>{ if(!confirmar('Reabrir este processo?')) return; try{ await api('/paralegal/processos/'+id, { method:'PUT', body:{ status:'andamento' } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
@@ -12147,10 +12154,13 @@ async function plDetalhe(id){
   m.querySelectorAll('.pl-doc').forEach(el=>{
     const did = el.dataset.doc;
     el.querySelector('.plUp')?.addEventListener('change', async ev=>{
-      const f = ev.target.files[0]; if(!f) return;
-      const fd = new FormData(); fd.append('arquivo', f);
-      try{ await api('/paralegal/documentos/'+did+'/arquivo', { method:'POST', body:fd }); toast('Documento anexado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); }
+      const fs = [...ev.target.files]; if(!fs.length) return;
+      if(fs.length>20) return toast('Escolha no máximo 20 arquivos por vez.','err');
+      const fd = new FormData(); fs.forEach(f=>fd.append('arquivo', f));
+      try{ await api('/paralegal/documentos/'+did+'/arquivo', { method:'POST', body:fd }); toast(fs.length>1?fs.length+' arquivos anexados.':'Arquivo anexado.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); }
     });
+    el.querySelectorAll('.plArqDel').forEach(b=>b.addEventListener('click', async ()=>{ if(!confirmar(`Excluir o arquivo "${b.dataset.nome}"?`)) return; try{ await api('/paralegal/arquivos/'+b.dataset.arq, { method:'DELETE' }); toast('Arquivo excluído.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } }));
+    el.querySelector('.plDocDel')?.addEventListener('click', async ()=>{ if(!confirmar('Excluir este documento da lista? Os arquivos anexados nele também saem.')) return; try{ await api('/paralegal/documentos/'+did, { method:'DELETE' }); toast('Documento excluído.','ok'); recarregar(); }catch(err){ toast(err.message,'err'); } });
     el.querySelector('.plDisp')?.addEventListener('click', ()=>plTextoModal('Dispensar documento', 'Por que este documento não é necessário?', 'Dispensar', async obs=>{ await api('/paralegal/documentos/'+did, { method:'PUT', body:{ status:'dispensado', observacao:obs } }); recarregar(); }));
     el.querySelector('.plPend')?.addEventListener('click', async ()=>{ if(!confirmar('Voltar este documento para pendente? O anexo sai da lista (o arquivo continua guardado no histórico).')) return; try{ await api('/paralegal/documentos/'+did, { method:'PUT', body:{ status:'pendente' } }); recarregar(); }catch(err){ toast(err.message,'err'); } });
   });
@@ -12170,6 +12180,18 @@ async function plDetalhe(id){
       }
     });
   });
+}
+// Transferir o processo: escolhe a pessoa (diferente da atual) e o motivo; fica na trajetória.
+function plTransferirModal(p, aoTransferir){
+  openModal(`<h3>Transferir processo</h3>
+    <p class="subtitle" style="margin-top:-4px;">Hoje com <b>${esc(p.responsavelNome||'—')}</b>. A pessoa escolhida recebe aviso no WhatsApp e a transferência fica na trajetória.</p>
+    <div class="field"><label>Transferir para</label><select id="plTrPara"><option value="">— escolha —</option>${(PL.equipe||[]).filter(u=>u.id!==p.responsavelId).map(u=>`<option value="${u.id}">${esc(u.nome)}</option>`).join('')}</select></div>
+    <div class="field"><label>Motivo (opcional)</label><textarea id="plTrMotivo" rows="2" placeholder="Ex.: férias, etapa da Junta fica com ela…"></textarea></div>
+    <div class="modal-actions"><button class="btn" id="plTrCancelar">Cancelar</button><button class="btn primary" id="plTrOk" disabled>Transferir</button></div>`);
+  const sel = document.getElementById('plTrPara'), ok = document.getElementById('plTrOk');
+  sel.addEventListener('change', ()=>{ ok.disabled = !sel.value; });
+  document.getElementById('plTrCancelar').addEventListener('click', closeModal);
+  ok.addEventListener('click', async ()=>{ ok.disabled = true; try{ await api('/paralegal/processos/'+p.id, { method:'PUT', body:{ responsavelId:Number(sel.value), motivo:document.getElementById('plTrMotivo').value } }); closeModal(); toast('Processo transferido.','ok'); aoTransferir(); }catch(e){ toast(e.message,'err'); ok.disabled = false; } });
 }
 // Modal simples de 1 campo de texto (motivo, nome, tarefa). Botão só habilita com texto.
 function plTextoModal(titulo, rotulo, botao, aoConfirmar, curto){
@@ -12420,8 +12442,8 @@ async function plcDetalhe(id){
   const atual = p.etapas.find(e=>e.status==='andamento');
   const meus = p.documentos.filter(x=>x.quem==='cliente' && x.status!=='dispensado');
   const prontos = p.documentos.filter(x=>x.quem!=='cliente' && x.status==='recebido');
-  const docLinha = x=>`<div class="pl-doc" data-doc="${x.id}"><div><div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">${x.status==='recebido'?'<span class="tag ok">Enviado</span>':(x.obrigatorio?'<span class="tag bad">Falta enviar</span>':'<span class="tag muted">Opcional</span>')}<b>${esc(x.nome)}</b></div>${x.dica?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(x.dica)}</div>`:''}${x.arquivoNome?`<div style="font-size:11.5px;">📎 <a href="/api/paralegal/minha-empresa/documentos/${x.id}/arquivo" target="_blank" rel="noopener">${esc(x.arquivoNome)}</a></div>`:''}</div>
-    <div class="acoes">${ativo && x.quem==='cliente' ? `<label class="btn small ${x.status==='recebido'?'':'primary'}" style="margin:0;">${x.status==='recebido'?'Trocar arquivo':'Enviar arquivo'}<input type="file" class="plcUp" style="display:none;"></label>`:''}</div></div>`;
+  const docLinha = x=>`<div class="pl-doc" data-doc="${x.id}"><div><div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">${x.status==='recebido'?'<span class="tag ok">Enviado</span>':(x.obrigatorio?'<span class="tag bad">Falta enviar</span>':'<span class="tag muted">Opcional</span>')}<b>${esc(x.nome)}</b></div>${x.dica?`<div style="font-size:11.5px; color:var(--ink-soft);">${esc(x.dica)}</div>`:''}${(x.arquivos||[]).map(a=>`<div style="font-size:11.5px;">📎 <a href="/api/paralegal/minha-empresa/arquivos/${a.id}" target="_blank" rel="noopener">${esc(a.nome||'arquivo')}</a></div>`).join('')}</div>
+    <div class="acoes">${ativo && x.quem==='cliente' ? `<label class="btn small ${x.status==='recebido'?'':'primary'}" style="margin:0;">${x.status==='recebido'?'+ Enviar mais':'Enviar arquivo'}<input type="file" class="plcUp" multiple style="display:none;"></label>`:''}</div></div>`;
   m.innerHTML = `<div style="margin-bottom:6px;"><a href="#" id="plcVoltar" style="font-size:13px;">← Voltar</a></div>
     <h1>${esc(p.titulo)}</h1><p class="subtitle" style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">${esc(p.empresaNome)}${empresaMatrizFilialHtml(p.empresaCnpj)} · ${esc(p.modeloNome)}${p.responsavelNome?` · Responsável no escritório: ${esc(p.responsavelNome)}`:''}</p>
     <div class="card"><div class="pl-steps">${p.etapas.map(e=>`<div class="pl-step ${e.status==='concluida'?'ok':e.status==='andamento'?'atual':''}"><div class="n">${e.status==='concluida'?'✓':e.ordem}</div>${esc(e.nome)}</div>`).join('')}</div>
@@ -12438,7 +12460,7 @@ async function plcDetalhe(id){
     </div>`;
   document.getElementById('plcVoltar').addEventListener('click', e=>{ e.preventDefault(); PLC_ABERTO = null; pageMinhaParalegal(); });
   m.querySelectorAll('.pl-doc').forEach(el=>el.querySelector('.plcUp')?.addEventListener('change', async ev=>{
-    const f = ev.target.files[0]; if(!f) return; const fd = new FormData(); fd.append('arquivo', f);
+    const fs = [...ev.target.files]; if(!fs.length) return; if(fs.length>20) return toast('Escolha no máximo 20 arquivos por vez.','err'); const fd = new FormData(); fs.forEach(f=>fd.append('arquivo', f));
     try{ await api('/paralegal/minha-empresa/documentos/'+el.dataset.doc+'/arquivo', { method:'POST', body:fd }); toast('Documento enviado. Obrigado!','ok'); plcDetalhe(id); }catch(err){ toast(err.message,'err'); }
   }));
   const msg = document.getElementById('plcMsg'), btn = document.getElementById('plcEnviar');

@@ -38,6 +38,8 @@ type Deps = {
   enviarWhatsCliente: (escritorioId: number, empresaId: number, texto: string) => Promise<string>;
   enviarWhatsUsuario: (escritorioId: number, userId: number, texto: string) => Promise<string>;
   appUrl: string;
+  // Ações de excluir (anexo, documento, cancelar/excluir processo): Admin ou Colaborador liberado.
+  podeExcluir: (user: any) => boolean;
 };
 
 // ============================ Catálogo de documentos ============================
@@ -303,6 +305,32 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
   addCol("paralegal_processos", "minuta_json", "TEXT");
   addCol("paralegal_etapas", "alerta_atraso_em", "TEXT");
   addCol("paralegal_documentos", "enviado_pelo_cliente", "INTEGER NOT NULL DEFAULT 0");
+  // Vários arquivos por documento (paralegal_documentos.arquivo_* guarda só o mais recente, por compatibilidade)
+  // e histórico de transferências de responsável (trajetória Adm → Janaina → Daniel).
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS paralegal_doc_arquivos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      documento_id INTEGER NOT NULL,
+      processo_id INTEGER NOT NULL,
+      arquivo_path TEXT NOT NULL,
+      arquivo_nome TEXT,
+      arquivo_tamanho INTEGER,
+      enviado_por INTEGER,
+      pelo_cliente INTEGER NOT NULL DEFAULT 0,
+      criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_paralegal_docarq_doc ON paralegal_doc_arquivos(documento_id);
+    CREATE TABLE IF NOT EXISTS paralegal_transferencias (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      processo_id INTEGER NOT NULL,
+      de_id INTEGER,
+      para_id INTEGER NOT NULL,
+      motivo TEXT,
+      user_id INTEGER,
+      criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_paralegal_transf_proc ON paralegal_transferencias(processo_id, id);
+  `);
 
   const nomeUsuario = (id: number | null) => (id ? ((sqlite.prepare(`SELECT nome FROM app_users WHERE id = ?`).get(id) as any)?.nome || "—") : null);
   const evento = (processoId: number, tipo: string, texto: string, userId: number | null) => {
@@ -351,6 +379,16 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     const docs = sqlite.prepare(`SELECT id, nome, quem FROM paralegal_documentos WHERE etapa_id = ? AND obrigatorio = 1 AND status = 'pendente'`).all(etapaId) as any[];
     const tarefas = sqlite.prepare(`SELECT id, texto FROM paralegal_tarefas WHERE etapa_id = ? AND feito = 0`).all(etapaId) as any[];
     return { docs, tarefas };
+  }
+
+  // Trajetória do responsável: quem começou + cada transferência (com motivo, quem fez e quando).
+  function trajetoria(p: any) {
+    const ts = sqlite.prepare(`SELECT * FROM paralegal_transferencias WHERE processo_id = ? ORDER BY id`).all(p.id) as any[];
+    const inicial = ts.length ? ts[0].de_id : p.responsavel_id;
+    return {
+      trajetoria: [nomeUsuario(inicial) || "—", ...ts.map((t) => nomeUsuario(t.para_id) || "—")],
+      transferencias: ts.map((t) => ({ de: nomeUsuario(t.de_id) || "—", para: nomeUsuario(t.para_id) || "—", motivo: t.motivo, quem: nomeUsuario(t.user_id) || "Sistema", em: t.criado_em })),
+    };
   }
 
   function resumo(p: any) {
@@ -496,7 +534,10 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
         id: x.id, etapaId: x.etapa_id, codigo: x.codigo, nome: x.nome, quem: x.quem, dica: x.dica, obrigatorio: !!x.obrigatorio,
         status: x.status, observacao: x.observacao, arquivoNome: x.arquivo_nome, arquivoTamanho: x.arquivo_tamanho,
         atualizadoEm: x.atualizado_em, atualizadoPor: nomeUsuario(x.atualizado_por), peloCliente: !!x.enviado_pelo_cliente,
+        arquivos: arquivosDoDoc(x).map(arquivoJson),
       })),
+      podeExcluir: d.podeExcluir(user),
+      ...trajetoria(p),
       tarefas: tarefas.map((t) => ({ id: t.id, etapaId: t.etapa_id, texto: t.texto, feito: !!t.feito, feitoEm: t.feito_em, feitoPor: nomeUsuario(t.feito_por) })),
       eventos: eventos.map((e) => ({ id: e.id, tipo: e.tipo, texto: e.texto, quem: nomeUsuario(e.user_id) || "Sistema", em: e.criado_em })),
     });
@@ -509,9 +550,11 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     const b = req.body || {};
     if (b.responsavelId !== undefined && Number(b.responsavelId) !== p.responsavel_id) {
       if (!usuarioDoEscritorio(user.escritorioId, b.responsavelId)) return res.status(400).json({ error: "Responsável inválido." });
+      const motivoT = txt(b.motivo, 500);
       sqlite.prepare(`UPDATE paralegal_processos SET responsavel_id = ? WHERE id = ?`).run(Number(b.responsavelId), p.id);
-      evento(p.id, "responsavel", `Responsável do processo: ${nomeUsuario(p.responsavel_id)} → ${nomeUsuario(Number(b.responsavelId))}.`, user.id);
-      notificar(p.escritorio_id, Number(b.responsavelId), user.id, `📋 *Para-Legal* — processo atribuído a você\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\nPrazo final: ${fmtDataBr(p.prazo_final)}\n\n${linkProcesso(p.id)}`);
+      sqlite.prepare(`INSERT INTO paralegal_transferencias (processo_id, de_id, para_id, motivo, user_id) VALUES (?, ?, ?, ?, ?)`).run(p.id, p.responsavel_id, Number(b.responsavelId), motivoT || null, user.id);
+      evento(p.id, "responsavel", `Processo transferido: ${nomeUsuario(p.responsavel_id)} → ${nomeUsuario(Number(b.responsavelId))}.${motivoT ? ` Motivo: ${motivoT}` : ""}`, user.id);
+      notificar(p.escritorio_id, Number(b.responsavelId), user.id, `📋 *Para-Legal* — processo transferido para você\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\nDe: ${nomeUsuario(p.responsavel_id)}${motivoT ? `\nMotivo: ${motivoT}` : ""}\nPrazo final: ${fmtDataBr(p.prazo_final)}\n\n${linkProcesso(p.id)}`);
     }
     if (b.prazoFinal !== undefined) {
       const pz = dataValida(b.prazoFinal);
@@ -530,6 +573,7 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     }
     if (b.descricao !== undefined) sqlite.prepare(`UPDATE paralegal_processos SET descricao = ? WHERE id = ?`).run(txt(b.descricao, 4000) || null, p.id);
     if (b.status === "cancelado" && p.status === "andamento") {
+      if (!d.podeExcluir(user)) return semPermExcluir(res);
       const motivo = txt(b.motivo, 500);
       if (!motivo) return res.status(400).json({ error: "Informe o motivo do cancelamento." });
       sqlite.prepare(`UPDATE paralegal_processos SET status = 'cancelado', concluido_em = datetime('now') WHERE id = ?`).run(p.id);
@@ -540,6 +584,25 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
       avancar(p.id, user.id);
     }
     sqlite.prepare(`UPDATE paralegal_processos SET atualizado_em = datetime('now') WHERE id = ?`).run(p.id);
+    res.json({ ok: true });
+  });
+
+  app.delete("/api/paralegal/processos/:id", ...editar, (req, res) => {
+    const user = (req as any).user;
+    if (!d.podeExcluir(user)) return semPermExcluir(res);
+    const p = processoDoUsuario(user, req.params.id);
+    if (!p) return res.status(404).json({ error: "Processo não encontrado." });
+    sqlite.exec("BEGIN");
+    try {
+      for (const t of ["paralegal_doc_arquivos", "paralegal_transferencias", "paralegal_documentos", "paralegal_tarefas", "paralegal_eventos", "paralegal_etapas"]) sqlite.prepare(`DELETE FROM ${t} WHERE processo_id = ?`).run(p.id);
+      sqlite.prepare(`DELETE FROM paralegal_processos WHERE id = ?`).run(p.id);
+      sqlite.exec("COMMIT");
+    } catch (e: any) {
+      sqlite.exec("ROLLBACK");
+      return res.status(500).json({ error: e.message });
+    }
+    try { fs.rmSync(path.join(dirBase, String(p.id)), { recursive: true, force: true }); } catch { /* arquivos já fora */ }
+    console.log(`[paralegal] processo ${p.id} (${p.titulo}) excluído por ${user.id}`);
     res.json({ ok: true });
   });
 
@@ -620,16 +683,75 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     fs.writeFileSync(arq, buf);
     return arq;
   }
-  app.post("/api/paralegal/documentos/:id/arquivo", ...postar, upload.single("arquivo"), (req, res) => {
+  // Lista de arquivos do documento. O arquivo "principal" (arquivo_path) que ainda não estiver na lista —
+  // anexos antigos ou o contrato de locação gerado pelo sistema — entra nela na primeira leitura.
+  function arquivosDoDoc(x: any): any[] {
+    if (x.arquivo_path && !sqlite.prepare(`SELECT 1 FROM paralegal_doc_arquivos WHERE documento_id = ? AND arquivo_path = ?`).get(x.id, x.arquivo_path)) {
+      sqlite.prepare(`INSERT INTO paralegal_doc_arquivos (documento_id, processo_id, arquivo_path, arquivo_nome, arquivo_tamanho, enviado_por, pelo_cliente, criado_em) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
+        .run(x.id, x.processo_id, x.arquivo_path, x.arquivo_nome, x.arquivo_tamanho, x.atualizado_por, x.enviado_pelo_cliente ? 1 : 0, x.atualizado_em);
+    }
+    return sqlite.prepare(`SELECT * FROM paralegal_doc_arquivos WHERE documento_id = ? ORDER BY id`).all(x.id) as any[];
+  }
+  // Grava os arquivos enviados no documento e marca como recebido (o último vira o principal).
+  function anexarArquivos(x: any, processoId: number, files: any[], userId: number, peloCliente: boolean) {
+    arquivosDoDoc(x);
+    const nomes: string[] = [];
+    let ultimo: any = null;
+    for (const f of files) {
+      const nome = d.corrigirNomeArquivo(f.originalname || "documento.pdf");
+      const arq = salvarArquivo(processoId, nome, f.buffer);
+      sqlite.prepare(`INSERT INTO paralegal_doc_arquivos (documento_id, processo_id, arquivo_path, arquivo_nome, arquivo_tamanho, enviado_por, pelo_cliente) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(x.id, processoId, arq, nome, f.size, userId, peloCliente ? 1 : 0);
+      nomes.push(nome);
+      ultimo = { arq, nome, size: f.size };
+    }
+    sqlite.prepare(`UPDATE paralegal_documentos SET status = 'recebido', arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now')${peloCliente ? ", enviado_pelo_cliente = 1" : ""} WHERE id = ?`).run(ultimo.arq, ultimo.nome, ultimo.size, userId, x.id);
+    return nomes;
+  }
+  // Depois de remover um arquivo: o mais recente que sobrou vira o principal; sem nenhum, volta a pendente.
+  function reatualizarPrincipal(docId: number, userId: number) {
+    const ult = sqlite.prepare(`SELECT * FROM paralegal_doc_arquivos WHERE documento_id = ? ORDER BY id DESC LIMIT 1`).get(docId) as any;
+    if (ult) sqlite.prepare(`UPDATE paralegal_documentos SET arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(ult.arquivo_path, ult.arquivo_nome, ult.arquivo_tamanho, userId, docId);
+    else sqlite.prepare(`UPDATE paralegal_documentos SET status = CASE WHEN status = 'dispensado' THEN status ELSE 'pendente' END, arquivo_path = NULL, arquivo_nome = NULL, arquivo_tamanho = NULL, enviado_pelo_cliente = 0, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(userId, docId);
+  }
+  const arquivoJson = (a: any) => ({ id: a.id, nome: a.arquivo_nome, tamanho: a.arquivo_tamanho, em: a.criado_em, por: nomeUsuario(a.enviado_por), peloCliente: !!a.pelo_cliente });
+  const semPermExcluir = (res: express.Response) => res.status(403).json({ error: "Só o Administrador (ou quem ele liberar em Usuários → Permissões especiais) pode excluir." });
+  app.post("/api/paralegal/documentos/:id/arquivo", ...postar, upload.array("arquivo", 20), (req, res) => {
     const user = (req as any).user;
     const r = docDoUsuario(user, req.params.id);
     if (!r) return res.status(404).json({ error: "Documento não encontrado." });
-    const f = (req as any).file;
-    if (!f) return res.status(400).json({ error: "Escolha o arquivo." });
-    const nome = d.corrigirNomeArquivo(f.originalname || "documento.pdf");
-    const arq = salvarArquivo(r.p.id, nome, f.buffer);
-    sqlite.prepare(`UPDATE paralegal_documentos SET status = 'recebido', arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(arq, nome, f.size, user.id, r.x.id);
-    evento(r.p.id, "documento", `${r.x.arquivo_path ? "Nova versão anexada" : "Documento anexado"}: ${r.x.nome} (${nome}).`, user.id);
+    const files = ((req as any).files || []) as any[];
+    if (!files.length) return res.status(400).json({ error: "Escolha o arquivo." });
+    const nomes = anexarArquivos(r.x, r.p.id, files, user.id, false);
+    evento(r.p.id, "documento", `${nomes.length > 1 ? `${nomes.length} arquivos anexados` : "Arquivo anexado"}: ${r.x.nome} (${nomes.join(", ")}).`, user.id);
+    res.json({ ok: true, quantidade: nomes.length });
+  });
+  app.get("/api/paralegal/arquivos/:id", ...ver, (req, res) => {
+    const user = (req as any).user;
+    const a = sqlite.prepare(`SELECT * FROM paralegal_doc_arquivos WHERE id = ?`).get(Number(req.params.id)) as any;
+    if (!a || !processoDoUsuario(user, a.processo_id) || !fs.existsSync(a.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado." });
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(a.arquivo_nome || "documento")}`);
+    res.sendFile(path.resolve(a.arquivo_path));
+  });
+  app.delete("/api/paralegal/arquivos/:id", ...postar, (req, res) => {
+    const user = (req as any).user;
+    if (!d.podeExcluir(user)) return semPermExcluir(res);
+    const a = sqlite.prepare(`SELECT * FROM paralegal_doc_arquivos WHERE id = ?`).get(Number(req.params.id)) as any;
+    const p = a ? processoDoUsuario(user, a.processo_id) : null;
+    if (!a || !p) return res.status(404).json({ error: "Arquivo não encontrado." });
+    const x = sqlite.prepare(`SELECT nome FROM paralegal_documentos WHERE id = ?`).get(a.documento_id) as any;
+    sqlite.prepare(`DELETE FROM paralegal_doc_arquivos WHERE id = ?`).run(a.id);
+    reatualizarPrincipal(a.documento_id, user.id);
+    evento(p.id, "documento", `Arquivo excluído: ${x?.nome || "documento"} (${a.arquivo_nome || "arquivo"}).`, user.id);
+    res.json({ ok: true });
+  });
+  app.delete("/api/paralegal/documentos/:id", ...postar, (req, res) => {
+    const user = (req as any).user;
+    if (!d.podeExcluir(user)) return semPermExcluir(res);
+    const r = docDoUsuario(user, req.params.id);
+    if (!r) return res.status(404).json({ error: "Documento não encontrado." });
+    sqlite.prepare(`DELETE FROM paralegal_doc_arquivos WHERE documento_id = ?`).run(r.x.id);
+    sqlite.prepare(`DELETE FROM paralegal_documentos WHERE id = ?`).run(r.x.id);
+    evento(r.p.id, "documento", `Documento excluído da lista: ${r.x.nome}.`, user.id);
     res.json({ ok: true });
   });
   app.get("/api/paralegal/documentos/:id/arquivo", ...ver, (req, res) => {
@@ -650,6 +772,8 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
       sqlite.prepare(`UPDATE paralegal_documentos SET status = 'dispensado', observacao = ?, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(obs, user.id, r.x.id);
       evento(r.p.id, "documento", `Documento dispensado: ${r.x.nome}. Motivo: ${obs}`, user.id);
     } else if (b.status === "pendente") {
+      if (r.x.status === "recebido" && !d.podeExcluir(user)) return semPermExcluir(res);
+      sqlite.prepare(`DELETE FROM paralegal_doc_arquivos WHERE documento_id = ?`).run(r.x.id);
       sqlite.prepare(`UPDATE paralegal_documentos SET status = 'pendente', observacao = NULL, arquivo_path = NULL, arquivo_nome = NULL, arquivo_tamanho = NULL, atualizado_por = ?, atualizado_em = datetime('now') WHERE id = ?`).run(user.id, r.x.id);
       evento(r.p.id, "documento", `Documento voltou a pendente: ${r.x.nome}.`, user.id);
     } else if (b.obrigatorio !== undefined) {
@@ -935,29 +1059,27 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     if (!p) return res.status(404).json({ error: "Processo não encontrado." });
     const r = resumo(p);
     const etapas = sqlite.prepare(`SELECT id, ordem, nome, descricao, status, prazo, concluida_em FROM paralegal_etapas WHERE processo_id = ? ORDER BY ordem`).all(p.id) as any[];
-    const docs = sqlite.prepare(`SELECT id, etapa_id, nome, dica, quem, obrigatorio, status, arquivo_nome, atualizado_em, enviado_pelo_cliente FROM paralegal_documentos WHERE processo_id = ? AND (quem = 'cliente' OR status = 'recebido') ORDER BY id`).all(p.id) as any[];
+    const docs = sqlite.prepare(`SELECT * FROM paralegal_documentos WHERE processo_id = ? AND (quem = 'cliente' OR status = 'recebido') ORDER BY id`).all(p.id) as any[];
     const eventos = (sqlite.prepare(`SELECT * FROM paralegal_eventos WHERE processo_id = ? ORDER BY id DESC`).all(p.id) as any[]).filter((e) => EVENTOS_CLIENTE.has(e.tipo));
     res.json({
       id: p.id, titulo: p.titulo, modeloNome: r.modeloNome, empresaNome: r.empresaNome, empresaCnpj: r.empresaCnpj, status: p.status, totalEtapas: r.totalEtapas, etapasConcluidas: r.etapasConcluidas,
       responsavelNome: r.responsavelNome,
       etapas: etapas.map((e) => ({ id: e.id, ordem: e.ordem, nome: e.nome, descricao: e.descricao, status: e.status, prazo: e.prazo, concluidaEm: e.concluida_em })),
-      documentos: docs.map((x) => ({ id: x.id, etapaId: x.etapa_id, nome: x.nome, dica: x.dica, quem: x.quem, obrigatorio: !!x.obrigatorio, status: x.status, arquivoNome: x.arquivo_nome, atualizadoEm: x.atualizado_em, peloCliente: !!x.enviado_pelo_cliente })),
+      documentos: docs.map((x) => ({ id: x.id, etapaId: x.etapa_id, nome: x.nome, dica: x.dica, quem: x.quem, obrigatorio: !!x.obrigatorio, status: x.status, arquivoNome: x.arquivo_nome, atualizadoEm: x.atualizado_em, peloCliente: !!x.enviado_pelo_cliente, arquivos: x.status === "recebido" ? arquivosDoDoc(x).map((a) => ({ id: a.id, nome: a.arquivo_nome, em: a.criado_em })) : [] })),
       eventos: eventos.map((e) => ({ id: e.id, tipo: e.tipo, texto: e.tipo === "cobranca" ? "O escritório pediu documentos pendentes por WhatsApp." : e.texto, quem: e.tipo === "cliente" || e.tipo === "documento_cliente" ? nomeUsuario(e.user_id) || "Você" : nomeEscritorio(p.escritorio_id), em: e.criado_em })),
     });
   });
-  app.post("/api/paralegal/minha-empresa/documentos/:id/arquivo", d.requireCliente, upload.single("arquivo"), (req, res) => {
+  app.post("/api/paralegal/minha-empresa/documentos/:id/arquivo", d.requireCliente, upload.array("arquivo", 20), (req, res) => {
     const user = (req as any).user;
     const x = sqlite.prepare(`SELECT * FROM paralegal_documentos WHERE id = ?`).get(Number(req.params.id)) as any;
     const p = x ? processoDoCliente(user, x.processo_id) : null;
     if (!x || !p || x.quem !== "cliente") return res.status(404).json({ error: "Documento não encontrado." });
     if (p.status !== "andamento") return res.status(400).json({ error: "Este processo já foi encerrado." });
     if (x.status === "dispensado") return res.status(400).json({ error: "O escritório dispensou este documento." });
-    const f = (req as any).file;
-    if (!f) return res.status(400).json({ error: "Escolha o arquivo." });
-    const nome = d.corrigirNomeArquivo(f.originalname || "documento.pdf");
-    const arq = salvarArquivo(p.id, nome, f.buffer);
-    sqlite.prepare(`UPDATE paralegal_documentos SET status = 'recebido', arquivo_path = ?, arquivo_nome = ?, arquivo_tamanho = ?, atualizado_por = ?, atualizado_em = datetime('now'), enviado_pelo_cliente = 1 WHERE id = ?`).run(arq, nome, f.size, user.id, x.id);
-    evento(p.id, "documento_cliente", `Cliente enviou: ${x.nome} (${nome}).`, user.id);
+    const files = ((req as any).files || []) as any[];
+    if (!files.length) return res.status(400).json({ error: "Escolha o arquivo." });
+    const nomes = anexarArquivos(x, p.id, files, user.id, true);
+    evento(p.id, "documento_cliente", `Cliente enviou: ${x.nome} (${nomes.join(", ")}).`, user.id);
     const etapa = x.etapa_id ? (sqlite.prepare(`SELECT responsavel_id FROM paralegal_etapas WHERE id = ?`).get(x.etapa_id) as any) : null;
     notificar(p.escritorio_id, etapa?.responsavel_id || p.responsavel_id, null, `📎 *Para-Legal* — o cliente enviou um documento\n\n*${p.titulo}*\nEmpresa: ${empresaNome(p.empresa_id)}\nDocumento: ${x.nome}\n\n${linkProcesso(p.id)}`);
     res.json({ ok: true });
@@ -969,6 +1091,15 @@ export function registerParalegal(app: express.Express, d: Deps): { cardItens: (
     if (!x || !p || x.status !== "recebido" || !x.arquivo_path || !fs.existsSync(x.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado." });
     res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(x.arquivo_nome || "documento")}`);
     res.sendFile(path.resolve(x.arquivo_path));
+  });
+  app.get("/api/paralegal/minha-empresa/arquivos/:id", d.requireCliente, (req, res) => {
+    const user = (req as any).user;
+    const a = sqlite.prepare(`SELECT * FROM paralegal_doc_arquivos WHERE id = ?`).get(Number(req.params.id)) as any;
+    const x = a ? (sqlite.prepare(`SELECT * FROM paralegal_documentos WHERE id = ?`).get(a.documento_id) as any) : null;
+    const p = x ? processoDoCliente(user, x.processo_id) : null;
+    if (!a || !x || !p || x.status !== "recebido" || !fs.existsSync(a.arquivo_path)) return res.status(404).json({ error: "Arquivo não encontrado." });
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(a.arquivo_nome || "documento")}`);
+    res.sendFile(path.resolve(a.arquivo_path));
   });
   app.post("/api/paralegal/minha-empresa/processos/:id/mensagem", d.requireCliente, (req, res) => {
     const user = (req as any).user;

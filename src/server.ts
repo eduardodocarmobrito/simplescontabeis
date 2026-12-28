@@ -3744,7 +3744,7 @@ function requirePermissaoOr(moduloA: Modulo, moduloB: Modulo, acao: "visualizar"
 // nenhuma. Administrador sempre pode; Colaborador só se o admin liberar em Usuários → "Permissões
 // especiais"; Painel de TV e Cliente nunca. Chave nova = entrada aqui + rótulo em
 // PERMISSOES_ESPECIAIS_UI (app.html) + requirePermissaoEspecial na rota.
-const PERMISSOES_ESPECIAIS = ["das_dispensar"] as const;
+const PERMISSOES_ESPECIAIS = ["das_dispensar", "paralegal_excluir"] as const;
 type PermissaoEspecial = (typeof PERMISSOES_ESPECIAIS)[number];
 sqlite.exec(`CREATE TABLE IF NOT EXISTS colaborador_permissoes_especiais (
   user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -19351,6 +19351,7 @@ registerIrpfRural(app, {
 // linha do tempo e gerador de contrato de locação. Opt-in: só aparece com a funcionalidade liberada.
 const paralegal = registerParalegal(app, {
   sqlite,
+  podeExcluir: (user) => temPermissaoEspecial(user, "paralegal_excluir"),
   blockCliente,
   requirePermissao,
   podeAcessarEmpresa,
