@@ -3,7 +3,7 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.3'
+$VERSAO = '1.0.4'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -268,10 +268,16 @@ function TratarUso($rec) {
     $agora = Get-Date
     $ultimo = $script:UltimoUso[$id]
     $script:UltimoUso[$id] = $agora
+    # Rajada: assinatura de documento faz varias operacoes em 1-2 s; renovacao automatica faz 1 por minuto.
+    $rajada = $ultimo -and (($agora - $ultimo).TotalSeconds -lt 3)
     $fiscal = $janela -match $PADRAO_FISCAL
     $navegador = $NAVEGADORES -contains $proc.ToLower()
     # programa de assinatura (Adobe, Foxit, assinadores...) ou janela com documento aberto
-    $assinando = (-not $navegador) -and ($janela -match $PADRAO_DOC)
+    $assinando = ((-not $navegador) -and ($janela -match $PADRAO_DOC)) -or $rajada
+    if ($rajada -and $script:Fundo.ContainsKey($id)) {
+      # a 1a operacao da rajada tinha ido pro segundo plano: tira de la
+      $f0 = $script:Fundo[$id]; $f0.n--; if ($f0.n -le 0) { $script:Fundo.Remove($id) }
+    }
     if ($script:CopiarDocs -and -not $navegador -and -not $script:BuscaRecente.ContainsKey($id)) {
       foreach ($at in 20, 120) { $script:BuscarDocs += , @{ quando = $agora; atraso = $at; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; certificado = $alvo.nome } }
       $script:BuscaRecente[$id] = $agora
@@ -284,10 +290,11 @@ function TratarUso($rec) {
       if ($janela -and $f.janelas.Count -lt 3) { $f.janelas[$janela] = 1 }
       return
     }
+    if ($rajada -and -not $navegador) { $desc = $desc + ' - varias operacoes seguidas (provavel assinatura de documento)'; if (-not $script:BuscaRecente.ContainsKey('r' + $id)) { foreach ($at in 20, 120) { $script:BuscarDocs += , @{ quando = $agora; atraso = $at; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; certificado = $alvo.nome } }; $script:BuscaRecente['r' + $id] = $agora } }
     $k = $id + '|' + $proc + '|' + $janela
-    if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++ }
+    if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++; if ($rajada) { $script:Agreg[$k].detalhe = $desc } }
     else {
-      $script:Agreg[$k] = @{ tipo = $tipoUso; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = $desc; inicio = Get-Date }
+      $script:Agreg[$k] = @{ tipo = $tipoUso; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = $(if ($rajada) { 2 } else { 1 }); quando = $rec.TimeCreated.ToString('o'); detalhe = $desc; inicio = Get-Date }
     }
   } catch { Log ("erro lendo evento de uso: " + $_.Exception.Message) }
 }
