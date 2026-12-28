@@ -3,10 +3,11 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.5'
+$VERSAO = '1.0.6'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+$script:CacheChave = @{}
 $DIR = Join-Path $env:LOCALAPPDATA 'AgenteCertificados'
 New-Item -ItemType Directory -Force -Path $DIR | Out-Null
 $ARQ_ESTADO = Join-Path $DIR 'estado.json'
@@ -104,12 +105,18 @@ function Registrar {
 }
 
 # ------------------------------------------------ certificados
+# O proprio agente abrir a chave gera evento 5061 no Windows: marca a janela de tempo pra ignorar.
+$script:AutoDe = [datetime]::MinValue
+$script:AutoAte = [datetime]::MinValue
 function NomeChave($thumb) {
+  if ($script:CacheChave -and $script:CacheChave.ContainsKey($thumb) -and $script:CacheChave[$thumb]) { return $script:CacheChave[$thumb] }
+  $ini = Get-Date
+  if ($ini -gt $script:AutoAte.AddSeconds(1)) { $script:AutoDe = $ini.AddSeconds(-1) }
   try {
     $c = Get-Item ("Cert:\CurrentUser\My\" + $thumb) -ErrorAction Stop
     $k = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c)
-    if ($k -and $k.Key) { return $k.Key.KeyName }
-  } catch {}
+    if ($k -and $k.Key) { $n = $k.Key.KeyName; $k.Dispose(); if ($script:CacheChave) { $script:CacheChave[$thumb] = $n }; return $n }
+  } catch {} finally { $script:AutoAte = (Get-Date).AddSeconds(2) }
   return $null
 }
 
@@ -252,6 +259,7 @@ function TratarUso($rec) {
     $dados = @{}
     foreach ($dd in $xml.Event.EventData.Data) { $dados[$dd.Name] = $dd.'#text' }
     if ($dados['SubjectUserName'] -and $dados['SubjectUserName'] -ne $env:USERNAME) { return }
+    if ($rec.TimeCreated -ge $script:AutoDe -and $rec.TimeCreated -le $script:AutoAte) { return }  # foi o proprio agente
     $nome = $dados['KeyName']
     $alvo = $null
     if ($nome -and $script:Monitorados -and $script:Monitorados.ContainsKey($nome)) { $alvo = $script:Monitorados[$nome] }
@@ -323,7 +331,6 @@ $script:Recentes = @()
 $script:VarreduraAte = [datetime]::MinValue
 $script:Varr = $null
 $script:BuscaRecente = @{}
-$script:CacheChave = @{}
 $script:Externos = @{}
 $script:Fundo = @{}
 function FecharFundo {
