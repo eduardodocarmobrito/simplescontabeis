@@ -21423,8 +21423,10 @@ async function renderCertEmpresas(){
       <h3 style="margin-top:0;">Adicionar ou trocar certificado de uma empresa</h3>
       <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">Os certificados já cadastrados na Busca de NF-e aparecem aqui sozinhos — não precisa subir de novo.</p>
       <div class="field"><label>Empresa</label>${comboSelectHtml('certEmpCombo','Digite para buscar a empresa…')}</div>
-      <div class="field"><label>Certificado (.pfx)</label><input type="file" id="certEmpArquivo" accept=".pfx,.p12"></div>
-      <div class="field"><label>Senha do certificado</label><input type="password" id="certEmpSenha" autocomplete="new-password"></div>
+      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end;">
+        <div class="field" style="flex:1 1 260px;"><label>Certificado (.pfx)</label><input type="file" id="certEmpArquivo" accept=".pfx,.p12"></div>
+        <div class="field" style="flex:1 1 200px;"><label>Senha do certificado</label><input type="password" id="certEmpSenha" autocomplete="new-password"></div>
+      </div>
       <button class="btn primary" id="btnCertEmpSalvar">Salvar certificado da empresa</button>
     </div>`:''}
     ${buscaPadraoCampoHtml('certEmpBusca','Empresa, CNPJ, titular ou validade…', CERT_EMP_BUSCA)}
