@@ -3,7 +3,7 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.0'
+$VERSAO = '1.0.1'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -200,6 +200,17 @@ function Sincronizar {
       Enfileirar (Instalar $permitidos[$t])
     }
   }
+  # Mapa chave privada -> empresa pra o rastro: os instalados pelo agente E os liberados que ja
+  # estavam no Windows antes (esses so sao acompanhados, nunca apagados pelo agente).
+  $mon = @{}
+  foreach ($t in $permitidos.Keys) {
+    if ($script:E.instalados.ContainsKey($t)) { $info = $script:E.instalados[$t]; if ($info.chave) { $mon[$info.chave] = $info } }
+    elseif (Test-Path ("Cert:\CurrentUser\My\" + $t)) {
+      $kn = NomeChave $t
+      if ($kn) { $mon[$kn] = @{ empresaId = $permitidos[$t].empresaId; empresa = $permitidos[$t].empresaNome; chave = $kn } }
+    }
+  }
+  $script:Monitorados = $mon
   SalvarEstado
 }
 
@@ -229,7 +240,7 @@ function TratarUso($rec) {
     if ($dados['SubjectUserName'] -and $dados['SubjectUserName'] -ne $env:USERNAME) { return }
     $nome = $dados['KeyName']
     $alvo = $null
-    foreach ($t in $script:E.instalados.Keys) { if ($script:E.instalados[$t].chave -and $script:E.instalados[$t].chave -eq $nome) { $alvo = $script:E.instalados[$t] } }
+    if ($nome -and $script:Monitorados -and $script:Monitorados.ContainsKey($nome)) { $alvo = $script:Monitorados[$nome] }
     if (-not $alvo) { return }
     $janela = [JanelaAtiva]::Titulo()
     $proc = ''
@@ -237,7 +248,7 @@ function TratarUso($rec) {
     $k = [string]$alvo.empresaId + '|' + $proc + '|' + $janela
     if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++ }
     else {
-      $script:Agreg[$k] = @{ tipo = 'uso'; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = $dados['Operation']; inicio = Get-Date }
+      $script:Agreg[$k] = @{ tipo = 'uso'; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = 1; quando = $rec.TimeCreated.ToString('o'); detalhe = 'Operacao com a chave privada (assinatura)'; inicio = Get-Date }
       if ($script:CopiarDocs -and ($NAVEGADORES -notcontains $proc.ToLower())) {
         $script:BuscarDocs += , @{ quando = Get-Date; empresaId = $alvo.empresaId; processo = $proc; janela = $janela }
       }
@@ -297,6 +308,7 @@ function ProcessarDocs {
 }
 
 # ------------------------------------------------ laco principal
+$script:Monitorados = @{}
 $script:E = LerEstado
 $script:CopiarDocs = $true
 Log ("agente iniciado v" + $VERSAO)
