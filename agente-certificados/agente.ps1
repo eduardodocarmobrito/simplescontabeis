@@ -3,7 +3,7 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.4'
+$VERSAO = '1.0.5'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -266,6 +266,22 @@ function TratarUso($rec) {
     # Com a pessoa na tela: janela de site/programa fiscal, ou 1o uso depois de 5 min parado.
     # O resto (renovacao automatica de conexao, a cada ~1 min) vai pra "segundo plano", agrupado.
     $agora = Get-Date
+    # Varredura: tela de escolha de certificado (Foxit, Adobe, navegador...) toca TODAS as chaves de
+    # uma vez. 4+ certificados diferentes em 3 s = uma linha so, nao um uso de cada.
+    $script:Recentes = @($script:Recentes | Where-Object { ($agora - $_.t).TotalSeconds -lt 3 })
+    $script:Recentes += , @{ t = $agora; id = $id; k = $null; fundo = $false }
+    $distintos = @($script:Recentes | ForEach-Object { $_.id } | Select-Object -Unique).Count
+    if ($distintos -ge 4 -or $agora -lt $script:VarreduraAte) {
+      if (-not $script:Varr) { $script:Varr = @{ inicio = $agora; processo = $proc; janela = $janela; ids = @{} } }
+      foreach ($x in $script:Recentes) {
+        $script:Varr.ids[$x.id] = 1
+        if ($x.k -and $script:Agreg.ContainsKey($x.k)) { $script:Agreg[$x.k].operacoes--; if ($script:Agreg[$x.k].operacoes -le 0) { $script:Agreg.Remove($x.k) } ; $x.k = $null }
+        if ($x.fundo -and $script:Fundo.ContainsKey($x.id)) { $fx = $script:Fundo[$x.id]; $fx.n--; if ($fx.n -le 0) { $script:Fundo.Remove($x.id) }; $x.fundo = $false }
+      }
+      $script:VarreduraAte = $agora.AddSeconds(5)
+      return
+    }
+    $marca = $script:Recentes[-1]
     $ultimo = $script:UltimoUso[$id]
     $script:UltimoUso[$id] = $agora
     # Rajada: assinatura de documento faz varias operacoes em 1-2 s; renovacao automatica faz 1 por minuto.
@@ -286,12 +302,13 @@ function TratarUso($rec) {
     if (-not $fiscal -and -not $assinando -and -not $aposPausa) {
       $kf = $id
       if (-not $script:Fundo.ContainsKey($kf)) { $script:Fundo[$kf] = @{ empresaId = $alvo.empresaId; nome = $alvo.nome; externo = [bool]$alvo.externo; n = 0; de = $agora; ate = $agora; janelas = @{} } }
-      $f = $script:Fundo[$kf]; $f.n++; $f.ate = $agora
+      $f = $script:Fundo[$kf]; $f.n++; $f.ate = $agora; $marca.fundo = $true
       if ($janela -and $f.janelas.Count -lt 3) { $f.janelas[$janela] = 1 }
       return
     }
     if ($rajada -and -not $navegador) { $desc = $desc + ' - varias operacoes seguidas (provavel assinatura de documento)'; if (-not $script:BuscaRecente.ContainsKey('r' + $id)) { foreach ($at in 20, 120) { $script:BuscarDocs += , @{ quando = $agora; atraso = $at; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; certificado = $alvo.nome } }; $script:BuscaRecente['r' + $id] = $agora } }
     $k = $id + '|' + $proc + '|' + $janela
+    $marca.k = $k
     if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++; if ($rajada) { $script:Agreg[$k].detalhe = $desc } }
     else {
       $script:Agreg[$k] = @{ tipo = $tipoUso; empresaId = $alvo.empresaId; processo = $proc; janela = $janela; operacoes = $(if ($rajada) { 2 } else { 1 }); quando = $rec.TimeCreated.ToString('o'); detalhe = $desc; inicio = Get-Date }
@@ -302,6 +319,9 @@ function TratarUso($rec) {
 $PADRAO_FISCAL = '(?i)gov\.br|e-?cac|receita|sefaz|nf-?e|nfs-?e|nfc-?e|prefeitura|esocial|e-social|sped|fgts|caixa|conectividade|dom[ií]nio|receitanet|pgfn|regularize|simples nacional|junta comercial|jucesp|jucego|redesim|detran|sintegra|tribut|fazenda|dctf|reinf|gissonline|assinador'
 $PADRAO_DOC = '(?i)\.pdf|\.xml|\.docx?|\.p7s|acrobat|adobe|foxit|assinador|signer|assinatura|pdf'
 $script:UltimoUso = @{}
+$script:Recentes = @()
+$script:VarreduraAte = [datetime]::MinValue
+$script:Varr = $null
 $script:BuscaRecente = @{}
 $script:CacheChave = @{}
 $script:Externos = @{}
@@ -319,6 +339,11 @@ function FecharFundo {
 }
 function FecharAgregados {
   FecharFundo
+  if ($script:Varr -and (Get-Date) -gt $script:VarreduraAte) {
+    $v = $script:Varr; $script:Varr = $null
+    Enfileirar @{ tipo = 'varredura'; empresaId = $null; processo = $v.processo; janela = $v.janela; operacoes = $v.ids.Count; quando = $v.inicio.ToString('o')
+      detalhe = ('O programa consultou ' + $v.ids.Count + ' certificados de uma vez (tela de escolha do certificado) - nao e uso de cada um') }
+  }
   foreach ($b in @($script:BuscaRecente.Keys)) { if (((Get-Date) - $script:BuscaRecente[$b]).TotalMinutes -ge 2) { $script:BuscaRecente.Remove($b) } }
   foreach ($k in @($script:Agreg.Keys)) {
     $a = $script:Agreg[$k]

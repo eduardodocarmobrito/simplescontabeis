@@ -21500,7 +21500,7 @@ async function renderCertComputadores(){
     catch(err){ toast(err.message,'err'); }
   }));
 }
-const CERT_RASTRO_TIPOS = { uso:'Uso com a pessoa na tela', uso_fundo:'Uso em segundo plano', uso_externo:'Uso de certificado externo do site', documento:'Documento assinado (cópia)', assinatura_site:'Assinatura pelo site', instalado:'Instalado', removido:'Removido', conectou:'Computador conectado', bloqueado:'Bloqueio', erro:'Erro' };
+const CERT_RASTRO_TIPOS = { uso:'Uso com a pessoa na tela', uso_fundo:'Uso em segundo plano', uso_externo:'Uso de certificado externo do site', varredura:'Lista de certificados consultada', documento:'Documento assinado (cópia)', assinatura_site:'Assinatura pelo site', instalado:'Instalado', removido:'Removido', conectou:'Computador conectado', bloqueado:'Bloqueio', erro:'Erro' };
 let CERT_RASTRO_ITENS = [];
 async function renderCertRastro(){
   const box = document.getElementById('certContent');
