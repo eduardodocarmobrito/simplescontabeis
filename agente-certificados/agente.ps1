@@ -3,7 +3,7 @@
 # colaborador, remove o que for retirado, e registra o rastro de uso (evento 5061) e copia dos
 # documentos assinados fora do navegador.
 $ErrorActionPreference = 'Stop'
-$VERSAO = '1.0.1'
+$VERSAO = '1.0.2'
 $SERVIDOR = '__SERVIDOR__'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -245,6 +245,20 @@ function TratarUso($rec) {
     $janela = [JanelaAtiva]::Titulo()
     $proc = ''
     try { $proc = (Get-Process -Id ([JanelaAtiva]::Pid())).ProcessName } catch {}
+    # Com a pessoa na tela: janela de site/programa fiscal, ou 1o uso depois de 5 min parado.
+    # O resto (renovacao automatica de conexao, a cada ~1 min) vai pra "segundo plano", agrupado.
+    $agora = Get-Date
+    $ultimo = $script:UltimoUso[[string]$alvo.empresaId]
+    $script:UltimoUso[[string]$alvo.empresaId] = $agora
+    $fiscal = $janela -match $PADRAO_FISCAL
+    $aposPausa = (-not $ultimo) -or (($agora - $ultimo).TotalMinutes -ge 5)
+    if (-not $fiscal -and -not $aposPausa) {
+      $kf = [string]$alvo.empresaId
+      if (-not $script:Fundo.ContainsKey($kf)) { $script:Fundo[$kf] = @{ empresaId = $alvo.empresaId; n = 0; de = $agora; ate = $agora; janelas = @{} } }
+      $f = $script:Fundo[$kf]; $f.n++; $f.ate = $agora
+      if ($janela -and $f.janelas.Count -lt 3) { $f.janelas[$janela] = 1 }
+      return
+    }
     $k = [string]$alvo.empresaId + '|' + $proc + '|' + $janela
     if ($script:Agreg.ContainsKey($k)) { $script:Agreg[$k].operacoes++ }
     else {
@@ -256,7 +270,22 @@ function TratarUso($rec) {
   } catch { Log ("erro lendo evento de uso: " + $_.Exception.Message) }
 }
 
+$PADRAO_FISCAL = '(?i)gov\.br|e-?cac|receita|sefaz|nf-?e|nfs-?e|nfc-?e|prefeitura|esocial|e-social|sped|fgts|caixa|conectividade|dom[ií]nio|receitanet|pgfn|regularize|simples nacional|junta comercial|jucesp|jucego|redesim|detran|sintegra|tribut|fazenda|dctf|reinf|gissonline|assinador'
+$script:UltimoUso = @{}
+$script:Fundo = @{}
+function FecharFundo {
+  foreach ($kf in @($script:Fundo.Keys)) {
+    $f = $script:Fundo[$kf]
+    if (((Get-Date) - $f.de).TotalMinutes -ge 10) {
+      Enfileirar @{ tipo = 'uso_fundo'; empresaId = $f.empresaId; operacoes = $f.n; quando = $f.de.ToString('o')
+        detalhe = ('' + $f.n + ' uso(s) automatico(s) em segundo plano entre ' + $f.de.ToString('HH:mm') + ' e ' + $f.ate.ToString('HH:mm'))
+        janela = ('Janelas na frente: ' + (($f.janelas.Keys) -join ' | ')) }
+      $script:Fundo.Remove($kf)
+    }
+  }
+}
 function FecharAgregados {
+  FecharFundo
   foreach ($k in @($script:Agreg.Keys)) {
     $a = $script:Agreg[$k]
     if (((Get-Date) - $a.inicio).TotalSeconds -ge 60) {
