@@ -21398,198 +21398,198 @@ async function renderCertConfig(){
     });
   }
 }
-// ---- Certificados: empresas, computadores (agente) e rastro ----
-let CERT_EMP_BUSCA='', CERT_RASTRO_F={ de:'', ate:'', userId:'', empresaId:'', tipo:'' };
-function certFarol(c){
-  if(c.diasRestantes===null || c.diasRestantes===undefined) return '<span class="tag muted">sem validade</span>';
-  if(c.vencido) return '<span class="tag bad">Vencido</span>';
-  if(c.diasRestantes<=30) return `<span class="tag warn">vence em ${c.diasRestantes} dia(s)</span>`;
-  return '<span class="tag ok">Válido</span>';
-}
-async function renderCertEmpresas(){
-  const box = document.getElementById('certContent');
-  box.innerHTML = '<div class="empty-state">Carregando…</div>';
-  const [empresasCert, empresas] = await Promise.all([ api('/certificados/empresas'), empresasAtivas() ]);
-  const podeEditar = can('certificados','editar');
-  const its = empresasCert.items;
-  const vencidos = its.filter(c=>c.vencido).length, aVencer = its.filter(c=>!c.vencido && c.diasRestantes!==null && c.diasRestantes<=30).length;
-  box.innerHTML = `
-    <div class="kpi-grid" style="margin-bottom:14px;">
-      <div class="kpi"><div class="eyebrow">Certificados</div><div class="val">${its.length}</div><div class="sub">de ${empresas.length} empresa(s) ativas</div></div>
-      <div class="kpi"><div class="eyebrow">Vencem em 30 dias</div><div class="val">${aVencer}</div></div>
-      <div class="kpi"><div class="eyebrow">Vencidos</div><div class="val" style="${vencidos?'color:var(--debit)':''}">${vencidos}</div></div>
-    </div>
-    ${podeEditar?`<div class="card" style="max-width:620px; margin-bottom:14px;">
-      <h3 style="margin-top:0;">Adicionar ou trocar certificado de uma empresa</h3>
-      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">Os certificados já cadastrados na Busca de NF-e aparecem aqui sozinhos — não precisa subir de novo.</p>
-      <div class="field"><label>Empresa</label>${comboSelectHtml('certEmpCombo','Digite para buscar a empresa…')}</div>
-      <div class="field"><label>Certificado (.pfx)</label><input type="file" id="certEmpArquivo" accept=".pfx,.p12"></div>
-      <div class="field"><label>Senha do certificado</label><input type="password" id="certEmpSenha" autocomplete="new-password"></div>
-      <button class="btn primary" id="btnCertEmpSalvar">Salvar certificado da empresa</button>
-    </div>`:''}
-    ${buscaPadraoCampoHtml('certEmpBusca','Empresa, CNPJ, titular ou validade…', CERT_EMP_BUSCA)}
-    <div class="card" style="padding:0; overflow-x:auto;">
-      <table class="data-table">
-        <thead><tr><th>Empresa</th><th>Titular</th><th>Validade</th><th>Colaboradores</th><th>Origem</th><th></th></tr></thead>
-        <tbody id="certEmpBody">
-          ${its.length ? its.map(c=>`<tr data-empresa="${c.empresaId}" data-busca="${esc(buscaPadraoIndice(c.empresaNome, c.empresaCnpj, c.titular, fmtDate(c.validadeAte)))}">
-            <td>${esc(c.empresaNome)} ${matrizFilialHtmlPorId(c.empresaId)}</td>
-            <td style="font-size:12px;">${esc(c.titular||'—')}</td>
-            <td style="white-space:nowrap;">${esc(fmtDate(c.validadeAte))} ${certFarol(c)}</td>
-            <td>${c.colaboradores||0}</td>
-            <td style="font-size:12px;">${c.origem==='busca_nfe'?'Busca de NF-e':'Certificados'}</td>
-            <td style="text-align:right;">${podeEditar && c.origem!=='busca_nfe'?`<button class="btn small danger" data-act="excluirEmpCert">Excluir</button>`:''}</td>
-          </tr>`).join('') : `<tr><td colspan="6"><div class="empty-state">Nenhum certificado de empresa cadastrado ainda.</div></td></tr>`}
-        </tbody>
-      </table>
-    </div>`;
-  buscaPadraoLigar('certEmpBusca', document.getElementById('certEmpBody'), 'tr[data-busca]', v=>{ CERT_EMP_BUSCA=v; });
-  if(!podeEditar) return;
-  setupComboSelect('certEmpCombo', empresas.map(e=>({id:e.id, label:empresaComboLabel(e)})), ()=>{});
-  document.getElementById('btnCertEmpSalvar').addEventListener('click', async (ev)=>{
-    const btn = ev.target;
-    const empresaId = document.querySelector('#certEmpCombo .combo-value').value;
-    const arquivo = document.getElementById('certEmpArquivo').files[0];
-    const senha = document.getElementById('certEmpSenha').value;
-    if(!empresaId){ toast('Escolha a empresa.','err'); return; }
-    if(!arquivo){ toast('Escolha o arquivo .pfx.','err'); return; }
-    if(!senha){ toast('Informe a senha do certificado.','err'); return; }
-    btn.disabled = true; btn.textContent = 'Salvando…';
-    try{
-      const fd = new FormData(); fd.append('certificado', arquivo); fd.append('senha', senha);
-      await api('/certificados/empresas/'+empresaId, { method:'PUT', body: fd });
-      toast('Certificado salvo. Os computadores liberados recebem o novo em até 1 minuto.','ok');
-      renderCertEmpresas();
-    }catch(e){ toast(e.message,'err'); }
-    finally{ btn.disabled = false; btn.textContent = 'Salvar certificado da empresa'; }
-  });
-  box.querySelectorAll('[data-act="excluirEmpCert"]').forEach(b=>b.addEventListener('click', async e=>{
-    const empresaId = e.target.closest('tr').dataset.empresa;
-    if(!confirmar('Excluir o certificado desta empresa? Ele também será apagado dos computadores dos colaboradores no próximo contato do agente.')) return;
-    try{ await api('/certificados/empresas/'+empresaId, { method:'DELETE' }); renderCertEmpresas(); }
-    catch(err){ toast(err.message,'err'); }
-  }));
-}
-async function renderCertComputadores(){
-  const box = document.getElementById('certContent');
-  box.innerHTML = '<div class="empty-state">Carregando…</div>';
-  const { items } = await api('/certificados/maquinas');
-  const online = m=> m.ultimoContato && (Date.now() - new Date(m.ultimoContato.replace(' ','T')+'Z').getTime()) < 5*60000;
-  box.innerHTML = `
-    <p style="font-size:12.5px; color:var(--ink-soft);">Computadores onde o <b>Agente de Certificados</b> está instalado. Ao desconectar um computador, o agente apaga dele todos os certificados no próximo contato (em até 1 minuto, se estiver ligado). Retirar uma empresa do colaborador remove só aquele certificado.</p>
-    <div class="card" style="padding:0; overflow-x:auto;">
-      <table class="data-table">
-        <thead><tr><th>Colaborador</th><th>Computador</th><th>Usuário Windows</th><th>Situação</th><th>Último contato</th><th>Certificados</th><th>Usos</th><th></th></tr></thead>
-        <tbody>
-          ${items.length ? items.map(m=>`<tr data-id="${m.id}">
-            <td>${esc(m.colaborador)}</td><td>${esc(m.nomeMaquina||'—')}</td><td style="font-size:12px;">${esc(m.usuarioWindows||'—')}</td>
-            <td>${m.bloqueadaEm?'<span class="tag bad">Desconectado</span>':online(m)?'<span class="tag ok">Online</span>':'<span class="tag muted">Offline</span>'}</td>
-            <td style="font-size:12px;">${esc(fmtDateHora(m.ultimoContato))}</td>
-            <td>${m.certificados}</td><td>${m.usos}</td>
-            <td style="text-align:right;">${m.bloqueadaEm?'':'<button class="btn small danger" data-act="desconectar">Desconectar</button>'}</td>
-          </tr>`).join('') : `<tr><td colspan="8"><div class="empty-state">Nenhum computador conectado ainda. Baixe o agente na aba Configuração e instale no computador do colaborador.</div></td></tr>`}
-        </tbody>
-      </table>
-    </div>`;
-  box.querySelectorAll('[data-act="desconectar"]').forEach(b=>b.addEventListener('click', async e=>{
-    const tr = e.target.closest('tr');
-    if(!confirmar('Desconectar este computador? Todos os certificados serão apagados dele, e o colaborador vai precisar digitar a chave de novo (respeitando o limite de computadores).')) return;
-    try{ await api('/certificados/maquinas/'+tr.dataset.id, { method:'DELETE' }); toast('Computador desconectado.','ok'); renderCertComputadores(); }
-    catch(err){ toast(err.message,'err'); }
-  }));
-}
-const CERT_RASTRO_TIPOS = { uso:'Uso do certificado', documento:'Documento assinado (cópia)', assinatura_site:'Assinatura pelo site', instalado:'Instalado', removido:'Removido', conectou:'Computador conectado', bloqueado:'Bloqueio', erro:'Erro' };
-let CERT_RASTRO_ITENS = [];
-async function renderCertRastro(){
-  const box = document.getElementById('certContent');
-  const [{ items: colabs }, empresas] = await Promise.all([ api('/certificados/colaboradores'), empresasAtivas() ]);
-  const f = CERT_RASTRO_F;
-  box.innerHTML = `
-    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:0;">Tudo o que foi feito com os certificados: cada uso nos computadores (programa e janela/site em primeiro plano no momento), documentos assinados fora do navegador (com cópia), assinaturas feitas pelo site, instalações e remoções.</p>
-    <div class="row" style="margin-bottom:14px; gap:8px; flex-wrap:wrap; align-items:flex-end;">
-      <div class="field" style="margin-bottom:0;"><label>De</label>${dateInputHtml('certRasDe', f.de)}</div>
-      <div class="field" style="margin-bottom:0;"><label>Até</label>${dateInputHtml('certRasAte', f.ate)}</div>
-      <div class="field" style="margin-bottom:0;"><label>Colaborador</label><select id="certRasUser"><option value="">Todos</option>${colabs.map(c=>`<option value="${c.userId}" ${String(f.userId)===String(c.userId)?'selected':''}>${esc(c.nome)}</option>`).join('')}</select></div>
-      <div class="field" style="margin-bottom:0; min-width:260px;"><label>Empresa</label><select id="certRasEmp"><option value="">Todas</option>${empresas.map(e=>`<option value="${e.id}" ${String(f.empresaId)===String(e.id)?'selected':''}>${esc(empresaComboLabel(e))}</option>`).join('')}</select></div>
-      <div class="field" style="margin-bottom:0;"><label>Tipo</label><select id="certRasTipo"><option value="">Todos</option>${Object.entries(CERT_RASTRO_TIPOS).map(([k,v])=>`<option value="${k}" ${f.tipo===k?'selected':''}>${v}</option>`).join('')}</select></div>
-      <button class="btn primary" id="btnCertRasFiltrar">Filtrar</button>
-      <button class="btn" id="btnCertRasPdf">🖨 Relatório PDF</button>
-    </div>
-    <div class="card" style="padding:0; overflow-x:auto;">
-      <table class="data-table" style="font-size:12.5px;">
-        <thead><tr><th>Quando</th><th>Colaborador</th><th>Empresa</th><th>O quê</th><th>Computador</th><th>Programa / janela</th><th></th></tr></thead>
-        <tbody id="certRasBody"><tr><td colspan="7"><div class="empty-state">Carregando…</div></td></tr></tbody>
-      </table>
-    </div>`;
-  setupDatePicker('certRasDe','certRasDe_text'); setupDatePicker('certRasAte','certRasAte_text');
-  async function carregar(){
-    CERT_RASTRO_F = { de:document.getElementById('certRasDe').value, ate:document.getElementById('certRasAte').value, userId:document.getElementById('certRasUser').value, empresaId:document.getElementById('certRasEmp').value, tipo:document.getElementById('certRasTipo').value };
-    const qs = new URLSearchParams(Object.entries(CERT_RASTRO_F).filter(([,v])=>v));
-    const body = document.getElementById('certRasBody');
-    try{ CERT_RASTRO_ITENS = (await api('/certificados/rastro?'+qs.toString())).items; }
-    catch(e){ body.innerHTML = `<tr><td colspan="7"><div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div></td></tr>`; return; }
-    body.innerHTML = CERT_RASTRO_ITENS.length ? CERT_RASTRO_ITENS.map(r=>`<tr>
-      <td style="white-space:nowrap;">${esc(fmtDateHora(r.quando))}</td>
-      <td>${esc(r.colaborador||'—')}</td>
-      <td>${esc(r.empresa||'—')}</td>
-      <td><span class="tag ${r.tipo==='erro'||r.tipo==='bloqueado'?'bad':r.tipo==='uso'||r.tipo==='documento'||r.tipo==='assinatura_site'?'ok':'muted'}">${esc(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)}</span>${r.operacoes>1?` <span style="font-size:11px; color:var(--ink-soft);">${r.operacoes} operações</span>`:''}${r.detalhe?`<div style="font-size:11px; color:var(--ink-soft);">${esc(r.detalhe)}</div>`:''}${r.arquivoNome?`<div style="font-size:11.5px;">📄 ${esc(r.arquivoNome)}</div>`:''}</td>
-      <td>${esc(r.computador||'—')}</td>
-      <td style="font-size:11.5px; max-width:320px;">${r.processo?'<b>'+esc(r.processo)+'</b> ':''}${esc(r.janela||'')}</td>
-      <td style="text-align:right;">${r.temArquivo?(r.origem==='site'?`<a class="btn small" href="/api/certificados/documentos/${r.id}/pdf" target="_blank" rel="noopener">⬇ Cópia</a>`:`<a class="btn small" href="/api/certificados/rastro/${r.id}/arquivo">⬇ Cópia</a>`):''}</td>
-    </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nada registrado com esses filtros.</div></td></tr>`;
-  }
-  document.getElementById('btnCertRasFiltrar').addEventListener('click', carregar);
-  document.getElementById('btnCertRasPdf').addEventListener('click', ()=>certRastroPdf());
-  carregar();
-}
-function certRastroPdf(){
-  const f = CERT_RASTRO_F;
-  const periodo = (f.de?fmtDate(f.de):'início')+' a '+(f.ate?fmtDate(f.ate):'hoje');
-  const linhas = CERT_RASTRO_ITENS.map(r=>`<tr><td>${esc(fmtDateHora(r.quando))}</td><td>${esc(r.colaborador||'—')}</td><td>${esc(r.empresa||'—')}</td><td>${esc(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)}${r.operacoes>1?' ('+r.operacoes+')':''}${r.detalhe?'<br><small>'+esc(r.detalhe)+'</small>':''}${r.arquivoNome?'<br><small>Arquivo: '+esc(r.arquivoNome)+'</small>':''}</td><td>${esc(r.computador||'—')}</td><td>${esc((r.processo?r.processo+' — ':'')+(r.janela||''))}</td></tr>`).join('');
-  const w = window.open('', '_blank');
-  if(!w){ toast('Libere as janelas pop-up para gerar o PDF.','err'); return; }
-  w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Rastro dos certificados digitais</title><style>
-    body{font-family:Inter,Arial,sans-serif;color:#1f2a37;margin:24px;font-size:11px}
-    h1{font-size:17px;margin:0 0 2px;color:#0f5132} .sub{color:#667085;margin-bottom:14px}
-    table{width:100%;border-collapse:collapse} th{background:#0f5132;color:#fff;text-align:left;padding:6px;font-size:10.5px}
-    td{padding:5px 6px;border-bottom:1px solid #e5e7eb;vertical-align:top;text-align:left} tr:nth-child(even) td{background:#f6f8f7}
-    small{color:#667085} @page{size:A4 landscape;margin:12mm}
-  </style></head><body><h1>Rastro dos certificados digitais</h1>
-  <div class="sub">Período: ${esc(periodo)} · ${CERT_RASTRO_ITENS.length} registro(s) · gerado em ${esc(new Date().toLocaleString('pt-BR'))}</div>
-  <table><thead><tr><th>Quando</th><th>Colaborador</th><th>Empresa</th><th>O quê</th><th>Computador</th><th>Programa / janela</th></tr></thead><tbody>${linhas||'<tr><td colspan="6">Nada registrado.</td></tr>'}</tbody></table>
-  <script>setTimeout(()=>print(),300)<\/script></body></html>`);
-  w.document.close();
-}
-async function certAgenteCardHtml(){
-  let c = { maxMaquinas:2, offlineDias:3, copiarDocumentos:true };
-  try{ c = await api('/certificados/agente/config'); }catch{}
-  return `<div class="card" style="max-width:620px; margin-bottom:14px;" id="certAgenteCard">
-    <h3 style="margin-top:0;">Agente de Certificados (computador do colaborador)</h3>
-    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">Instala no Windows do colaborador só os certificados liberados para a chave dele, sem deixar copiar (não exportável), e apaga quando o acesso é retirado. Funciona em e-CAC, SEFAZ, prefeituras, Domínio etc. Registra cada uso no Rastro.</p>
-    <a class="btn primary" href="/api/certificados/agente/download" download>⬇ Baixar o Agente</a>
-    <div style="margin-top:14px; padding-top:14px; border-top:1px solid var(--rule);">
-      <div class="field"><label>Computadores por chave</label><input type="number" id="certAgMax" min="1" max="10" value="${c.maxMaquinas}" style="max-width:120px;"></div>
-      <div class="field"><label>Apagar os certificados após quantos dias sem contato com o servidor</label><input type="number" id="certAgOff" min="1" max="30" value="${c.offlineDias}" style="max-width:120px;"></div>
-      <label class="checkbox-row"><input type="checkbox" id="certAgCopia" ${c.copiarDocumentos?'checked':''}> Guardar cópia dos documentos assinados fora do navegador (PDF/XML/P7S)</label>
-      <div class="row" style="margin-top:8px;"><button class="btn primary" id="btnCertAgSalvar" disabled>Salvar</button><button class="btn" id="btnCertAgCancelar" disabled>Cancelar</button></div>
-    </div>
-  </div>`;
-}
-function certAgenteCardLigar(){
-  const ids = ['certAgMax','certAgOff','certAgCopia'];
-  const ler = ()=>JSON.stringify(ids.map(i=>{ const el=document.getElementById(i); return el.type==='checkbox'?el.checked:el.value; }));
-  const orig = ler(); const inicial = ids.map(i=>{ const el=document.getElementById(i); return el.type==='checkbox'?el.checked:el.value; });
-  const sal = document.getElementById('btnCertAgSalvar'), can_ = document.getElementById('btnCertAgCancelar');
-  const atualizar = ()=>{ const mud = ler()!==orig; sal.disabled = !mud; can_.disabled = !mud; };
-  ids.forEach(i=>{ const el=document.getElementById(i); el.addEventListener('input', atualizar); el.addEventListener('change', atualizar); });
-  can_.addEventListener('click', ()=>{ ids.forEach((i,n)=>{ const el=document.getElementById(i); if(el.type==='checkbox') el.checked=inicial[n]; else el.value=inicial[n]; }); atualizar(); });
-  sal.addEventListener('click', async ()=>{
-    try{
-      await api('/certificados/agente/config', { method:'PUT', body:{ maxMaquinas:Number(document.getElementById('certAgMax').value), offlineDias:Number(document.getElementById('certAgOff').value), copiarDocumentos:document.getElementById('certAgCopia').checked } });
-      toast('Configuração do agente salva.','ok'); renderCertConfig();
-    }catch(e){ toast(e.message,'err'); }
-  });
-}
+// ---- Certificados: empresas, computadores (agente) e rastro ----
+let CERT_EMP_BUSCA='', CERT_RASTRO_F={ de:'', ate:'', userId:'', empresaId:'', tipo:'' };
+function certFarol(c){
+  if(c.diasRestantes===null || c.diasRestantes===undefined) return '<span class="tag muted">sem validade</span>';
+  if(c.vencido) return '<span class="tag bad">Vencido</span>';
+  if(c.diasRestantes<=30) return `<span class="tag warn">vence em ${c.diasRestantes} dia(s)</span>`;
+  return '<span class="tag ok">Válido</span>';
+}
+async function renderCertEmpresas(){
+  const box = document.getElementById('certContent');
+  box.innerHTML = '<div class="empty-state">Carregando…</div>';
+  const [empresasCert, empresas] = await Promise.all([ api('/certificados/empresas'), empresasAtivas() ]);
+  const podeEditar = can('certificados','editar');
+  const its = empresasCert.items;
+  const vencidos = its.filter(c=>c.vencido).length, aVencer = its.filter(c=>!c.vencido && c.diasRestantes!==null && c.diasRestantes<=30).length;
+  box.innerHTML = `
+    <div class="kpi-grid" style="margin-bottom:14px;">
+      <div class="kpi"><div class="eyebrow">Certificados</div><div class="val">${its.length}</div><div class="sub">de ${empresas.length} empresa(s) ativas</div></div>
+      <div class="kpi"><div class="eyebrow">Vencem em 30 dias</div><div class="val">${aVencer}</div></div>
+      <div class="kpi"><div class="eyebrow">Vencidos</div><div class="val" style="${vencidos?'color:var(--debit)':''}">${vencidos}</div></div>
+    </div>
+    ${podeEditar?`<div class="card" style="max-width:620px; margin-bottom:14px;">
+      <h3 style="margin-top:0;">Adicionar ou trocar certificado de uma empresa</h3>
+      <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">Os certificados já cadastrados na Busca de NF-e aparecem aqui sozinhos — não precisa subir de novo.</p>
+      <div class="field"><label>Empresa</label>${comboSelectHtml('certEmpCombo','Digite para buscar a empresa…')}</div>
+      <div class="field"><label>Certificado (.pfx)</label><input type="file" id="certEmpArquivo" accept=".pfx,.p12"></div>
+      <div class="field"><label>Senha do certificado</label><input type="password" id="certEmpSenha" autocomplete="new-password"></div>
+      <button class="btn primary" id="btnCertEmpSalvar">Salvar certificado da empresa</button>
+    </div>`:''}
+    ${buscaPadraoCampoHtml('certEmpBusca','Empresa, CNPJ, titular ou validade…', CERT_EMP_BUSCA)}
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table">
+        <thead><tr><th>Empresa</th><th>Titular</th><th>Validade</th><th>Colaboradores</th><th>Origem</th><th></th></tr></thead>
+        <tbody id="certEmpBody">
+          ${its.length ? its.map(c=>`<tr data-empresa="${c.empresaId}" data-busca="${esc(buscaPadraoIndice(c.empresaNome, c.empresaCnpj, c.titular, fmtDate(c.validadeAte)))}">
+            <td>${esc(c.empresaNome)} ${matrizFilialHtmlPorId(c.empresaId)}</td>
+            <td style="font-size:12px;">${esc(c.titular||'—')}</td>
+            <td style="white-space:nowrap;">${esc(fmtDate(c.validadeAte))} ${certFarol(c)}</td>
+            <td>${c.colaboradores||0}</td>
+            <td style="font-size:12px;">${c.origem==='busca_nfe'?'Busca de NF-e':'Certificados'}</td>
+            <td style="text-align:right;">${podeEditar && c.origem!=='busca_nfe'?`<button class="btn small danger" data-act="excluirEmpCert">Excluir</button>`:''}</td>
+          </tr>`).join('') : `<tr><td colspan="6"><div class="empty-state">Nenhum certificado de empresa cadastrado ainda.</div></td></tr>`}
+        </tbody>
+      </table>
+    </div>`;
+  buscaPadraoLigar('certEmpBusca', document.getElementById('certEmpBody'), 'tr[data-busca]', v=>{ CERT_EMP_BUSCA=v; });
+  if(!podeEditar) return;
+  setupComboSelect('certEmpCombo', empresas.map(e=>({id:e.id, label:empresaComboLabel(e)})), ()=>{});
+  document.getElementById('btnCertEmpSalvar').addEventListener('click', async (ev)=>{
+    const btn = ev.target;
+    const empresaId = document.querySelector('#certEmpCombo .combo-value').value;
+    const arquivo = document.getElementById('certEmpArquivo').files[0];
+    const senha = document.getElementById('certEmpSenha').value;
+    if(!empresaId){ toast('Escolha a empresa.','err'); return; }
+    if(!arquivo){ toast('Escolha o arquivo .pfx.','err'); return; }
+    if(!senha){ toast('Informe a senha do certificado.','err'); return; }
+    btn.disabled = true; btn.textContent = 'Salvando…';
+    try{
+      const fd = new FormData(); fd.append('certificado', arquivo); fd.append('senha', senha);
+      await api('/certificados/empresas/'+empresaId, { method:'PUT', body: fd });
+      toast('Certificado salvo. Os computadores liberados recebem o novo em até 1 minuto.','ok');
+      renderCertEmpresas();
+    }catch(e){ toast(e.message,'err'); }
+    finally{ btn.disabled = false; btn.textContent = 'Salvar certificado da empresa'; }
+  });
+  box.querySelectorAll('[data-act="excluirEmpCert"]').forEach(b=>b.addEventListener('click', async e=>{
+    const empresaId = e.target.closest('tr').dataset.empresa;
+    if(!confirmar('Excluir o certificado desta empresa? Ele também será apagado dos computadores dos colaboradores no próximo contato do agente.')) return;
+    try{ await api('/certificados/empresas/'+empresaId, { method:'DELETE' }); renderCertEmpresas(); }
+    catch(err){ toast(err.message,'err'); }
+  }));
+}
+async function renderCertComputadores(){
+  const box = document.getElementById('certContent');
+  box.innerHTML = '<div class="empty-state">Carregando…</div>';
+  const { items } = await api('/certificados/maquinas');
+  const online = m=> m.ultimoContato && (Date.now() - new Date(m.ultimoContato.replace(' ','T')+'Z').getTime()) < 5*60000;
+  box.innerHTML = `
+    <p style="font-size:12.5px; color:var(--ink-soft);">Computadores onde o <b>Agente de Certificados</b> está instalado. Ao desconectar um computador, o agente apaga dele todos os certificados no próximo contato (em até 1 minuto, se estiver ligado). Retirar uma empresa do colaborador remove só aquele certificado.</p>
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table">
+        <thead><tr><th>Colaborador</th><th>Computador</th><th>Usuário Windows</th><th>Situação</th><th>Último contato</th><th>Certificados</th><th>Usos</th><th></th></tr></thead>
+        <tbody>
+          ${items.length ? items.map(m=>`<tr data-id="${m.id}">
+            <td>${esc(m.colaborador)}</td><td>${esc(m.nomeMaquina||'—')}</td><td style="font-size:12px;">${esc(m.usuarioWindows||'—')}</td>
+            <td>${m.bloqueadaEm?'<span class="tag bad">Desconectado</span>':online(m)?'<span class="tag ok">Online</span>':'<span class="tag muted">Offline</span>'}</td>
+            <td style="font-size:12px;">${esc(fmtDateHora(m.ultimoContato))}</td>
+            <td>${m.certificados}</td><td>${m.usos}</td>
+            <td style="text-align:right;">${m.bloqueadaEm?'':'<button class="btn small danger" data-act="desconectar">Desconectar</button>'}</td>
+          </tr>`).join('') : `<tr><td colspan="8"><div class="empty-state">Nenhum computador conectado ainda. Baixe o agente na aba Configuração e instale no computador do colaborador.</div></td></tr>`}
+        </tbody>
+      </table>
+    </div>`;
+  box.querySelectorAll('[data-act="desconectar"]').forEach(b=>b.addEventListener('click', async e=>{
+    const tr = e.target.closest('tr');
+    if(!confirmar('Desconectar este computador? Todos os certificados serão apagados dele, e o colaborador vai precisar digitar a chave de novo (respeitando o limite de computadores).')) return;
+    try{ await api('/certificados/maquinas/'+tr.dataset.id, { method:'DELETE' }); toast('Computador desconectado.','ok'); renderCertComputadores(); }
+    catch(err){ toast(err.message,'err'); }
+  }));
+}
+const CERT_RASTRO_TIPOS = { uso:'Uso do certificado', documento:'Documento assinado (cópia)', assinatura_site:'Assinatura pelo site', instalado:'Instalado', removido:'Removido', conectou:'Computador conectado', bloqueado:'Bloqueio', erro:'Erro' };
+let CERT_RASTRO_ITENS = [];
+async function renderCertRastro(){
+  const box = document.getElementById('certContent');
+  const [{ items: colabs }, empresas] = await Promise.all([ api('/certificados/colaboradores'), empresasAtivas() ]);
+  const f = CERT_RASTRO_F;
+  box.innerHTML = `
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:0;">Tudo o que foi feito com os certificados: cada uso nos computadores (programa e janela/site em primeiro plano no momento), documentos assinados fora do navegador (com cópia), assinaturas feitas pelo site, instalações e remoções.</p>
+    <div class="row" style="margin-bottom:14px; gap:8px; flex-wrap:wrap; align-items:flex-end;">
+      <div class="field" style="margin-bottom:0;"><label>De</label>${dateInputHtml('certRasDe', f.de)}</div>
+      <div class="field" style="margin-bottom:0;"><label>Até</label>${dateInputHtml('certRasAte', f.ate)}</div>
+      <div class="field" style="margin-bottom:0;"><label>Colaborador</label><select id="certRasUser"><option value="">Todos</option>${colabs.map(c=>`<option value="${c.userId}" ${String(f.userId)===String(c.userId)?'selected':''}>${esc(c.nome)}</option>`).join('')}</select></div>
+      <div class="field" style="margin-bottom:0; min-width:260px;"><label>Empresa</label><select id="certRasEmp"><option value="">Todas</option>${empresas.map(e=>`<option value="${e.id}" ${String(f.empresaId)===String(e.id)?'selected':''}>${esc(empresaComboLabel(e))}</option>`).join('')}</select></div>
+      <div class="field" style="margin-bottom:0;"><label>Tipo</label><select id="certRasTipo"><option value="">Todos</option>${Object.entries(CERT_RASTRO_TIPOS).map(([k,v])=>`<option value="${k}" ${f.tipo===k?'selected':''}>${v}</option>`).join('')}</select></div>
+      <button class="btn primary" id="btnCertRasFiltrar">Filtrar</button>
+      <button class="btn" id="btnCertRasPdf">🖨 Relatório PDF</button>
+    </div>
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="data-table" style="font-size:12.5px;">
+        <thead><tr><th>Quando</th><th>Colaborador</th><th>Empresa</th><th>O quê</th><th>Computador</th><th>Programa / janela</th><th></th></tr></thead>
+        <tbody id="certRasBody"><tr><td colspan="7"><div class="empty-state">Carregando…</div></td></tr></tbody>
+      </table>
+    </div>`;
+  setupDatePicker('certRasDe','certRasDe_text'); setupDatePicker('certRasAte','certRasAte_text');
+  async function carregar(){
+    CERT_RASTRO_F = { de:document.getElementById('certRasDe').value, ate:document.getElementById('certRasAte').value, userId:document.getElementById('certRasUser').value, empresaId:document.getElementById('certRasEmp').value, tipo:document.getElementById('certRasTipo').value };
+    const qs = new URLSearchParams(Object.entries(CERT_RASTRO_F).filter(([,v])=>v));
+    const body = document.getElementById('certRasBody');
+    try{ CERT_RASTRO_ITENS = (await api('/certificados/rastro?'+qs.toString())).items; }
+    catch(e){ body.innerHTML = `<tr><td colspan="7"><div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div></td></tr>`; return; }
+    body.innerHTML = CERT_RASTRO_ITENS.length ? CERT_RASTRO_ITENS.map(r=>`<tr>
+      <td style="white-space:nowrap;">${esc(fmtDateHora(r.quando))}</td>
+      <td>${esc(r.colaborador||'—')}</td>
+      <td>${esc(r.empresa||'—')}</td>
+      <td><span class="tag ${r.tipo==='erro'||r.tipo==='bloqueado'?'bad':r.tipo==='uso'||r.tipo==='documento'||r.tipo==='assinatura_site'?'ok':'muted'}">${esc(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)}</span>${r.operacoes>1?` <span style="font-size:11px; color:var(--ink-soft);">${r.operacoes} operações</span>`:''}${r.detalhe?`<div style="font-size:11px; color:var(--ink-soft);">${esc(r.detalhe)}</div>`:''}${r.arquivoNome?`<div style="font-size:11.5px;">📄 ${esc(r.arquivoNome)}</div>`:''}</td>
+      <td>${esc(r.computador||'—')}</td>
+      <td style="font-size:11.5px; max-width:320px;">${r.processo?'<b>'+esc(r.processo)+'</b> ':''}${esc(r.janela||'')}</td>
+      <td style="text-align:right;">${r.temArquivo?(r.origem==='site'?`<a class="btn small" href="/api/certificados/documentos/${r.id}/pdf" target="_blank" rel="noopener">⬇ Cópia</a>`:`<a class="btn small" href="/api/certificados/rastro/${r.id}/arquivo">⬇ Cópia</a>`):''}</td>
+    </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">Nada registrado com esses filtros.</div></td></tr>`;
+  }
+  document.getElementById('btnCertRasFiltrar').addEventListener('click', carregar);
+  document.getElementById('btnCertRasPdf').addEventListener('click', ()=>certRastroPdf());
+  carregar();
+}
+function certRastroPdf(){
+  const f = CERT_RASTRO_F;
+  const periodo = (f.de?fmtDate(f.de):'início')+' a '+(f.ate?fmtDate(f.ate):'hoje');
+  const linhas = CERT_RASTRO_ITENS.map(r=>`<tr><td>${esc(fmtDateHora(r.quando))}</td><td>${esc(r.colaborador||'—')}</td><td>${esc(r.empresa||'—')}</td><td>${esc(CERT_RASTRO_TIPOS[r.tipo]||r.tipo)}${r.operacoes>1?' ('+r.operacoes+')':''}${r.detalhe?'<br><small>'+esc(r.detalhe)+'</small>':''}${r.arquivoNome?'<br><small>Arquivo: '+esc(r.arquivoNome)+'</small>':''}</td><td>${esc(r.computador||'—')}</td><td>${esc((r.processo?r.processo+' — ':'')+(r.janela||''))}</td></tr>`).join('');
+  const w = window.open('', '_blank');
+  if(!w){ toast('Libere as janelas pop-up para gerar o PDF.','err'); return; }
+  w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Rastro dos certificados digitais</title><style>
+    body{font-family:Inter,Arial,sans-serif;color:#1f2a37;margin:24px;font-size:11px}
+    h1{font-size:17px;margin:0 0 2px;color:#0f5132} .sub{color:#667085;margin-bottom:14px}
+    table{width:100%;border-collapse:collapse} th{background:#0f5132;color:#fff;text-align:left;padding:6px;font-size:10.5px}
+    td{padding:5px 6px;border-bottom:1px solid #e5e7eb;vertical-align:top;text-align:left} tr:nth-child(even) td{background:#f6f8f7}
+    small{color:#667085} @page{size:A4 landscape;margin:12mm}
+  </style></head><body><h1>Rastro dos certificados digitais</h1>
+  <div class="sub">Período: ${esc(periodo)} · ${CERT_RASTRO_ITENS.length} registro(s) · gerado em ${esc(new Date().toLocaleString('pt-BR'))}</div>
+  <table><thead><tr><th>Quando</th><th>Colaborador</th><th>Empresa</th><th>O quê</th><th>Computador</th><th>Programa / janela</th></tr></thead><tbody>${linhas||'<tr><td colspan="6">Nada registrado.</td></tr>'}</tbody></table>
+  <script>setTimeout(()=>print(),300)<\/script></body></html>`);
+  w.document.close();
+}
+async function certAgenteCardHtml(){
+  let c = { maxMaquinas:2, offlineDias:3, copiarDocumentos:true };
+  try{ c = await api('/certificados/agente/config'); }catch{}
+  return `<div class="card" style="max-width:620px; margin-bottom:14px;" id="certAgenteCard">
+    <h3 style="margin-top:0;">Agente de Certificados (computador do colaborador)</h3>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-6px;">Instala no Windows do colaborador só os certificados liberados para a chave dele, sem deixar copiar (não exportável), e apaga quando o acesso é retirado. Funciona em e-CAC, SEFAZ, prefeituras, Domínio etc. Registra cada uso no Rastro.</p>
+    <a class="btn primary" href="/api/certificados/agente/download" download>⬇ Baixar o Agente</a>
+    <div style="margin-top:14px; padding-top:14px; border-top:1px solid var(--rule);">
+      <div class="field"><label>Computadores por chave</label><input type="number" id="certAgMax" min="1" max="10" value="${c.maxMaquinas}" style="max-width:120px;"></div>
+      <div class="field"><label>Apagar os certificados após quantos dias sem contato com o servidor</label><input type="number" id="certAgOff" min="1" max="30" value="${c.offlineDias}" style="max-width:120px;"></div>
+      <label class="checkbox-row"><input type="checkbox" id="certAgCopia" ${c.copiarDocumentos?'checked':''}> Guardar cópia dos documentos assinados fora do navegador (PDF/XML/P7S)</label>
+      <div class="row" style="margin-top:8px;"><button class="btn primary" id="btnCertAgSalvar" disabled>Salvar</button><button class="btn" id="btnCertAgCancelar" disabled>Cancelar</button></div>
+    </div>
+  </div>`;
+}
+function certAgenteCardLigar(){
+  const ids = ['certAgMax','certAgOff','certAgCopia'];
+  const ler = ()=>JSON.stringify(ids.map(i=>{ const el=document.getElementById(i); return el.type==='checkbox'?el.checked:el.value; }));
+  const orig = ler(); const inicial = ids.map(i=>{ const el=document.getElementById(i); return el.type==='checkbox'?el.checked:el.value; });
+  const sal = document.getElementById('btnCertAgSalvar'), can_ = document.getElementById('btnCertAgCancelar');
+  const atualizar = ()=>{ const mud = ler()!==orig; sal.disabled = !mud; can_.disabled = !mud; };
+  ids.forEach(i=>{ const el=document.getElementById(i); el.addEventListener('input', atualizar); el.addEventListener('change', atualizar); });
+  can_.addEventListener('click', ()=>{ ids.forEach((i,n)=>{ const el=document.getElementById(i); if(el.type==='checkbox') el.checked=inicial[n]; else el.value=inicial[n]; }); atualizar(); });
+  sal.addEventListener('click', async ()=>{
+    try{
+      await api('/certificados/agente/config', { method:'PUT', body:{ maxMaquinas:Number(document.getElementById('certAgMax').value), offlineDias:Number(document.getElementById('certAgOff').value), copiarDocumentos:document.getElementById('certAgCopia').checked } });
+      toast('Configuração do agente salva.','ok'); renderCertConfig();
+    }catch(e){ toast(e.message,'err'); }
+  });
+}
 
 // ===================== Contratos =====================
 function rteToolbarHtml(){
