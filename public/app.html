@@ -20820,14 +20820,41 @@ function pgCodigoModal(aoSalvar){
   const lerQrDeImagem = async (arquivo)=>{
     elMsg.style.color = 'var(--ink-soft)'; elMsg.textContent = 'Lendo o QR Code do arquivo…';
     try{
-      if(!('BarcodeDetector' in window)) throw new Error('Este navegador não lê QR Code de imagem. Use o Chrome, ou cole o código Pix copia e cola.');
-      const det = new BarcodeDetector({ formats:['qr_code'] });
+      // Leitor: o nativo do navegador (BarcodeDetector — no Chrome do Windows não existe) ou o jsQR, carregado sob demanda.
+      let nativo = null;
+      try{ if('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) nativo = new BarcodeDetector({ formats:['qr_code'] }); }catch(_){ nativo = null; }
+      if(!nativo && !window.jsQR){
+        await new Promise((ok, falha)=>{ const sc = document.createElement('script'); sc.src = '/vendor/jsqr.js'; sc.onload = ok; sc.onerror = ()=>falha(new Error('Não consegui carregar o leitor de QR Code. Cole o código Pix copia e cola.')); document.head.appendChild(sc); });
+      }
+      const det = { detect: async (fonte)=>{
+        if(nativo) return nativo.detect(fonte);
+        let c = fonte;
+        if(!(fonte instanceof HTMLCanvasElement)){ c = document.createElement('canvas'); c.width = fonte.width; c.height = fonte.height; c.getContext('2d').drawImage(fonte, 0, 0); }
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+        const r = window.jsQR(d.data, d.width, d.height, { inversionAttempts:'attemptBoth' });
+        return r && r.data ? [{ rawValue: r.data }] : [];
+      } };
       let achados = [];
       if(arquivo.type==='application/pdf' || /\.pdf$/i.test(arquivo.name||'')){
-        // PDF: desenha cada página (até 5) em tamanho grande e procura o QR nela.
         const pdfjs = await import('/vendor/pdfjs/pdf.min.mjs');
         pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
         const doc = await pdfjs.getDocument({ data: new Uint8Array(await arquivo.arrayBuffer()) }).promise;
+        // 1º: o texto do PDF. Boleto traz a linha digitável escrita (47 dígitos; guia/conta de consumo 48) e
+        // alguns PDFs trazem o Pix copia e cola por extenso — sem depender de ler imagem.
+        let textoPix = '', linha = '';
+        for(let n=1; n<=Math.min(doc.numPages,5) && !textoPix; n++){
+          const tc = await (await doc.getPage(n)).getTextContent();
+          const txt = tc.items.map(i=>i.str).join(' ');
+          const mp = txt.replace(/\s+/g,'').match(/000201\S{20,}?6304[0-9A-Fa-f]{4}/);
+          if(mp){ textoPix = mp[0]; break; }
+          if(!linha){
+            const ml = txt.match(/\d{5}[.\s]?\d{5}\s+\d{5}[.\s]?\d{6}\s+\d{5}[.\s]?\d{6}\s+\d\s+\d{14}/) || txt.match(/8\d{10}[-\s]?\d\s+\d{11}[-\s]?\d\s+\d{11}[-\s]?\d\s+\d{11}[-\s]?\d/);
+            if(ml) linha = ml[0].replace(/\D/g,'');
+          }
+        }
+        if(textoPix){ elCod.value = textoPix; limpar(); elMsg.textContent = ''; document.getElementById('pgcLer').click(); return; }
+        if(linha && (linha.length===47 || linha.length===48)){ elCod.value = linha; limpar(); elMsg.textContent = ''; document.getElementById('pgcLer').click(); return; }
+        // 2º: desenha cada página (até 5) em tamanho grande e procura o QR nela.
         for(let n=1; n<=Math.min(doc.numPages,5) && !achados.some(a=>/^000201/.test(String(a.rawValue||'').trim())); n++){
           const pg = await doc.getPage(n);
           for(const escala of [3, 5]){
@@ -20848,7 +20875,7 @@ function pgCodigoModal(aoSalvar){
         }
       }
       const pix = achados.map(a=>String(a.rawValue||'').trim()).find(v=>/^000201/.test(v));
-      if(!pix) throw new Error(achados.length ? 'O QR Code da imagem não é um Pix.' : 'Não achei QR Code no arquivo. Tire um print só do QR e cole aqui (Cmd+V).');
+      if(!pix) throw new Error(achados.length ? 'O QR Code da imagem não é um Pix.' : 'Não achei QR Code nem linha digitável no arquivo. Cole a linha digitável do boleto, ou tire um print só do QR e cole aqui (Ctrl+V).');
       elCod.value = pix; limpar(); elMsg.textContent = '';
       document.getElementById('pgcLer').click();
     }catch(e){ elMsg.style.color = '#d64545'; elMsg.textContent = e.message; }
