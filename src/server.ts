@@ -36244,7 +36244,13 @@ sqlite.exec(`
     PRIMARY KEY (escritorio_id, message_id)
   );
   CREATE INDEX IF NOT EXISTS idx_atend_doc_conv ON atendimento_documentos(escritorio_id, conversation_id, recebido_em);
+  CREATE TABLE IF NOT EXISTS migracoes_unicas (chave TEXT PRIMARY KEY, feita_em TEXT DEFAULT (datetime('now')));
 `);
+// Regras novas: relê UMA vez o que tinha ficado sem identificação (o conferido pela equipe não é tocado).
+// Ao acrescentar tipos em atendimento-documento.ts, troque a chave.
+if (sqlite.prepare(`INSERT OR IGNORE INTO migracoes_unicas (chave) VALUES ('atend_docs_regras_2')`).run().changes) {
+  sqlite.exec(`DELETE FROM atendimento_documentos WHERE tipo IS NULL AND revisado_em IS NULL`);
+}
 
 // Setores = membros do Roteador de IA ativo (intenção → agente). Cache curto: a lista muda raramente.
 let atendimentoSetoresCache: { em: number; itens: { intencao: string; agentId: string }[] } | null = null;

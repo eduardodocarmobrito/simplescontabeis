@@ -35,7 +35,7 @@ export const TIPOS_DOCUMENTO: TipoDocumento[] = [
   { id: "faturamento", nome: "Relatório de vendas / faturamento", setor: "fiscal", apelido: /\b(faturamento|vendas)\b/,
     regras: [[/(relatorio|resumo|total|mapa) (de |do |das? )?(faturamento|vendas)/, 5], [/faturamento (mensal|bruto|do mes)/, 4]] },
   { id: "parcelamento", nome: "Parcelamento de tributos", setor: "fiscal", apelido: /\bparcelamento\b/,
-    regras: [[/parcelamento (do simples nacional|de debitos|ordinario|especial|tributario)/, 5], [/recibo de adesao ao parcelamento/, 6]] },
+    regras: [[/parcelamento (do simples nacional|de debitos|ordinario|especial|tributario)/, 5], [/recibo de adesao ao parcelamento/, 6], [/recibo da negociacao.{0,40}parcelamento/, 7]] },
   { id: "pendencia_fiscal", nome: "Notificação ou situação fiscal", setor: "fiscal", apelido: /\b(notificacao fiscal|situacao fiscal|malha)\b/,
     regras: [[/termo de intimacao|auto de infracao/, 6], [/relatorio de situacao fiscal|extrato fiscal/, 6], [/notificacao de lancamento/, 5], [/termo de exclusao do simples/, 6]] },
 
@@ -73,7 +73,9 @@ export const TIPOS_DOCUMENTO: TipoDocumento[] = [
 
   // ---- Reconhece o que é, mas o setor depende do assunto: a pessoa escolhe ----
   { id: "comprovante", nome: "Comprovante de pagamento", setor: null, apelido: /\bcomprovante\b/,
-    regras: [[/comprovante d[eoa]s? (pagamento|transferencia|transacao|pix|agendamento|operacao)/, 6], [/id da transacao/, 3], [/pix (enviado|realizado)/, 4]] },
+    regras: [[/comprovante d[eoa]s? (pagamento|transferencia|transacao|pix|agendamento|operacao)/, 6], [/id da transacao/, 3], [/pix (enviado|realizado)/, 4], [/comprovante do banco/, 5]] },
+  { id: "contrato", nome: "Contrato (aluguel, serviços)", setor: null, apelido: /\bcontrato de (aluguel|locacao|prestacao|servicos?)\b/,
+    regras: [[/contrato de (aluguel|locacao)/, 7], [/contrato (particular )?de prestacao de servicos/, 7], [/\blocatari[oa]\b/, 2]] },
   { id: "boleto", nome: "Boleto", setor: null, apelido: /\bboleto\b/,
     regras: [[/ficha de compensacao/, 5], [/nosso numero/, 3], [/local de pagamento/, 2], [/recibo do (pagador|sacado)/, 3]] },
   { id: "pessoal", nome: "Documento pessoal (RG, CPF, CNH)", setor: null, apelido: /\b(rg|cnh|cpf|identidade)\b/,
