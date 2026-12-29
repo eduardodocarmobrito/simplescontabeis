@@ -20802,7 +20802,11 @@ function pgCodigoModal(aoSalvar){
         ${r.podePagar?'':'<div style="color:#d64545; margin-top:4px;">Este código não pode ser pago.</div>'}`;
       document.getElementById('pgcDados').style.display = '';
       document.getElementById('pgcNome').value = r.nome||'';
-      elValor.value = r.valor>0?fmtMoedaCampo(r.valor):''; elValor.dispatchEvent(new Event('input'));
+      let valorCod = 0; const digCod = elCod.value.replace(/\D/g,'');
+      if(!(r.valor>0) && digCod.length===47) valorCod = Number(digCod.slice(37))/100; // boleto: últimos 10 dígitos = valor
+      else if(!(r.valor>0) && digCod.length===48 && /^8[0-9][6-9]/.test(digCod)){ const sem = digCod.slice(0,11)+digCod.slice(12,23); valorCod = Number(sem.slice(4,15))/100; } // arrecadação com valor efetivo
+      const valorUsar = r.valor>0 ? r.valor : valorCod;
+      elValor.value = valorUsar>0?fmtMoedaCampo(valorUsar):''; elValor.dispatchEvent(new Event('input'));
       elValor.disabled = !r.podeAlterarValor;
       if(r.descricao && !document.getElementById('pgcDesc').value) document.getElementById('pgcDesc').value = r.descricao.slice(0,120);
       // Vencimento: o do próprio código (dá pra mudar; o agendamento nunca passa do vencimento do código).
@@ -20852,8 +20856,6 @@ function pgCodigoModal(aoSalvar){
             if(ml) linha = ml[0].replace(/\D/g,'');
           }
         }
-        if(textoPix){ elCod.value = textoPix; limpar(); elMsg.textContent = ''; document.getElementById('pgcLer').click(); return; }
-        if(linha && (linha.length===47 || linha.length===48)){ elCod.value = linha; limpar(); elMsg.textContent = ''; document.getElementById('pgcLer').click(); return; }
         // 2º: desenha cada página (até 5) em tamanho grande e procura o QR nela.
         for(let n=1; n<=Math.min(doc.numPages,5) && !achados.some(a=>/^000201/.test(String(a.rawValue||'').trim())); n++){
           const pg = await doc.getPage(n);
@@ -20864,6 +20866,11 @@ function pgCodigoModal(aoSalvar){
             const a = await det.detect(c);
             if(a.length){ achados = achados.concat(a); break; }
           }
+        }
+        // QR Pix tem prioridade (traz o valor e paga na hora); sem QR, usa o Pix escrito ou a linha digitável.
+        if(!achados.some(a=>/^000201/.test(String(a.rawValue||'').trim()))){
+          const alt = textoPix || ((linha.length===47 || linha.length===48) ? linha : '');
+          if(alt){ elCod.value = alt; limpar(); elMsg.textContent = ''; document.getElementById('pgcLer').click(); return; }
         }
       } else {
         const img = await createImageBitmap(arquivo);
