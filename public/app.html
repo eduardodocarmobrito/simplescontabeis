@@ -621,6 +621,8 @@
   .atd-resp-txt span{color:var(--ink-soft); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
   .atd-cita{border-left:3px solid rgba(0,0,0,.35); background:rgba(0,0,0,.08); border-radius:6px; padding:4px 8px; margin-bottom:5px; font-size:11.5px; display:flex; flex-direction:column;}
   .atd-cita b{font-weight:700;}
+  .atd-doc{margin-top:6px; padding:6px 8px; border-radius:8px; background:rgba(0,0,0,.06); font-size:12px; display:flex; flex-wrap:wrap; gap:4px 6px; align-items:center;}
+  .atd-doc .btn{padding:1px 7px; font-size:11.5px;}
   .atd-cita span{opacity:.85; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:320px;}
   .atd-flash{animation:atdFlash 1.6s ease-out;}
   @keyframes atdFlash{0%,30%{box-shadow:0 0 0 3px #F5B301; background-color:#FFF3C4;} 100%{box-shadow:0 0 0 0 transparent;}}
@@ -25162,6 +25164,7 @@ async function atdCarregarLista(S){
           </div>
           ${c.empresaNome?`<div class="dprh-conv-sub">${esc(c.empresaNome)}</div>`:''}
           <div class="dprh-conv-sub">${esc((c.ultimaMensagemTexto||'').slice(0,70))}</div>
+          ${c.sugestaoSetor?`<div class="dprh-conv-sub"><span class="tag warn" title="Pelo documento que o cliente mandou">💡 ${esc(c.sugestaoSetor)}?</span></div>`:''}
           ${S.filtro==='fechadas' && !fechada ? `<div class="dprh-conv-sub">↪ Saiu do setor — agora em ${esc(c.setor || 'atendimento geral')}</div>` : ''}
           ${fechada || S.cfg.mostraSetor || c.atribuidoNome || c.comando==='automatico' ? `<div class="dprh-conv-sub">${fechada?'<span class="atd-setor" style="background:var(--debit-pale,#fde8e8); color:var(--debit);">🔒 Fechada</span> ':(S.cfg.mostraSetor?`<span class="atd-setor">${esc(c.setor||'Sem setor')}</span> `:'')}${c.comando==='automatico'?'🤖 IA atendendo':''}${c.atribuidoNome?` ↳ ${esc(c.atribuidoNome)}`:''}</div>` : ''}
         </div>
@@ -25212,6 +25215,7 @@ async function atdAbrirConversa(S, id){
   atdLigarComposer(S);
   atdLigarBuscaMsgs(S);
   const listaMsgsEl = document.getElementById('atdMsgs');
+  if(listaMsgsEl) listaMsgsEl.addEventListener('click', ev=>{ const b = ev.target.closest('[data-doc-acao]'); if(b) atdDocAcao(S, b); });
   if(listaMsgsEl) listaMsgsEl.addEventListener('scroll', ()=>{ if(listaMsgsEl.scrollTop < 120) atdCarregarAntigas(S); });
   await atdCarregarMensagens(S, true);
   atdMarcarLida(S, id);
@@ -25336,7 +25340,7 @@ function atdLigarBuscaMsgs(S){
     }, 350);
   });
 }
-async function atdAcao(S, acao, botao){
+async function atdAcao(S, acao, botao, setorInicial){
   const c = S.conversaDados;
   if(!c) return;
   const base = `/conversations/${c.id}`;
@@ -25511,7 +25515,7 @@ async function atdAcao(S, acao, botao){
     });
     return;
   }
-  if(acao==='transferir') return atdTransferirModal(S, c, executar);
+  if(acao==='transferir') return atdTransferirModal(S, c, executar, setorInicial);
 }
 // Transferir: pra um SETOR (cai na Fila daquele setor, esperando uma pessoa — ou volta pro
 // atendimento geral do CRM) ou pra uma PESSOA (deskcomm /transfer — ela vira a dona da conversa).
@@ -25923,7 +25927,7 @@ async function atdDialogoSetorAssumir(S, c){
     }catch(e){ toast(e.message,'err'); }
   });
 }
-async function atdTransferirModal(S, c, executar){
+async function atdTransferirModal(S, c, executar, setorInicial){
   try{
     if(!S.atendentes) S.atendentes = (await api('/atendimento/atendentes?escopo='+S.escopo)).items;
     if(!S.setores) S.setores = (await api('/atendimento/setores')).items;
@@ -25938,7 +25942,7 @@ async function atdTransferirModal(S, c, executar){
       <label style="display:flex; gap:6px; align-items:center;"><input type="radio" name="atdTransfTipo" value="pessoa"> Para uma pessoa</label>
     </div>
     <div class="field" id="atdTransfCampoSetor"><label>Setor</label>
-      <select id="atdTransfSetor">${setores.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('')}</select>
+      <select id="atdTransfSetor">${setores.map(s=>`<option value="${esc(s.id)}" ${s.id===setorInicial?'selected':''}>${esc(s.label)}</option>`).join('')}</select>
       <div style="font-size:12px; color:var(--ink-soft); margin-top:4px;">A conversa sai de quem está com ela e cai na Fila do setor, esperando alguém assumir. O automático fica pausado.</div>
     </div>
     <div class="field hidden" id="atdTransfCampoPessoa"><label>Atendente</label>${comboSelectHtml('atdTransfPara','Digite o nome do atendente…')}</div>
@@ -26263,6 +26267,64 @@ async function atdExplicarVazio(S, id){
     if(el && S.conversaAtiva===id && v.papel!=='admin' && !(d.assigned_to_user_id)) el.innerHTML = 'Não foi possível carregar as mensagens: o deskcomm está logado como <b>'+esc(v.emailLa||'outro usuário')+'</b> ('+esc(v.papel||'sem papel')+'). Recarregue a página (Ctrl+F5).';
   }catch(e){}
 }
+// ---- O que é o documento recebido (lido pelo nosso servidor) e o setor sugerido ----
+// Só sugestão: a pessoa confirma ou corrige, e a correção ensina os próximos documentos parecidos.
+function atdDocHtml(S, m){
+  const l = m.leitura;
+  if(!l || m.revoked_at || m.direction!=='inbound') return '';
+  const v = l.revisado || l;
+  if(!v.tipo && m.type!=='document') return ''; // foto comum (não é documento): não polui a conversa
+  const c = S.conversaDados || {};
+  const pode = can(S.cfg.modulo,'postar');
+  const fechada = c.status==='closed' || c.status==='archived';
+  const bt = (acao, txt, dica)=>`<button class="btn small" data-doc-acao="${acao}" data-doc-msg="${esc(m.id)}" title="${esc(dica)}">${txt}</button>`;
+  let txt;
+  if(!v.tipo) txt = l.situacao==='erro' ? '📄 Não consegui ler este arquivo' : '📄 Não identifiquei este documento';
+  else txt = `📄 ${l.revisado?'':(l.confianca==='alta'?'Parece: ':'Talvez: ')}<b>${esc(v.tipoNome||'Documento')}</b> ${v.setor?`<span class="tag ${l.revisado?'ok':'muted'}">${esc(v.setor)}</span>`:'<span class="tag muted">sem setor sugerido</span>'}`;
+  const botoes = [];
+  if(pode && l.revisado) botoes.push(`<span style="color:var(--ink-soft);">✓ conferido${l.revisado.por?' por '+esc(l.revisado.por.split(' ')[0]):''}</span>`);
+  if(pode && !l.revisado && l.tipo && l.setor) botoes.push(bt('certo','✓ Certo','Confirmar: ajuda a acertar os próximos (não transfere a conversa)'));
+  if(pode) botoes.push(bt('corrigir', v.tipo?'Corrigir':'Dizer o que é','Informar o tipo e o setor certos'));
+  if(pode && v.setor && v.setor!==c.setor && c.atual && !fechada) botoes.push(bt('transferir','Transferir para '+esc(v.setor),'Abre a transferência com este setor escolhido'));
+  return `<div class="atd-doc"><span>${txt}</span>${botoes.join('')}</div>`;
+}
+async function atdDocAcao(S, botao){
+  const m = S.msgsPorId && S.msgsPorId[botao.dataset.docMsg];
+  if(!m || !m.leitura) return;
+  const l = m.leitura, v = l.revisado || l;
+  if(botao.dataset.docAcao==='transferir') return atdAcao(S, 'transferir', null, v.setor);
+  const salvar = async (tipo, setor)=>{
+    await api('/atendimento/documentos/'+encodeURIComponent(m.id)+'/revisao', { method:'POST', body:{ tipo, setor } });
+    toast('Anotado. Isso ajuda a acertar os próximos documentos.','ok');
+    await atdCarregarMensagens(S, false);
+    atdCarregarLista(S);
+  };
+  if(botao.dataset.docAcao==='certo'){
+    botao.disabled = true;
+    try{ await salvar(l.tipo, l.setor); }catch(e){ botao.disabled = false; toast(e.message,'err'); }
+    return;
+  }
+  let tipos;
+  try{
+    tipos = (await api('/atendimento/documentos/tipos')).items;
+    if(!S.setores) S.setores = (await api('/atendimento/setores')).items;
+  }catch(e){ toast(e.message,'err'); return; }
+  openModal(`
+    <h3>Que documento é este?</h3>
+    <p class="subtitle" style="margin:0 0 10px;">Sua resposta ensina o sistema a reconhecer os próximos parecidos. A conversa não é transferida.</p>
+    <div class="field"><label>Documento</label><select id="atdDocTipo"><option value="">— escolha —</option>${tipos.map(t=>`<option value="${esc(t.id)}" ${t.id===v.tipo?'selected':''}>${esc(t.nome)}</option>`).join('')}</select></div>
+    <div class="field"><label>Setor que cuida dele</label><select id="atdDocSetor"><option value="">— depende do assunto —</option>${S.setores.map(s=>`<option value="${esc(s)}" ${s===v.setor?'selected':''}>${esc(s)}</option>`).join('')}</select></div>
+    <div class="modal-actions"><button class="btn" id="atdDocCancelar">Cancelar</button><button class="btn primary" id="atdDocSalvar">Salvar</button></div>`, '440px');
+  const selTipo = document.getElementById('atdDocTipo'), selSetor = document.getElementById('atdDocSetor');
+  selTipo.addEventListener('change', ()=>{ selSetor.value = tipos.find(t=>t.id===selTipo.value)?.setor || ''; });
+  document.getElementById('atdDocCancelar').addEventListener('click', closeModal);
+  document.getElementById('atdDocSalvar').addEventListener('click', async ev=>{
+    if(!selTipo.value){ toast('Escolha o documento.','err'); return; }
+    ev.target.disabled = true;
+    try{ await salvar(selTipo.value, selSetor.value || null); closeModal(); }
+    catch(e){ ev.target.disabled = false; toast(e.message,'err'); }
+  });
+}
 async function atdCarregarMensagens(S, primeira){
   const id = S.conversaAtiva;
   const lista = document.getElementById('atdMsgs');
@@ -26292,6 +26354,14 @@ async function atdCarregarMensagens(S, primeira){
   msgs = msgs.filter(m=>!(m.metadata && m.metadata.oculta_da_equipe));
   S.msgsPorId = {}; msgs.forEach(m=>{ S.msgsPorId[m.id]=m; });
   const ultima = msgs.length ? msgs[msgs.length-1].id+'|'+msgs[msgs.length-1].status+'|'+(msgs[msgs.length-1].body||'').length+'|'+(msgs[msgs.length-1].revoked_at||'')+'|'+msgs.length : 'vazio';
+  // Leitura de documento que ficou pronta (ou foi conferida) só acrescenta a faixa na mensagem: não redesenha
+  // tudo, pra não parar um áudio que esteja tocando.
+  msgs.forEach(m=>{
+    const el = m.leitura && lista.querySelector('.atd-doc-lugar[data-doc-de="'+m.id+'"]');
+    if(!el) return;
+    const html = atdDocHtml(S, m);
+    if(el._html!==html){ el._html = html; el.innerHTML = html; }
+  });
   if(!primeira && ultima===S.ultimaMsgId) return; // nada mudou — não redesenha (preserva o áudio tocando)
   // Chegou mensagem do cliente com a conversa aberta na tela: ela já foi vista — marca como lida.
   if(!primeira && msgs.length && msgs[msgs.length-1].direction==='inbound' && !document.hidden) atdMarcarLida(S, id);
@@ -26310,7 +26380,7 @@ async function atdCarregarMensagens(S, primeira){
     const apagada = m.revoked_at ? '<i>Mensagem apagada</i>' : '';
     const editada = m.metadata && m.metadata.editada_em ? ' · editada' : '';
     const menuBtn = (podePostarMsg && !apagada) || (podePostarMsg && m.revoked_at) ? `<button class="atd-msg-menu" data-msg="${esc(m.id)}" title="Editar / excluir">⋯</button>` : '';
-    return `${sep}<div data-mid="${esc(m.id)}" class="chat-msg atd-msg ${m.direction==='inbound'?'theirs':'mine'} ${m.direction!=='inbound' && !m.sent_by_user_id && m.sent_via!=='external_device'?'dprh-bot':''}">${menuBtn}${atdCitaHtml(S, m)}${apagada || atdConteudoHtml(m)}<span class="hora">${esc(atdAutorMsg(S,m,c))} · ${esc(new Date(quando).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}))}${editada}${falhou}${atdTiqueHtml(m, tq)}</span></div>`;
+    return `${sep}<div data-mid="${esc(m.id)}" class="chat-msg atd-msg ${m.direction==='inbound'?'theirs':'mine'} ${m.direction!=='inbound' && !m.sent_by_user_id && m.sent_via!=='external_device'?'dprh-bot':''}">${menuBtn}${atdCitaHtml(S, m)}${apagada || atdConteudoHtml(m)}<div class="atd-doc-lugar" data-doc-de="${esc(m.id)}">${atdDocHtml(S, m)}</div><span class="hora">${esc(atdAutorMsg(S,m,c))} · ${esc(new Date(quando).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}))}${editada}${falhou}${atdTiqueHtml(m, tq)}</span></div>`;
   }).join('') : `<div class="empty-state" id="atdVazio">Nenhuma mensagem ainda.</div>`;
   if(!msgs.length && primeira) atdExplicarVazio(S, id);
   atdVerificarCitacoes(S, id, msgs);

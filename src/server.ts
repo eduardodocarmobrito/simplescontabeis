@@ -48,6 +48,7 @@ import * as cfopOperacao from "./cfop-operacao";
 import * as nf3e from "./nf3e";
 import * as integracontador from "./integracontador";
 import * as ocr from "./ocr";
+import * as atendDoc from "./atendimento-documento";
 import { buscarViaOnvio } from "./onvio-sync";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
@@ -36219,6 +36220,32 @@ sqlite.exec(`
   CREATE INDEX IF NOT EXISTS idx_atend_transf_conv ON atendimento_transferencias_setor(conversation_id, criado_em);
 `);
 
+// Documentos recebidos do cliente que o SITE leu (ver src/atendimento-documento.ts): o que parece ser, o
+// setor sugerido e o que a equipe confirmou/corrigiu (`tipo_final`/`setor_final`), que ensina as próximas
+// sugestões. `palavras` = lista de palavras do documento sem números (nada de CPF, conta ou valor).
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS atendimento_documentos (
+    message_id TEXT NOT NULL,
+    escritorio_id INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    recebido_em TEXT NOT NULL,
+    situacao TEXT NOT NULL,
+    tentativas INTEGER NOT NULL DEFAULT 1,
+    tipo TEXT,
+    setor TEXT,
+    confianca TEXT,
+    origem TEXT,
+    palavras TEXT,
+    lido_em TEXT NOT NULL,
+    tipo_final TEXT,
+    setor_final TEXT,
+    revisado_por INTEGER REFERENCES app_users(id),
+    revisado_em TEXT,
+    PRIMARY KEY (escritorio_id, message_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_atend_doc_conv ON atendimento_documentos(escritorio_id, conversation_id, recebido_em);
+`);
+
 // Setores = membros do Roteador de IA ativo (intenção → agente). Cache curto: a lista muda raramente.
 let atendimentoSetoresCache: { em: number; itens: { intencao: string; agentId: string }[] } | null = null;
 async function atendimentoSetores(): Promise<{ intencao: string; agentId: string }[]> {
@@ -36534,6 +36561,7 @@ app.get("/api/atendimento/conversas", blockCliente, requireEscritorioPrincipalDe
     };
     const contagens: Record<string, number> = {};
     for (const a of abas) contagens[a] = conversas.filter(filtros[a]).length;
+    const sugestoes = atendimentoSugestoesPorConversa();
     const mapear = (c: any) => {
       const telefone = c.contact?.phone_number || "";
       const empresa = empresas.get(crmSoDigitos(telefone).slice(-11)) || null;
@@ -36558,6 +36586,8 @@ app.get("/api/atendimento/conversas", blockCliente, requireEscritorioPrincipalDe
         adiadaAte: c.snooze_until && new Date(c.snooze_until).getTime() > Date.now() ? c.snooze_until : null,
         revisao: c.service_revision,
         atual: !!c.atual,
+        // Só pra conversa ainda sem setor, e só de documento DESTE atendimento (não de um já encerrado).
+        sugestaoSetor: !c.setor && !fechada(c) && sugestoes.has(c.id) && new Date(sugestoes.get(c.id)!.em) >= new Date(c.service_started_at || 0) ? sugestoes.get(c.id)!.setor : null,
       };
     };
     const items = conversas
@@ -39684,6 +39714,10 @@ app.get("/api/atendimento/conversas/:id/mensagens", blockCliente, requireEscrito
     const hasMore = rows.length > LIM;
     const chrono = rows.slice(0, LIM).reverse(); // a página vem do mais novo pro mais antigo; devolve em ordem cronológica
     const novoCursor = chrono.length ? chrono[0].created_at : null; // o mais antigo desta página → buscar os anteriores a ele
+    // Só enfileira a leitura (não espera): o resultado aparece na próxima atualização da tela.
+    atendimentoDocsEnfileirar(rows.filter((m) => Date.now() - new Date(m.created_at).getTime() < 30 * 86400_000).slice(0, LIM));
+    const leituras = atendimentoLeituras(convId);
+    for (const m of chrono) m.leitura = leituras.get(m.id) || null;
     res.json({ data: chrono, meta: { cursor: novoCursor, has_more: hasMore } });
   } catch (e: any) {
     res.status(502).json({ error: e.message });
@@ -39771,6 +39805,148 @@ app.get("/api/atendimento/mensagens/:id/media", blockCliente, requireEscritorioP
     res.status(502).end();
   }
 });
+// ---- Leitura dos documentos recebidos: o que é e pra qual setor parece ser ----
+// Um arquivo por vez, em segundo plano (PDF escaneado abre um Chromium + OCR). Só sugere: não transfere,
+// não responde e não altera nada no deskcomm.
+const ATEND_DOC_TENTATIVAS = 3;
+const atendDocFila = new Map<string, { ctx: DeskcommContexto; m: any }>();
+let atendDocRodando = false;
+function atendimentoDocsEnfileirar(msgs: any[]) {
+  const ctx = deskcommCtx();
+  const candidatas = msgs.filter((m) => m.direction === "inbound" && !m.revoked_at && ((m.type === "document" && m.media_storage_path) || (m.type === "image" && m.media_derived_status === "ready" && m.media_derived_text)));
+  if (!candidatas.length) return;
+  const ja = sqlite.prepare(`SELECT situacao, tentativas, lido_em FROM atendimento_documentos WHERE escritorio_id = ? AND message_id = ?`);
+  for (const m of candidatas) {
+    const l = ja.get(ctx.escritorioId, m.id) as any;
+    // Falhou: tenta de novo só depois de 10 min, até 3 vezes (a tela aberta pergunta a cada 6 s).
+    if (l && (l.situacao !== "erro" || l.tentativas >= ATEND_DOC_TENTATIVAS || Date.now() - new Date(l.lido_em).getTime() < 10 * 60_000)) continue;
+    const chave = `${ctx.escritorioId}|${m.id}`;
+    if (!atendDocFila.has(chave)) atendDocFila.set(chave, { ctx, m });
+  }
+  void atendimentoDocsProcessarFila();
+}
+async function atendimentoDocsProcessarFila() {
+  if (atendDocRodando) return;
+  atendDocRodando = true;
+  try {
+    for (let prox = atendDocFila.entries().next(); !prox.done; prox = atendDocFila.entries().next()) {
+      const [chave, { ctx, m }] = prox.value;
+      try { await deskcommAls.run(ctx, () => atendimentoLerDocumento(m)); }
+      catch (e: any) { console.error("[atendimento] leitura de documento:", e?.message); }
+      finally { atendDocFila.delete(chave); }
+    }
+  } finally { atendDocRodando = false; }
+}
+function comLimiteDeTempo<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([p, new Promise<never>((_, falha) => { t = setTimeout(() => falha(new Error("demorou demais")), ms); })]).finally(() => clearTimeout(t));
+}
+async function atendimentoBaixarMidia(messageId: string): Promise<Buffer> {
+  for (let vez = 0; ; vez++) {
+    if (vez || !deskcommRoboSessao || Date.now() - deskcommRoboSessao.em > 45 * 60_000) await deskcommRoboLogin();
+    const r = await fetch(`${deskcommCtx().url}/deskcomm/api/v1/messages/${encodeURIComponent(messageId)}/media`, {
+      headers: { cookie: deskcommRoboSessao!.cookie, "x-forwarded-host": deskcommCtx().publicHost, "x-forwarded-proto": "https" },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (r.status === 401 && !vez) continue;
+    if (!r.ok) throw new Error(`mídia respondeu ${r.status}`);
+    return Buffer.from(await r.arrayBuffer());
+  }
+}
+async function atendimentoLerDocumento(m: any) {
+  const esc = deskcommCtx().escritorioId;
+  let situacao = "lido", palavras: string[] = [];
+  let id: atendDoc.Identificacao = { tipo: null, setor: null, confianca: null, origem: null };
+  try {
+    const nomeArquivo = String(m.metadata?.filename || "") || String(m.media_storage_path || "").split("/").pop() || "";
+    let conteudo = "";
+    if (m.type === "image") conteudo = String(m.media_derived_text || ""); // a IA do atendimento já descreveu a foto
+    else if ((m.media_size_bytes || 0) <= atendDoc.TAMANHO_MAXIMO) {
+      const buf = await atendimentoBaixarMidia(m.id);
+      if (buf.length <= atendDoc.TAMANHO_MAXIMO) conteudo = await comLimiteDeTempo(atendDoc.textoDoArquivo(buf, m.media_mime || "", nomeArquivo, ocr.ocrPrimeiraPagina), 90_000);
+    }
+    const exemplos = (sqlite.prepare(`SELECT tipo_final, setor_final, palavras FROM atendimento_documentos WHERE escritorio_id = ? AND revisado_em IS NOT NULL AND palavras IS NOT NULL ORDER BY revisado_em DESC LIMIT 500`).all(esc) as any[])
+      .map((x) => ({ tipo: x.tipo_final, setor: x.setor_final, palavras: String(x.palavras).split(" ") }));
+    id = atendDoc.identificarDocumento({ conteudo, nomeArquivo: m.metadata?.filename || "", legenda: m.body || "" }, exemplos);
+    palavras = atendDoc.palavrasDoDocumento(conteudo);
+  } catch (e: any) {
+    situacao = "erro";
+    console.error(`[atendimento] não leu o documento ${m.id}:`, e?.message);
+  }
+  const setor = id.origem === "aprendido" ? id.setorAprendido ?? null : id.setor ? ATENDIMENTO_SETORES[id.setor] : null;
+  // Se alguém revisou enquanto lia, a revisão fica.
+  sqlite.prepare(`INSERT INTO atendimento_documentos (message_id, escritorio_id, conversation_id, recebido_em, situacao, tipo, setor, confianca, origem, palavras, lido_em)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(escritorio_id, message_id) DO UPDATE SET situacao = excluded.situacao, tentativas = tentativas + 1, tipo = excluded.tipo, setor = excluded.setor,
+      confianca = excluded.confianca, origem = excluded.origem, palavras = excluded.palavras, lido_em = excluded.lido_em`)
+    .run(m.id, esc, m.conversation_id, m.created_at, situacao, id.tipo, setor, id.confianca, id.origem, palavras.length ? palavras.join(" ") : null, new Date().toISOString());
+}
+function atendimentoLeituras(convId: string): Map<string, any> {
+  const linhas = sqlite.prepare(`SELECT d.*, u.nome AS revisor FROM atendimento_documentos d LEFT JOIN app_users u ON u.id = d.revisado_por WHERE d.escritorio_id = ? AND d.conversation_id = ?`).all(deskcommCtx().escritorioId, convId) as any[];
+  return new Map(linhas.map((l) => [l.message_id, {
+    situacao: l.situacao, tipo: l.tipo, tipoNome: atendDoc.nomeDoTipo(l.tipo), setor: l.setor, confianca: l.confianca, aprendido: l.origem === "aprendido",
+    revisado: l.revisado_em ? { tipo: l.tipo_final, tipoNome: atendDoc.nomeDoTipo(l.tipo_final), setor: l.setor_final, por: l.revisor || null } : null,
+  }]));
+}
+// Setor sugerido pelo último documento de cada conversa (o que a equipe corrigiu vale mais).
+function atendimentoSugestoesPorConversa(): Map<string, { setor: string; em: string }> {
+  const mapa = new Map<string, { setor: string; em: string }>();
+  const desde = new Date(Date.now() - 30 * 86400_000).toISOString();
+  for (const l of sqlite.prepare(`SELECT conversation_id, recebido_em, CASE WHEN revisado_em IS NULL THEN setor ELSE setor_final END AS s FROM atendimento_documentos WHERE escritorio_id = ? AND recebido_em >= ? ORDER BY recebido_em`).all(deskcommCtx().escritorioId, desde) as any[]) {
+    if (l.s) mapa.set(l.conversation_id, { setor: l.s, em: l.recebido_em });
+  }
+  return mapa;
+}
+app.get("/api/atendimento/documentos/tipos", blockCliente, requireEscritorioPrincipalDeskcomm, (req, res) => {
+  if (!atendimentoAlgumaPermissao((req as any).user, "visualizar")) return res.status(403).json({ error: "Você não tem permissão para fazer isso." });
+  res.json({ items: [...atendDoc.TIPOS_DOCUMENTO.map((t) => ({ id: t.id, nome: t.nome, setor: t.setor ? ATENDIMENTO_SETORES[t.setor] : null })), { id: atendDoc.TIPO_OUTRO, nome: atendDoc.nomeDoTipo(atendDoc.TIPO_OUTRO), setor: null }] });
+});
+// Quanto a sugestão acertou, por tipo — é o que vai dizer quais tipos podem, um dia, transferir sozinhos.
+app.get("/api/atendimento/documentos/acertos", blockCliente, requireEscritorioPrincipalDeskcomm, (req, res) => {
+  if (!atendimentoAlgumaPermissao((req as any).user, "visualizar")) return res.status(403).json({ error: "Você não tem permissão para fazer isso." });
+  const itens = (sqlite.prepare(`SELECT tipo, COUNT(*) AS lidos, SUM(revisado_em IS NOT NULL) AS revisados, SUM(revisado_em IS NOT NULL AND setor IS NOT NULL AND setor_final IS setor) AS setorCerto
+    FROM atendimento_documentos WHERE escritorio_id = ? AND situacao = 'lido' GROUP BY tipo ORDER BY lidos DESC`).all(deskcommCtx().escritorioId) as any[]).map((l) => ({ ...l, tipoNome: atendDoc.nomeDoTipo(l.tipo) || "Não identificado" }));
+  res.json({ items: itens });
+});
+// A equipe confirma ou corrige. Só registra (e ensina): não transfere a conversa.
+app.post("/api/atendimento/documentos/:id/revisao", blockCliente, requireEscritorioPrincipalDeskcomm, async (req, res) => {
+  const user = (req as any).user;
+  if (!atendimentoAlgumaPermissao(user, "postar")) return res.status(403).json({ error: "Você não tem permissão para fazer isso." });
+  const tipo = String(req.body?.tipo || "");
+  const setor = req.body?.setor ? String(req.body.setor) : null;
+  if (!atendDoc.nomeDoTipo(tipo)) return res.status(400).json({ error: "Tipo de documento desconhecido." });
+  try {
+    if (setor && setor !== ATENDIMENTO_SETOR_INTERNO && !(await atendimentoSetores()).some((s) => s.intencao === setor)) return res.status(400).json({ error: "Setor desconhecido." });
+    const r = sqlite.prepare(`UPDATE atendimento_documentos SET tipo_final = ?, setor_final = ?, revisado_por = ?, revisado_em = ? WHERE escritorio_id = ? AND message_id = ?`)
+      .run(tipo, setor, user.id, new Date().toISOString(), deskcommCtx().escritorioId, String(req.params.id));
+    if (!r.changes) return res.status(404).json({ error: "Este documento ainda não foi lido." });
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(502).json({ error: e.message });
+  }
+});
+// Lê sozinho o que chegou nos últimos 3 dias, pra sugestão já estar pronta quando alguém abrir a lista.
+let atendDocLoopRodando = false;
+async function atendimentoDocsLoop() {
+  if (atendDocLoopRodando) return;
+  atendDocLoopRodando = true;
+  try {
+    for (const row of sqlite.prepare(`SELECT escritorio_id FROM deskcomm_config`).all() as any[]) {
+      const ctx = deskcommContextoDoEscritorio(row.escritorio_id);
+      if (!ctx?.admin || !ctx.orgId) continue;
+      const { data, error } = await ctx.admin.from("messages")
+        .select("id, conversation_id, type, direction, body, metadata, media_mime, media_size_bytes, media_storage_path, media_derived_text, media_derived_status, revoked_at, created_at")
+        .eq("organization_id", ctx.orgId).eq("direction", "inbound").in("type", ["document", "image"])
+        .gte("created_at", new Date(Date.now() - 3 * 86400_000).toISOString())
+        .order("created_at", { ascending: false }).limit(300);
+      if (error) throw new Error(error.message);
+      deskcommAls.run(ctx, () => atendimentoDocsEnfileirar(data || []));
+    }
+  } catch (e: any) { console.error("[atendimento] busca de documentos:", e?.message); }
+  finally { atendDocLoopRodando = false; }
+}
+setInterval(() => void atendimentoDocsLoop(), 2 * 60_000);
+setTimeout(() => void atendimentoDocsLoop(), 60_000);
 // Encaminhar uma mensagem (texto ou mídia) pra OUTRA pessoa, pelo servidor (robô admin). A mídia NÃO
 // pode ser reaproveitada por referência: o media_storage_path do original aponta pra pasta da conversa
 // de origem, e o deskcomm recusa com "media_storage_path fora da conversa" ao postar numa conversa
