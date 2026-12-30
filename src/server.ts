@@ -29437,6 +29437,7 @@ setInterval(() => {
     const hoje = honHojeSp(), comp = hoje.slice(0, 7);
     for (const cfg of sqlite.prepare(`SELECT * FROM honorarios_asaas_config WHERE geracao_automatica = 1 AND api_key_cifrada IS NOT NULL`).all() as any[]) {
       if (cfg.ultima_geracao === comp || Number(hoje.slice(8, 10)) < (Number(cfg.dia_geracao) || 1)) continue;
+      if (honAsaasLotes.get(cfg.escritorio_id)?.rodando) continue; // outro lote na fila: tenta na próxima volta (antes marcava o mês como feito e pulava)
       const criados = honorariosGerarLancamentos(cfg.escritorio_id, comp);
       const { total } = honAsaasGerarLote(cfg.escritorio_id, comp, true);
       sqlite.prepare(`UPDATE honorarios_asaas_config SET ultima_geracao = ? WHERE escritorio_id = ?`).run(comp, cfg.escritorio_id);
@@ -29444,6 +29445,136 @@ setInterval(() => {
     }
   } catch (e: any) { console.error("[honorarios-asaas] geração automática:", e.message); }
 }, 30 * 60_000);
+
+// ---- ENVIO dos boletos (WhatsApp + e-mail), AVISO no dia do vencimento, LEMBRETE pós-vencimento e
+// NEGATIVAÇÃO/PROTESTO (pedido de 2026-12-30). Tudo nasce DESLIGADO (opt-in em Configuração envio de boletos).
+// Cada envio fica registrado em honorarios_envios (único por cobrança+tipo+canal) — nunca manda em dobro.
+// Roda das 8h às 19h (horário de Brasília) a cada 10 min.
+{
+  const cols = sqlite.prepare(`PRAGMA table_info(honorarios_asaas_config)`).all() as any[];
+  for (const [c, def] of [["envio_boleto", "INTEGER NOT NULL DEFAULT 0"], ["envio_whatsapp", "INTEGER NOT NULL DEFAULT 1"], ["envio_email", "INTEGER NOT NULL DEFAULT 1"], ["aviso_vencimento", "INTEGER NOT NULL DEFAULT 0"], ["aviso_atraso_dias", "INTEGER NOT NULL DEFAULT 0"],
+    ["protesto_ativo", "INTEGER NOT NULL DEFAULT 0"], ["protesto_dias", "INTEGER NOT NULL DEFAULT 30"], ["protesto_valor_minimo", "REAL NOT NULL DEFAULT 0"]] as [string, string][])
+    if (!cols.some((x) => x.name === c)) sqlite.exec(`ALTER TABLE honorarios_asaas_config ADD COLUMN ${c} ${def}`);
+  for (const tab of ["honorarios_lancamentos", "honorarios_avulsas"]) {
+    const cs = sqlite.prepare(`PRAGMA table_info(${tab})`).all() as any[];
+    for (const c of ["asaas_negativacao_id", "asaas_negativacao_status", "asaas_negativacao_erro", "asaas_negativacao_em"]) if (!cs.some((x) => x.name === c)) sqlite.exec(`ALTER TABLE ${tab} ADD COLUMN ${c} TEXT`);
+  }
+  const hc = sqlite.prepare(`PRAGMA table_info(honorarios)`).all() as any[];
+  if (!hc.some((x) => x.name === "nao_negativar")) sqlite.exec(`ALTER TABLE honorarios ADD COLUMN nao_negativar INTEGER NOT NULL DEFAULT 0`);
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS honorarios_envios (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, alvo TEXT NOT NULL, ref_id INTEGER NOT NULL, empresa_id INTEGER, tipo TEXT NOT NULL, canal TEXT NOT NULL,
+    destino TEXT, status TEXT NOT NULL, erro TEXT, tentativas INTEGER NOT NULL DEFAULT 1, em TEXT DEFAULT (datetime('now')),
+    UNIQUE(alvo, ref_id, tipo, canal))`);
+}
+const honBrl = (v: number) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const honDataBr = (iso: string) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : "");
+function honEmailsDe(e: any): string[] { return String(e.email || "").split(/[;,\s]+/).map((x) => x.trim()).filter((x) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)); }
+function honWhatsDe(e: any): string | null { const d = String(e.telefone || "").replace(/\D/g, ""); const n = d.length >= 12 && d.startsWith("55") ? d.slice(2) : d; return n.length === 11 && n[2] === "9" ? n : null; }
+function honTextoEnvio(tipo: string, row: any, empresa: any, alvo: HonAlvo, escritorioNome: string): { assunto: string; texto: string } {
+  const ref = alvo === "lancamento" ? `honorários contábeis da competência ${row.competencia.slice(5, 7)}/${row.competencia.slice(0, 4)}` : String(row.descricao);
+  const venc = honDataBr(row.asaas_vencimento || row.vencimento);
+  const linhas = [`Valor: ${honBrl(row.valor)}`, `Vencimento: ${venc}`, row.asaas_linha_digitavel ? `Linha digitável: ${row.asaas_linha_digitavel}` : "", row.asaas_invoice_url ? `Pagar por Pix ou boleto: ${row.asaas_invoice_url}` : ""].filter(Boolean).join("\n");
+  const ini = tipo === "boleto" ? `Olá! Segue o boleto referente a ${ref} de ${empresa.nome}.`
+    : tipo === "vencimento" ? `Olá! Lembrete: o boleto referente a ${ref} de ${empresa.nome} vence HOJE. Se já pagou, desconsidere.`
+    : `Olá! Não identificamos o pagamento do boleto referente a ${ref} de ${empresa.nome}, vencido em ${venc}. Se já pagou, desconsidere.`;
+  const assunto = tipo === "boleto" ? `Boleto — ${ref}` : tipo === "vencimento" ? `Vence hoje — ${ref}` : `Boleto em atraso — ${ref}`;
+  return { assunto: `${assunto} (${empresa.nome})`, texto: `${ini}\n\n${linhas}\n\nO boleto segue em anexo.\n\n${escritorioNome}` };
+}
+// Manda UMA mensagem (tipo boleto|vencimento|atraso) pelos canais ligados. Devolve quantos canais saíram.
+async function honEnviarCobranca(alvo: HonAlvo, id: number, escritorioId: number, tipo: string, cfg: any, forcar = false): Promise<{ enviados: string[]; erros: string[] }> {
+  const l = honAsaasLinha(alvo, id, escritorioId);
+  const out = { enviados: [] as string[], erros: [] as string[] };
+  if (!l) return out;
+  const { row, empresa } = l;
+  if (!row.boleto_path || !fs.existsSync(row.boleto_path)) { out.erros.push("boleto sem PDF"); return out; }
+  const pdf = fs.readFileSync(row.boleto_path);
+  const nomeArq = `Boleto ${alvo === "lancamento" ? row.competencia : "avulso-" + id}.pdf`;
+  const escNome = (sqlite.prepare(`SELECT nome FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.nome || "Escritório contábil";
+  const { assunto, texto } = honTextoEnvio(tipo, row, empresa, alvo, escNome);
+  const reg = (canal: string, destino: string | null, status: string, erro: string | null) =>
+    sqlite.prepare(`INSERT INTO honorarios_envios (alvo, ref_id, empresa_id, tipo, canal, destino, status, erro) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(alvo, ref_id, tipo, canal) DO UPDATE SET destino = excluded.destino, status = excluded.status, erro = excluded.erro, tentativas = tentativas + 1, em = datetime('now')`).run(alvo, id, empresa.id, tipo, canal, destino, status, erro);
+  const jaFoi = (canal: string) => {
+    const e = sqlite.prepare(`SELECT status, tentativas FROM honorarios_envios WHERE alvo = ? AND ref_id = ? AND tipo = ? AND canal = ?`).get(alvo, id, tipo, canal) as any;
+    return !forcar && e && (e.status === "enviado" || e.status === "sem_contato" || e.tentativas >= 3);
+  };
+  if (cfg.envio_whatsapp && !jaFoi("whatsapp")) {
+    const tel = honWhatsDe(empresa);
+    if (!tel) reg("whatsapp", empresa.telefone || null, "sem_contato", "Empresa sem celular válido no cadastro.");
+    else try { await deskcommRoboEnviarArquivo(tel, empresa.nome, { nome: nomeArq, tipo: "application/pdf", buffer: pdf }, texto); reg("whatsapp", tel, "enviado", null); out.enviados.push("whatsapp"); }
+    catch (e: any) { reg("whatsapp", tel, "erro", String(e.message || e).slice(0, 300)); out.erros.push("WhatsApp: " + e.message); }
+  }
+  if (cfg.envio_email && !jaFoi("email")) {
+    const to = honEmailsDe(empresa);
+    if (!to.length) reg("email", null, "sem_contato", "Empresa sem e-mail no cadastro.");
+    else try { await enviarEmail(escritorioId, { to, subject: assunto, text: texto, attachments: [{ filename: nomeArq, content: pdf }] }); reg("email", to.join(", "), "enviado", null); out.enviados.push("email"); }
+    catch (e: any) { reg("email", to.join(", "), "erro", String(e.message || e).slice(0, 300)); out.erros.push("E-mail: " + e.message); }
+  }
+  return out;
+}
+let honEnviosRodando = false;
+async function honEnviosRodar(): Promise<void> {
+  if (honEnviosRodando) return;
+  const agora = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
+  if (agora.getHours() < 8 || agora.getHours() >= 19) return;
+  honEnviosRodando = true;
+  try {
+    const hoje = honHojeSp();
+    for (const cfg of sqlite.prepare(`SELECT * FROM honorarios_asaas_config WHERE api_key_cifrada IS NOT NULL AND (envio_boleto = 1 OR aviso_vencimento = 1 OR aviso_atraso_dias > 0 OR protesto_ativo = 1)`).all() as any[]) {
+      if (!cfg.envio_whatsapp && !cfg.envio_email && !cfg.protesto_ativo) continue;
+      for (const alvo of ["lancamento", "avulsa"] as HonAlvo[]) {
+        const linhas = sqlite.prepare(`SELECT t.id, t.vencimento, t.asaas_vencimento, t.valor, t.status, t.asaas_status, t.asaas_negativacao_id FROM ${honTabela(alvo)} t JOIN empresas e ON e.id = t.empresa_id
+          WHERE e.escritorio_id = ? AND e.ativo = 1 AND t.asaas_payment_id IS NOT NULL AND t.status IN ('pendente','atrasado')`).all(cfg.escritorio_id) as any[];
+        for (const r of linhas) {
+          const venc = r.asaas_vencimento || r.vencimento;
+          try {
+            // Boleto vai até 10 dias antes do vencimento (os 12 do ano gerados de uma vez não saem todos juntos).
+            if (cfg.envio_boleto && venc >= hoje && venc <= honSomaDias(hoje, 10)) await honEnviarCobranca(alvo, r.id, cfg.escritorio_id, "boleto", cfg);
+            const boletoHoje = !!sqlite.prepare(`SELECT 1 FROM honorarios_envios WHERE alvo = ? AND ref_id = ? AND tipo = 'boleto' AND status = 'enviado' AND date(em, '-3 hours') = ?`).get(alvo, r.id, hoje);
+            if (cfg.aviso_vencimento && venc === hoje && !boletoHoje) await honEnviarCobranca(alvo, r.id, cfg.escritorio_id, "vencimento", cfg);
+            if (Number(cfg.aviso_atraso_dias) > 0 && venc === honSomaDias(hoje, -Number(cfg.aviso_atraso_dias))) await honEnviarCobranca(alvo, r.id, cfg.escritorio_id, "atraso", cfg);
+            if (cfg.protesto_ativo && !r.asaas_negativacao_id && venc <= honSomaDias(hoje, -Math.max(1, Number(cfg.protesto_dias) || 30)) && Number(r.valor) >= (Number(cfg.protesto_valor_minimo) || 0))
+              await honNegativar(alvo, r.id, cfg.escritorio_id, false);
+          } catch (e: any) { console.error(`[honorarios-envio] ${alvo} ${r.id}:`, e.message); }
+        }
+      }
+    }
+  } finally { honEnviosRodando = false; }
+}
+// Negativação (Serasa, pelo Asaas). auto=false vindo do robô respeita "não negativar" da empresa; manual ignora só se forcar.
+async function honNegativar(alvo: HonAlvo, id: number, escritorioId: number, manual: boolean): Promise<any> {
+  const l = honAsaasLinha(alvo, id, escritorioId);
+  if (!l || !l.row.asaas_payment_id) throw new Error("Cobrança sem boleto no Asaas.");
+  const { row, empresa } = l, tab = honTabela(alvo);
+  if (row.status === "pago" || HON_ASAAS_PAGOS.includes(row.asaas_status)) throw new Error("Cobrança já paga.");
+  if (row.asaas_negativacao_id) throw new Error("Esta cobrança já foi enviada para negativação.");
+  if (!manual && (sqlite.prepare(`SELECT nao_negativar FROM honorarios WHERE empresa_id = ?`).get(empresa.id) as any)?.nao_negativar) return null;
+  // Tentativa automática que já falhou hoje não repete (evita martelar o Asaas a cada 10 min).
+  if (!manual && row.asaas_negativacao_erro && String(row.asaas_negativacao_em || "").slice(0, 10) === honHojeSp()) return null;
+  const marcarErro = (msg: string) => { sqlite.prepare(`UPDATE ${tab} SET asaas_negativacao_erro = ?, asaas_negativacao_em = ? WHERE id = ?`).run(msg.slice(0, 300), honHojeSp(), id); return new Error(msg); };
+  const cred = honAsaasCred(escritorioId);
+  const sim = await asaas.simularNegativacao(row.asaas_payment_id, cred);
+  if (!sim.permitido) throw marcarErro(sim.motivo || "O Asaas não permitiu negativar esta cobrança.");
+  if (!empresa.cep || !empresa.endereco) throw marcarErro("Empresa sem CEP/endereço no cadastro — exigido pelo Serasa.");
+  const end = String(empresa.endereco), num = end.match(/,\s*(\d+[A-Za-z]?)\b/)?.[1] || "S/N";
+  try {
+    const n = await asaas.solicitarNegativacao({ paymentId: row.asaas_payment_id, descricao: alvo === "lancamento" ? `Honorários contábeis ${row.competencia.slice(5, 7)}/${row.competencia.slice(0, 4)} não pagos` : String(row.descricao),
+      nome: empresa.nome, cpfCnpj: empresa.cnpj, telefone: empresa.telefone || "", cep: empresa.cep, endereco: end.split(",")[0].trim() || end, numero: num, bairro: empresa.cidade || "Centro" }, cred);
+    sqlite.prepare(`UPDATE ${tab} SET asaas_negativacao_id = ?, asaas_negativacao_status = ?, asaas_negativacao_erro = NULL, asaas_negativacao_em = ? WHERE id = ?`).run(n.id, n.status, honHojeSp(), id);
+    console.log(`[honorarios-negativacao] ${alvo} ${id} (empresa ${empresa.id}) enviada — ${n.id}${sim.taxa != null ? `, taxa ${sim.taxa}` : ""}`);
+    return { ...n, taxa: sim.taxa };
+  } catch (e: any) { throw marcarErro(String(e.message || e)); }
+}
+// Atualiza a situação das negativações em andamento (1x por hora).
+async function honNegativacoesConferir(): Promise<void> {
+  for (const alvo of ["lancamento", "avulsa"] as HonAlvo[]) {
+    const ls = sqlite.prepare(`SELECT t.id, t.asaas_negativacao_id, e.escritorio_id FROM ${honTabela(alvo)} t JOIN empresas e ON e.id = t.empresa_id WHERE t.asaas_negativacao_id IS NOT NULL AND COALESCE(t.asaas_negativacao_status,'') NOT IN ('CANCELLED','PAID','DENIED')`).all() as any[];
+    for (const r of ls) { try { const st = await asaas.consultarNegativacao(r.asaas_negativacao_id, honAsaasCred(r.escritorio_id)); sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_negativacao_status = ? WHERE id = ?`).run(st, r.id); } catch { /* tenta na próxima */ } }
+  }
+}
+setInterval(() => { honEnviosRodar().catch((e) => console.error("[honorarios-envio]", e.message)); }, 10 * 60_000);
+setTimeout(() => { honEnviosRodar().catch((e) => console.error("[honorarios-envio]", e.message)); }, 120_000);
+setInterval(() => { honNegativacoesConferir().catch(() => {}); }, 60 * 60_000);
 
 // ---- Conta do Financeiro ligada à conta Asaas do escritório ----
 // Uma conta cadastrada em Financeiro › Contas (da empresa do próprio escritório) representa a conta Asaas. Ligada,
@@ -31013,8 +31144,43 @@ app.delete("/api/financeiro/asaas-pagamentos/:id", blockCliente, requirePermissa
 });
 function honAsaasCfgPublica(cfg: any) {
   return { conectada: !!cfg.api_key_cifrada, contaNome: cfg.conta_nome || "", contaCnpj: cfg.conta_cnpj || "", contaEmail: cfg.conta_email || "", avisoPagamentoOk: !!cfg.webhook_id, avisoPagamentoErro: cfg.webhook_erro || "",
-    geracaoAutomatica: !!cfg.geracao_automatica, diaGeracao: Number(cfg.dia_geracao) || 1, ultimaGeracao: cfg.ultima_geracao || "", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentual: Number(cfg.juros_percentual) || 0, avisoAsaas: !!cfg.aviso_asaas };
+    geracaoAutomatica: !!cfg.geracao_automatica, diaGeracao: Number(cfg.dia_geracao) || 1, ultimaGeracao: cfg.ultima_geracao || "", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentual: Number(cfg.juros_percentual) || 0, avisoAsaas: !!cfg.aviso_asaas,
+    envioBoleto: !!cfg.envio_boleto, envioWhatsapp: !!cfg.envio_whatsapp, envioEmail: !!cfg.envio_email, avisoVencimento: !!cfg.aviso_vencimento, avisoAtrasoDias: Number(cfg.aviso_atraso_dias) || 0,
+    protestoAtivo: !!cfg.protesto_ativo, protestoDias: Number(cfg.protesto_dias) || 30, protestoValorMinimo: Number(cfg.protesto_valor_minimo) || 0,
+    naoNegativar: (sqlite.prepare(`SELECT h.empresa_id FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND h.nao_negativar = 1`).all(cfg.escritorio_id) as any[]).map((x) => x.empresa_id) };
 }
+// Histórico dos envios automáticos (últimos 300) — pra conferir quem recebeu e quem ficou sem contato.
+app.get("/api/financeiro/honorarios-asaas/envios", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  res.json(sqlite.prepare(`SELECT h.*, datetime(h.em, '-3 hours') em, e.nome empresa FROM honorarios_envios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? ORDER BY h.em DESC, h.id DESC LIMIT 300`).all(user.escritorioId));
+});
+// Disparo manual (botão "Enviar agora"): manda o boleto do lançamento/avulsa pelos canais ligados, mesmo se já foi.
+app.post("/api/financeiro/honorarios-asaas/enviar/:alvo/:id", blockCliente, requirePermissao("financeiro", "postar"), async (req, res) => {
+  const user = (req as any).user, alvo = req.params.alvo as HonAlvo;
+  if (alvo !== "lancamento" && alvo !== "avulsa") return res.status(400).json({ error: "Tipo inválido." });
+  const l = honAsaasLinha(alvo, Number(req.params.id), user.escritorioId);
+  if (!l || !podeAcessarEmpresa(user, l.row.empresa_id)) return res.status(404).json({ error: "Cobrança não encontrada." });
+  const cfg = honAsaasCfg(user.escritorioId);
+  const tipo = (l.row.asaas_vencimento || l.row.vencimento) < honHojeSp() ? "atraso" : "boleto";
+  const r = await honEnviarCobranca(alvo, l.row.id, user.escritorioId, tipo, { ...cfg, envio_whatsapp: cfg.envio_whatsapp, envio_email: cfg.envio_email }, true);
+  if (!r.enviados.length) return res.status(400).json({ error: r.erros.join(" | ") || "Nenhum canal ligado (WhatsApp/e-mail) ou empresa sem contato." });
+  res.json({ ok: true, ...r });
+});
+// Negativação manual e cancelamento.
+app.post("/api/financeiro/honorarios-asaas/negativar/:alvo/:id", blockCliente, requireAdmin, async (req, res) => {
+  const user = (req as any).user, alvo = req.params.alvo as HonAlvo;
+  if (alvo !== "lancamento" && alvo !== "avulsa") return res.status(400).json({ error: "Tipo inválido." });
+  try { res.json({ ok: true, ...(await honNegativar(alvo, Number(req.params.id), user.escritorioId, true)) }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+app.post("/api/financeiro/honorarios-asaas/negativar/:alvo/:id/cancelar", blockCliente, requireAdmin, async (req, res) => {
+  const user = (req as any).user, alvo = req.params.alvo as HonAlvo;
+  if (alvo !== "lancamento" && alvo !== "avulsa") return res.status(400).json({ error: "Tipo inválido." });
+  const l = honAsaasLinha(alvo, Number(req.params.id), user.escritorioId);
+  if (!l?.row.asaas_negativacao_id) return res.status(404).json({ error: "Cobrança sem negativação." });
+  try { await asaas.cancelarNegativacao(l.row.asaas_negativacao_id, honAsaasCred(user.escritorioId)); sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_negativacao_status = 'AWAITING_CANCELLATION' WHERE id = ?`).run(l.row.id); res.json({ ok: true }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
+});
 app.get("/api/financeiro/honorarios-asaas/config", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
   const user = (req as any).user;
   const cfg = honAsaasCfg(user.escritorioId);
@@ -31043,7 +31209,27 @@ app.put("/api/financeiro/honorarios-asaas/config", blockCliente, requirePermissa
       sqlite.prepare(`UPDATE honorarios_asaas_config SET api_key_cifrada = ?, conta_nome = ?, conta_cnpj = ?, conta_email = ?, webhook_token = ?, webhook_id = ?, webhook_erro = ?, atualizado_em = datetime('now') WHERE escritorio_id = ?`)
         .run(nfse.cifrarTexto(chave), conta.nome, conta.cpfCnpj, conta.email, token, webhookId, webhookErro, user.escritorioId);
     }
-    const num = (v: any, max: number) => Math.min(max, Math.max(0, Number(String(v ?? "").replace(",", ".")) || 0));
+    const num = (v: any, max: number, rotulo?: string) => {
+      const n = Number(String(v ?? "").replace(",", "."));
+      if (rotulo && (!Number.isFinite(n) || n < 0 || n > max)) throw new Error(`${rotulo} deve ficar entre 0 e ${String(max).replace(".", ",")}%.`);
+      return Math.min(max, Math.max(0, n || 0));
+    };
+    if (b.multaPercentual !== undefined) num(b.multaPercentual, 2, "Multa por atraso (limite legal do CDC: 2%)");
+    if (b.jurosPercentual !== undefined) num(b.jurosPercentual, 1, "Juros ao mês (limite usual: 1%)");
+    const lig = (k: string, col: string) => { if (b[k] !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET ${col} = ? WHERE escritorio_id = ?`).run(b[k] ? 1 : 0, user.escritorioId); };
+    lig("envioBoleto", "envio_boleto"); lig("envioWhatsapp", "envio_whatsapp"); lig("envioEmail", "envio_email"); lig("avisoVencimento", "aviso_vencimento");
+    if (b.avisoAtrasoDias !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET aviso_atraso_dias = ? WHERE escritorio_id = ?`).run(Math.min(60, Math.max(0, Math.round(Number(b.avisoAtrasoDias)) || 0)), user.escritorioId);
+    if (b.protestoAtivo !== undefined || b.protestoDias !== undefined || b.protestoValorMinimo !== undefined || b.naoNegativar !== undefined) {
+      if (user.perfil !== "Administrador") return res.status(403).json({ error: "Só o Administrador altera as regras de negativação/protesto." });
+      lig("protestoAtivo", "protesto_ativo");
+      if (b.protestoDias !== undefined) { const d = Math.round(Number(b.protestoDias)); if (!(d >= 5 && d <= 365)) throw new Error("Dias para negativar: entre 5 e 365."); sqlite.prepare(`UPDATE honorarios_asaas_config SET protesto_dias = ? WHERE escritorio_id = ?`).run(d, user.escritorioId); }
+      if (b.protestoValorMinimo !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET protesto_valor_minimo = ? WHERE escritorio_id = ?`).run(Math.max(0, Number(String(b.protestoValorMinimo).replace(",", ".")) || 0), user.escritorioId);
+      if (Array.isArray(b.naoNegativar)) {
+        const ids = b.naoNegativar.map(Number).filter((x: number) => x > 0);
+        sqlite.prepare(`UPDATE honorarios SET nao_negativar = 0 WHERE empresa_id IN (SELECT id FROM empresas WHERE escritorio_id = ?)`).run(user.escritorioId);
+        for (const id of ids) sqlite.prepare(`UPDATE honorarios SET nao_negativar = 1 WHERE empresa_id = ? AND empresa_id IN (SELECT id FROM empresas WHERE escritorio_id = ?)`).run(id, user.escritorioId);
+      }
+    }
     if (b.geracaoAutomatica !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET geracao_automatica = ? WHERE escritorio_id = ?`).run(b.geracaoAutomatica ? 1 : 0, user.escritorioId);
     if (b.diaGeracao !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET dia_geracao = ? WHERE escritorio_id = ?`).run(Math.min(28, Math.max(1, Math.round(Number(b.diaGeracao)) || 1)), user.escritorioId);
     if (b.multaPercentual !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET multa_percentual = ? WHERE escritorio_id = ?`).run(num(b.multaPercentual, 2), user.escritorioId);

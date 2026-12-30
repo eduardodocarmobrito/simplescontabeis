@@ -332,6 +332,34 @@ export async function baixarPdfBoleto(url: string): Promise<Buffer> {
   if (buf.subarray(0, 5).toString("latin1") !== "%PDF-") throw new Error("O Asaas devolveu algo que não é o PDF do boleto.");
   return buf;
 }
+// ---- NEGATIVAÇÃO / PROTESTO (Serasa via Asaas — /paymentDunnings) ----
+// Só cobrança VENCIDA e não paga. Simula antes (o Asaas diz se pode e quanto cobra) e só então pede.
+export async function simularNegativacao(paymentId: string, cred: CredAsaas): Promise<{ permitido: boolean; motivo: string | null; taxa: number | null }> {
+  const r = await chamarAsaas("POST", `/paymentDunnings/simulate`, { payment: paymentId }, cred);
+  if (!r.ok) return { permitido: false, motivo: mensagemErroAsaas(r), taxa: null };
+  const sims = Array.isArray(r.corpo?.typeSimulations) ? r.corpo.typeSimulations : [];
+  const s = sims.find((x: any) => x.type === "CREDIT_BUREAU") || sims[0];
+  if (!s) return { permitido: false, motivo: "O Asaas não liberou negativação para esta cobrança.", taxa: null };
+  return { permitido: s.isAllowed !== false, motivo: s.notAllowedReason ? String(s.notAllowedReason) : null, taxa: s.feeValue != null ? Number(s.feeValue) : null };
+}
+export async function solicitarNegativacao(p: { paymentId: string; descricao: string; nome: string; cpfCnpj: string; telefone: string; cep: string; endereco: string; numero: string; bairro: string }, cred: CredAsaas): Promise<{ id: string; status: string }> {
+  const r = await chamarAsaas("POST", "/paymentDunnings", {
+    payment: p.paymentId, type: "CREDIT_BUREAU", description: p.descricao.slice(0, 250),
+    customerName: p.nome, customerCpfCnpj: p.cpfCnpj.replace(/\D/g, ""), customerPrimaryPhone: p.telefone.replace(/\D/g, ""),
+    customerPostalCode: p.cep.replace(/\D/g, ""), customerAddress: p.endereco, customerAddressNumber: p.numero || "S/N", customerProvince: p.bairro,
+  }, cred);
+  if (!r.ok || !r.corpo?.id) throw new Error(`O Asaas recusou a negativação: ${mensagemErroAsaas(r)}`);
+  return { id: String(r.corpo.id), status: String(r.corpo.status || "") };
+}
+export async function consultarNegativacao(id: string, cred: CredAsaas): Promise<string> {
+  const r = await chamarAsaas("GET", `/paymentDunnings/${encodeURIComponent(id)}`, undefined, cred);
+  if (!r.ok) throw new Error(mensagemErroAsaas(r));
+  return String(r.corpo?.status || "");
+}
+export async function cancelarNegativacao(id: string, cred: CredAsaas): Promise<void> {
+  const r = await chamarAsaas("POST", `/paymentDunnings/${encodeURIComponent(id)}/cancel`, {}, cred);
+  if (!r.ok) throw new Error(`Não consegui cancelar a negativação: ${mensagemErroAsaas(r)}`);
+}
 // Aviso de pagamento (webhook) da conta do escritório: cria se ainda não existir um apontando pra esta URL.
 const EVENTOS_WEBHOOK_HONORARIOS = ["PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE", "PAYMENT_DELETED", "PAYMENT_RESTORED", "PAYMENT_REFUNDED", "PAYMENT_UPDATED"];
 export async function garantirWebhook(params: { url: string; token: string; email: string; nome: string }, cred: CredAsaas): Promise<string> {
