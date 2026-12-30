@@ -32974,5 +32974,48 @@ aplicarIdentidadeVisual().then(()=>{
   else boot(['paralegal','minha-paralegal'].includes(new URLSearchParams(location.search).get('pagina')) ? new URLSearchParams(location.search).get('pagina') : undefined);
 });
 </script>
+<style>
+  /* Barras de rolagem sempre visíveis e fáceis de pegar */
+  * { scrollbar-width: auto; }
+  ::-webkit-scrollbar { width: 12px; height: 12px; }
+  ::-webkit-scrollbar-track { background: rgba(0,0,0,.05); }
+  ::-webkit-scrollbar-thumb { background: rgba(60,88,74,.45); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(60,88,74,.7); background-clip: padding-box; }
+  #barraHorizFixa { position: fixed; bottom: 0; height: 16px; overflow-x: auto; overflow-y: hidden; z-index: 900; display: none; background: rgba(255,255,255,.92); border-top: 1px solid rgba(0,0,0,.12); }
+  body.theme-glass #barraHorizFixa { background: rgba(20,28,24,.92); border-top-color: rgba(255,255,255,.15); }
+  #barraHorizFixa > div { height: 1px; }
+</style>
+<div id="barraHorizFixa"><div></div></div>
+<script>
+// Barra de rolagem horizontal FIXA no rodapé da tela: quando uma tabela larga tem a barra própria
+// abaixo da área visível, essa barra aparece colada no rodapé e rola a tabela junto (vale pro site inteiro).
+(function(){
+  const barra = document.getElementById('barraHorizFixa'), miolo = barra.firstElementChild;
+  let alvo = null, sinc = false;
+  function rolavel(el){ const cs = getComputedStyle(el); return /(auto|scroll)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 2; }
+  function escolher(){
+    const H = window.innerHeight; let melhor = null;
+    document.querySelectorAll('table').forEach(t=>{
+      let el = t.parentElement;
+      while(el && el !== document.body){ if(rolavel(el)) break; el = el.parentElement; }
+      if(!el || el === document.body || !el.offsetParent) return;
+      const r = el.getBoundingClientRect();
+      if(r.top < H - 40 && r.bottom > H && r.bottom > 0 && r.width > 0) { if(!melhor || r.top < melhor.getBoundingClientRect().top) melhor = el; }
+    });
+    if(melhor !== alvo){ if(alvo) alvo.removeEventListener('scroll', deAlvo); alvo = melhor; if(alvo) alvo.addEventListener('scroll', deAlvo, { passive:true }); }
+    if(!alvo){ barra.style.display = 'none'; return; }
+    const r = alvo.getBoundingClientRect();
+    barra.style.display = 'block'; barra.style.left = Math.max(0, r.left) + 'px'; barra.style.width = Math.min(r.width, window.innerWidth - Math.max(0, r.left)) + 'px';
+    miolo.style.width = alvo.scrollWidth + 'px';
+    if(Math.abs(barra.scrollLeft - alvo.scrollLeft) > 1){ sinc = true; barra.scrollLeft = alvo.scrollLeft; }
+  }
+  function deAlvo(){ if(sinc){ sinc = false; return; } sinc = true; barra.scrollLeft = alvo.scrollLeft; }
+  barra.addEventListener('scroll', ()=>{ if(sinc){ sinc = false; return; } if(alvo){ sinc = true; alvo.scrollLeft = barra.scrollLeft; } }, { passive:true });
+  let pend = false; const agendar = ()=>{ if(pend) return; pend = true; requestAnimationFrame(()=>{ pend = false; escolher(); }); };
+  window.addEventListener('scroll', agendar, { passive:true, capture:true });
+  window.addEventListener('resize', agendar);
+  new MutationObserver(agendar).observe(document.body, { childList:true, subtree:true });
+})();
+</script>
 </body>
 </html>
