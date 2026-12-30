@@ -5788,13 +5788,18 @@ function certImportRenderizar(){
     }catch(e){ toast(e.message,'err'); b.disabled=false; b.textContent='Importar selecionados'; }
   });
 }
-// Aba "Relatório empresas": quadros por regime tributário (Simples/Lucro Real/Presumido/Produtor Rural),
-// um ao lado do outro, com o total de empresas ativas em cada um.
+// Aba "Relatório empresas": abas por regime tributário com o total de cada um e uma tabela larga com
+// Empresa (Matriz/Filial), Segmento e Nicho — os dois editáveis na própria linha (Salvar/Cancelar só aparecem
+// quando a linha muda). Segmento/Nicho vêm da planilha do escritório ou da atividade (CNAE) na Receita.
+let REL_EMP_REGIME = 'todos';
+let REL_EMP_BUSCA = '';
+let REL_EMP_SEG = '';
+const REL_EMP_SEGMENTOS = ['Comércio','Serviço','Comércio e Serviço','Indústria','Indústria e Comércio','Agropecuária'];
 async function renderEmpresasRelatorio(){
   const box = document.getElementById('empresasContent');
   box.innerHTML = `<div class="empty-state">Carregando…</div>`;
   let items; try{ ({ items } = await api('/empresas')); }catch(e){ box.innerHTML=`<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; return; }
-  const ativas = items.filter(e=>e.ativo);
+  const ativas = items.filter(e=>e.ativo).sort((a,b)=>a.nome.localeCompare(b.nome,'pt-BR'));
   const regimes = [
     { k:'simples_nacional', nome:'Simples Nacional' },
     { k:'mei',              nome:'MEI' },
@@ -5803,29 +5808,72 @@ async function renderEmpresasRelatorio(){
     { k:'produtor_rural',   nome:'Produtor Rural' },
     { k:'terceirizados',    nome:'Terceirizados' },
   ];
-  const quadro = (r)=>{
-    const lista = ativas.filter(e=>(e.regimeTributario||'simples_nacional')===r.k).sort((a,b)=>a.nome.localeCompare(b.nome,'pt-BR'));
-    return `<div class="card" style="flex:1; min-width:260px; padding:0;">
-      <div style="padding:10px 14px; border-bottom:1px solid var(--rule); display:flex; justify-content:space-between; align-items:baseline; background:var(--accent-pale); color:var(--accent-deep); border-radius:12px 12px 0 0;">
-        <b>${r.nome}</b><span class="tag ok">${lista.length} empresa${lista.length!==1?'s':''}</span>
-      </div>
-      <div style="max-height:68vh; overflow:auto;">
-        <table class="data-table" style="font-size:12.5px;"><tbody>
-          ${lista.length? lista.map((e,i)=>`<tr class="relEmpLinha" data-id="${e.id}" style="cursor:pointer;" title="Abrir o cadastro"><td style="width:34px; color:var(--ink-soft); text-align:right;">${i+1}</td><td>${esc(e.nome)}</td></tr>`).join('') : '<tr><td style="color:var(--ink-soft); padding:14px;">Nenhuma empresa.</td></tr>'}
-        </tbody></table>
-      </div>
-    </div>`;
-  };
+  const regDe = e=>e.regimeTributario||'simples_nacional';
+  const nomeReg = k=>(regimes.find(r=>r.k===k)||{}).nome||k;
+  if(REL_EMP_REGIME!=='todos' && !regimes.some(r=>r.k===REL_EMP_REGIME)) REL_EMP_REGIME='todos';
+  const lista = ativas.filter(e=>REL_EMP_REGIME==='todos' || regDe(e)===REL_EMP_REGIME);
+  const segsUsados = [...new Set([...REL_EMP_SEGMENTOS, ...ativas.map(e=>e.segmento).filter(Boolean)])];
+  const semSeg = ativas.filter(e=>!e.segmento).length;
+  const origemTag = e=>e.segmentoOrigem==='cnae' ? `<span class="tag" title="Deduzido da atividade (CNAE) na Receita — edite se precisar" style="font-size:10px; margin-left:4px;">CNAE</span>` : '';
+  const chip = (k, nome, n)=>`<button type="button" class="btn ${REL_EMP_REGIME===k?'':'ghost'} relEmpReg" data-k="${k}" style="font-size:12.5px; padding:6px 12px;">${nome} <b style="margin-left:4px;">${n}</b></button>`;
+  const linha = (e,i)=>`<tr class="relEmpLinha" data-id="${e.id}" data-busca="${esc(buscaPadraoIndice(e.nome, e.apelido, e.cnpj, e.segmento, e.nicho, nomeReg(regDe(e))))}" data-seg="${esc(e.segmento||'')}">
+      <td style="width:38px; color:var(--ink-soft); text-align:right;">${i+1}</td>
+      <td><a href="#" class="relEmpAbrir" style="color:inherit; text-decoration:none; font-weight:500;" title="Abrir o cadastro">${esc(e.nome)}</a>${empresaMatrizFilialHtml(e.cnpj)}
+        ${REL_EMP_REGIME==='todos' ? `<div style="font-size:11px; color:var(--ink-soft);">${esc(nomeReg(regDe(e)))}</div>` : ''}</td>
+      <td style="width:190px;"><input class="relEmpSeg" list="relEmpSegLista" value="${esc(e.segmento||'')}" data-orig="${esc(e.segmento||'')}" placeholder="—" style="width:100%; font-size:12.5px; padding:5px 8px;">${origemTag(e)}</td>
+      <td><input class="relEmpNicho" value="${esc(e.nicho||'')}" data-orig="${esc(e.nicho||'')}" placeholder="—" style="width:100%; font-size:12.5px; padding:5px 8px;"></td>
+      <td style="width:150px; white-space:nowrap; text-align:right;"><span class="relEmpAcoes" style="display:none;"><button type="button" class="btn relEmpSalvar" style="font-size:12px; padding:5px 10px;">Salvar</button> <button type="button" class="btn ghost relEmpCancelar" style="font-size:12px; padding:5px 10px;">Cancelar</button></span></td>
+    </tr>`;
   box.innerHTML = `
-    <p class="subtitle" style="margin:4px 0 12px;">Empresas ativas por regime tributário — total geral: <b>${ativas.length}</b>.</p>
-    <div class="row" style="gap:12px; align-items:flex-start; flex-wrap:wrap;">
-      ${regimes.map(quadro).join('')}
+    <p class="subtitle" style="margin:4px 0 10px;">Empresas ativas por regime tributário — total geral: <b>${ativas.length}</b>${semSeg?` · <span style="color:var(--ink-soft);">${semSeg} ainda sem segmento (o robô completa pela atividade na Receita)</span>`:''}.</p>
+    <div class="row" style="gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+      ${chip('todos','Todos',ativas.length)}
+      ${regimes.map(r=>chip(r.k, r.nome, ativas.filter(e=>regDe(e)===r.k).length)).join('')}
+    </div>
+    <div class="row" style="gap:12px; align-items:flex-end; flex-wrap:wrap;">
+      ${buscaPadraoCampoHtml('relEmpBusca','Empresa, CNPJ, segmento ou nicho…',REL_EMP_BUSCA,'max-width:360px; margin-bottom:10px; flex:1; min-width:240px;')}
+      <div class="field" style="max-width:220px; margin-bottom:10px;"><label>Segmento</label>
+        <select id="relEmpSegFiltro"><option value="">Todos</option><option value="__vazio" ${REL_EMP_SEG==='__vazio'?'selected':''}>Sem segmento</option>${segsUsados.map(s=>`<option ${REL_EMP_SEG===s?'selected':''}>${esc(s)}</option>`).join('')}</select></div>
+      <div id="relEmpConta" style="margin-bottom:16px; font-size:12px; color:var(--ink-soft);"></div>
+    </div>
+    <datalist id="relEmpSegLista">${segsUsados.map(s=>`<option value="${esc(s)}">`).join('')}</datalist>
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div style="max-height:70vh; overflow:auto;">
+        <table class="data-table" style="font-size:12.5px; width:100%;">
+          <thead style="position:sticky; top:0; z-index:1;"><tr><th style="text-align:right;">#</th><th>Empresa</th><th>Segmento</th><th>Nicho</th><th></th></tr></thead>
+          <tbody>${lista.length ? lista.map(linha).join('') : '<tr><td colspan="5" style="color:var(--ink-soft); padding:14px;">Nenhuma empresa.</td></tr>'}</tbody>
+        </table>
+      </div>
     </div>`;
-  // Clicar numa empresa abre o cadastro dela (mesmo modal do "Editar" da lista de Ativas).
-  box.querySelectorAll('.relEmpLinha').forEach(tr=>tr.addEventListener('click', ()=>{
-    const emp = items.find(x=>x.id===Number(tr.dataset.id));
-    if(emp) empresaModal(emp);
-  }));
+  box.querySelectorAll('.relEmpReg').forEach(b=>b.addEventListener('click', ()=>{ REL_EMP_REGIME = b.dataset.k; renderEmpresasRelatorio(); }));
+  const conta = document.getElementById('relEmpConta');
+  const segFiltro = document.getElementById('relEmpSegFiltro');
+  const refazer = buscaPadraoLigar('relEmpBusca', box, 'tr.relEmpLinha', v=>{ REL_EMP_BUSCA = v; }, (vis, total)=>{
+    let n = 0;
+    vis.forEach(tr=>{ const s = tr.dataset.seg; const ok = !REL_EMP_SEG || (REL_EMP_SEG==='__vazio' ? !s : s===REL_EMP_SEG); tr.style.display = ok ? '' : 'none'; if(ok) n++; });
+    conta.textContent = `${n} de ${total} empresa${total!==1?'s':''}`;
+  });
+  segFiltro.addEventListener('change', ()=>{ REL_EMP_SEG = segFiltro.value; refazer(); });
+  box.querySelectorAll('tr.relEmpLinha').forEach(tr=>{
+    const seg = tr.querySelector('.relEmpSeg'), nic = tr.querySelector('.relEmpNicho'), acoes = tr.querySelector('.relEmpAcoes');
+    const mudou = ()=>{ acoes.style.display = (seg.value.trim()!==seg.dataset.orig || nic.value.trim()!==nic.dataset.orig) ? '' : 'none'; };
+    seg.addEventListener('input', mudou); nic.addEventListener('input', mudou);
+    tr.querySelector('.relEmpCancelar').addEventListener('click', ()=>{ seg.value = seg.dataset.orig; nic.value = nic.dataset.orig; mudou(); });
+    const salvar = async ()=>{
+      const b = tr.querySelector('.relEmpSalvar'); b.disabled = true;
+      try{
+        const r = await api(`/empresas/${tr.dataset.id}/segmento-nicho`, { method:'PUT', body:{ segmento: seg.value, nicho: nic.value } });
+        seg.value = seg.dataset.orig = r.segmento||''; nic.value = nic.dataset.orig = r.nicho||''; tr.dataset.seg = r.segmento||'';
+        const tg = tr.querySelector('.tag[title^="Deduzido"]'); if(tg) tg.remove();
+        const emp = items.find(x=>x.id===Number(tr.dataset.id)); if(emp){ emp.segmento = r.segmento; emp.nicho = r.nicho; emp.segmentoOrigem = 'manual'; }
+        mudou(); toast('Salvo.','ok');
+      }catch(e){ toast(e.message,'err'); }
+      b.disabled = false;
+    };
+    tr.querySelector('.relEmpSalvar').addEventListener('click', salvar);
+    [seg, nic].forEach(inp=>inp.addEventListener('keydown', ev=>{ if(ev.key==='Enter' && acoes.style.display!=='none'){ ev.preventDefault(); salvar(); } if(ev.key==='Escape'){ tr.querySelector('.relEmpCancelar').click(); } }));
+    tr.querySelector('.relEmpAbrir').addEventListener('click', ev=>{ ev.preventDefault(); const emp = items.find(x=>x.id===Number(tr.dataset.id)); if(emp) empresaModal(emp); });
+  });
 }
 // Aba "Checklist": consolida num só lugar as ~20 flags/configurações por empresa que hoje ficam
 // espalhadas em telas diferentes (modal de empresa, NFS-e, Busca de XML, Integra Contador,

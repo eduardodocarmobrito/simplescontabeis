@@ -2962,6 +2962,11 @@ try {
   if (!colsEmp2.some((c) => c.name === "origem_cadastro")) {
     sqlite.exec(`ALTER TABLE empresas ADD COLUMN origem_cadastro TEXT`);
   }
+  // Segmento (Comércio/Serviço/Indústria…) e Nicho (atividade em palavras) — aba "Relatório empresas".
+  // segmento_origem: planilha (importado da planilha do escritório) | cnae (deduzido da atividade na Receita) | manual.
+  for (const c of ["segmento", "nicho", "segmento_origem"]) {
+    if (!colsEmp2.some((x) => x.name === c)) sqlite.exec(`ALTER TABLE empresas ADD COLUMN ${c} TEXT`);
+  }
 }
 // Migração leve: convite de cliente direto ganha a opção de já liberar um módulo (pagamento
 // combinado por fora, ex. Pix direto pelo Instagram) — sem isso o convidado teria que pagar de novo
@@ -5991,6 +5996,9 @@ app.get("/api/empresas", blockCliente, requirePermissao("empresas", "visualizar"
       obrigDctfweb: !!r.obrig_dctfweb,
       obrigFolha: !!r.obrig_folha,
       obrigFgts: !!r.obrig_fgts,
+      segmento: r.segmento || null,
+      nicho: r.nicho || null,
+      segmentoOrigem: r.segmento_origem || null,
       origem: r.origem,
       createdAt: r.created_at,
       temAnexos: empresaTemAnexos(r.id),
@@ -6304,11 +6312,75 @@ app.post("/api/empresas/:id/atualizar-atividades", blockCliente, requirePermissa
     sqlite
       .prepare(`UPDATE empresas SET cnae_principal_json = ?, cnaes_secundarios_json = ?, atividades_atualizadas_em = ? WHERE id = ?`)
       .run(cnaePrincipal ? JSON.stringify(cnaePrincipal) : null, JSON.stringify(cnaesSecundarios), agora, id);
+    preencherSegmentoPeloCnae(id);
     res.json({ cnaePrincipal, cnaesSecundarios, atualizadasEm: agora });
   } catch (e: any) {
     res.status(502).json({ error: `Não consegui consultar as atividades na Receita: ${e.message}` });
   }
 });
+// ---- Segmento e Nicho da empresa (aba "Relatório empresas") ----
+// Deduz pelo CNAE oficial: divisão 01–03 agropecuária, 05–33 indústria, 45–47 comércio (exceto manutenção de
+// veículos 45.20 e 45.43, que é serviço), resto serviço. Comércio + serviço entre principal e secundárias =
+// "Comércio e Serviço". Nicho = descrição da atividade principal.
+function segmentoDoCnae(cod: string): string {
+  const d = String(cod || "").replace(/\D/g, "");
+  const div = Number(d.slice(0, 2));
+  if (!div) return "";
+  if (div <= 3) return "Agropecuária";
+  if (div <= 33) return "Indústria";
+  if (div >= 45 && div <= 47) return /^(4520|4543)/.test(d) ? "Serviço" : "Comércio";
+  return "Serviço";
+}
+function deduzirSegmentoNicho(principal: any, secundarios: any[], regime: string | null): { segmento: string; nicho: string } | null {
+  if (!principal?.codigo) return regime === "produtor_rural" ? { segmento: "Agropecuária", nicho: "Produtor rural" } : null;
+  const tipos = new Set([segmentoDoCnae(principal.codigo), ...(secundarios || []).map((c: any) => segmentoDoCnae(c?.codigo))].filter(Boolean));
+  let seg = segmentoDoCnae(principal.codigo);
+  if ((seg === "Comércio" && tipos.has("Serviço")) || (seg === "Serviço" && tipos.has("Comércio"))) seg = "Comércio e Serviço";
+  else if (seg === "Indústria" && tipos.has("Comércio")) seg = "Indústria e Comércio";
+  return { segmento: seg, nicho: String(principal.descricao || "").trim().slice(0, 160) };
+}
+function preencherSegmentoPeloCnae(id: number) {
+  const r = sqlite.prepare(`SELECT cnae_principal_json, cnaes_secundarios_json, regime_tributario, segmento_origem FROM empresas WHERE id = ?`).get(id) as any;
+  if (!r || r.segmento_origem === "manual" || r.segmento_origem === "planilha") return;
+  let pri: any = null, sec: any[] = [];
+  try { pri = r.cnae_principal_json ? JSON.parse(r.cnae_principal_json) : null; } catch {}
+  try { sec = r.cnaes_secundarios_json ? JSON.parse(r.cnaes_secundarios_json) : []; } catch {}
+  const d = deduzirSegmentoNicho(pri, sec, r.regime_tributario);
+  if (d) sqlite.prepare(`UPDATE empresas SET segmento = ?, nicho = ?, segmento_origem = 'cnae' WHERE id = ?`).run(d.segmento, d.nicho, id);
+}
+// Robô em 2º plano: completa Segmento/Nicho das empresas ativas sem preenchimento — usa o CNAE já salvo e,
+// sem CNAE, consulta a Receita (fonte pública, 1 a cada 3 s), gravando também as atividades.
+let segmentoRoboRodando = false;
+async function segmentoRobo() {
+  if (segmentoRoboRodando) return;
+  segmentoRoboRodando = true;
+  try {
+    const alvos = sqlite.prepare(`SELECT id, cnpj, atividades_atualizadas_em FROM empresas WHERE ativo = 1 AND (segmento IS NULL OR segmento = '') AND COALESCE(segmento_origem,'') NOT IN ('manual','planilha')`).all() as any[];
+    for (const e of alvos) {
+      const cnpj = String(e.cnpj || "").replace(/\D/g, "");
+      if (!e.atividades_atualizadas_em && cnpj.length === 14) {
+        try {
+          const dados: any = await consultarCnpjBrasilApi(cnpj);
+          if (!dados.notFound) sqlite.prepare(`UPDATE empresas SET cnae_principal_json = ?, cnaes_secundarios_json = ?, atividades_atualizadas_em = ? WHERE id = ?`)
+            .run(dados.cnaePrincipal ? JSON.stringify(dados.cnaePrincipal) : null, JSON.stringify(dados.cnaesSecundarios || []), new Date().toISOString(), e.id);
+        } catch { /* limite da fonte pública — tenta na próxima rodada */ }
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      preencherSegmentoPeloCnae(e.id);
+    }
+  } finally { segmentoRoboRodando = false; }
+}
+setTimeout(() => void segmentoRobo(), 90_000);
+setInterval(() => void segmentoRobo(), 6 * 3_600_000);
+app.put("/api/empresas/:id/segmento-nicho", blockCliente, requirePermissao("empresas", "editar"), (req, res) => {
+  const id = Number(req.params.id);
+  if (!podeAcessarEmpresa((req as any).user, id)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const limpa = (v: any, max: number) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max) || null;
+  const segmento = limpa(req.body?.segmento, 60), nicho = limpa(req.body?.nicho, 160);
+  sqlite.prepare(`UPDATE empresas SET segmento = ?, nicho = ?, segmento_origem = 'manual', updated_at = datetime('now') WHERE id = ?`).run(segmento, nicho, id);
+  res.json({ segmento, nicho, segmentoOrigem: "manual" });
+});
+
 // Atualização em LOTE das atividades (CNAE) de todas as empresas do escritório que ainda NÃO têm —
 // roda em segundo plano, com intervalo entre cada consulta pra respeitar o limite da fonte pública de
 // CNPJ. Resumível: só pega as que estão sem atividade (atividades_atualizadas_em IS NULL), então se
