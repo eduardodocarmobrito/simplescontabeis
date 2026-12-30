@@ -5835,6 +5835,7 @@ async function renderEmpresasRelatorio(){
       <div class="field" style="max-width:220px; margin-bottom:10px;"><label>Segmento</label>
         <select id="relEmpSegFiltro"><option value="">Todos</option><option value="__vazio" ${REL_EMP_SEG==='__vazio'?'selected':''}>Sem segmento</option>${segsUsados.map(s=>`<option ${REL_EMP_SEG===s?'selected':''}>${esc(s)}</option>`).join('')}</select></div>
       <div id="relEmpConta" style="margin-bottom:16px; font-size:12px; color:var(--ink-soft);"></div>
+      <button type="button" class="btn ghost" id="relEmpPdf" style="margin:0 0 10px auto; font-size:12.5px;" title="Exporta o regime selecionado nos botões acima (Todos = separado por regime)">Exportar PDF</button>
     </div>
     <datalist id="relEmpSegLista">${segsUsados.map(s=>`<option value="${esc(s)}">`).join('')}</datalist>
     <div class="card" style="padding:0; overflow:hidden;">
@@ -5846,6 +5847,21 @@ async function renderEmpresasRelatorio(){
       </div>
     </div>`;
   box.querySelectorAll('.relEmpReg').forEach(b=>b.addEventListener('click', ()=>{ REL_EMP_REGIME = b.dataset.k; renderEmpresasRelatorio(); }));
+  document.getElementById('relEmpPdf').addEventListener('click', async ev=>{
+    const btn = ev.currentTarget; const txt = btn.textContent;
+    const ks = REL_EMP_REGIME==='todos' ? regimes.map(r=>r.k) : [REL_EMP_REGIME];
+    const grupos = ks.map(k=>({ regime:nomeReg(k), itens: ativas.filter(e=>regDe(e)===k).map(e=>({ nome:e.nome, cnpj:fmtCnpjCpf(e.cnpj||''), mf:matrizFilialTexto(e.cnpj)||'', segmento:e.segmento||'', nicho:e.nicho||'' })) })).filter(g=>g.itens.length);
+    if(!grupos.length){ toast('Nenhuma empresa nesse regime.','err'); return; }
+    btn.disabled = true; btn.textContent = 'Gerando…';
+    try{
+      const r = await fetch('/api/empresas/relatorio-pdf', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ grupos }), credentials:'include' });
+      if(!r.ok){ let msg='Erro '+r.status; try{ msg=(await r.json()).error||msg; }catch(e){} throw new Error(msg); }
+      const blob = await r.blob();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'Relatório empresas - '+(REL_EMP_REGIME==='todos'?'Todos os regimes':nomeReg(REL_EMP_REGIME))+'.pdf'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href), 10000);
+    }catch(e){ toast(e.message,'err'); }
+    btn.disabled = false; btn.textContent = txt;
+  });
   const conta = document.getElementById('relEmpConta');
   const segFiltro = document.getElementById('relEmpSegFiltro');
   const refazer = buscaPadraoLigar('relEmpBusca', box, 'tr.relEmpLinha', v=>{ REL_EMP_BUSCA = v; }, (vis, total)=>{

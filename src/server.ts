@@ -6372,6 +6372,46 @@ async function segmentoRobo() {
 }
 setTimeout(() => void segmentoRobo(), 90_000);
 setInterval(() => void segmentoRobo(), 6 * 3_600_000);
+// PDF da aba "Relatório empresas": a tela manda as linhas já filtradas (só o que o usuário vê), agrupadas por regime.
+app.post("/api/empresas/relatorio-pdf", blockCliente, requirePermissao("empresas", "visualizar"), async (req, res) => {
+  const grupos = Array.isArray(req.body?.grupos) ? req.body.grupos.slice(0, 20) : [];
+  const e = (v: any) => escHtmlRelatorio(String(v ?? ""));
+  const total = grupos.reduce((n: number, g: any) => n + (Array.isArray(g?.itens) ? g.itens.length : 0), 0);
+  const bloco = (g: any) => {
+    const itens = (Array.isArray(g.itens) ? g.itens : []).slice(0, 5000);
+    return `<div class="grupo"><div class="topo"><span class="nome">${e(g.regime)}</span><span class="cont">${itens.length} empresa(s)</span></div>
+      <table><colgroup><col style="width:4%"><col style="width:38%"><col style="width:13%"><col style="width:13%"><col style="width:32%"></colgroup>
+      <thead><tr><th>#</th><th>Empresa</th><th>CNPJ/CPF</th><th>Segmento</th><th>Nicho</th></tr></thead>
+      <tbody>${itens.map((i: any, k: number) => `<tr><td>${k + 1}</td><td>${e(i.nome)}${i.mf ? ` <span class="mf">${e(i.mf)}</span>` : ""}</td><td>${e(i.cnpj)}</td><td>${e(i.segmento) || "—"}</td><td>${e(i.nicho) || "—"}</td></tr>`).join("")}</tbody></table></div>`;
+  };
+  const agora = new Date();
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    body{font-family:'Helvetica Neue',Arial,sans-serif; color:#1c2b24; margin:0; padding:26px 30px;}
+    h1{font-size:17px; margin:0 0 2px;} .sub{font-size:11.5px; color:#5b6b63; margin:0 0 14px;}
+    .grupo{margin-bottom:16px;} .topo{background:#eef5f1; border-radius:8px 8px 0 0; padding:7px 10px; display:flex; justify-content:space-between; align-items:baseline;}
+    .nome{font-weight:700; font-size:12.5px;} .cont{font-size:10.5px;}
+    table{width:100%; table-layout:fixed; border-collapse:collapse; font-size:10px; border:1px solid #e5eae7; border-top:none;}
+    thead{display:table-header-group;} tr{break-inside:avoid;}
+    th{text-align:left; background:#f7faf9; padding:5px 8px; border-bottom:1px solid #e5eae7; font-size:9.5px; letter-spacing:.03em; text-transform:uppercase; color:#3c584a;}
+    td{padding:4px 8px; border-bottom:1px solid #eef2f0; vertical-align:top; overflow-wrap:break-word;}
+    .mf{font-size:8.5px; color:#2e7d5b; font-weight:600;}
+  </style></head><body><h1>Relatório de empresas — Segmento e Nicho</h1>
+  <p class="sub">${grupos.length > 1 ? "Todos os regimes" : e(grupos[0]?.regime || "")} · ${total} empresa(s) · gerado em ${agora.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" })} às ${agora.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo" })}</p>
+  ${grupos.map(bloco).join("")}</body></html>`;
+  try {
+    const { chromium } = require("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ javaScriptEnabled: false });
+      await page.route("**/*", (r: any) => (r.request().url().startsWith("data:") || r.request().url() === "about:blank") ? r.continue() : r.abort());
+      await page.setContent(html, { waitUntil: "networkidle" });
+      const pdf = await page.pdf({ format: "A4", landscape: true, printBackground: true, margin: { top: "10px", bottom: "10px", left: "10px", right: "10px" } });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="relatorio-empresas.pdf"`);
+      res.send(pdf);
+    } finally { await browser.close(); }
+  } catch (err: any) { res.status(500).json({ error: `Falha ao gerar o PDF: ${err.message}` }); }
+});
 app.put("/api/empresas/:id/segmento-nicho", blockCliente, requirePermissao("empresas", "editar"), (req, res) => {
   const id = Number(req.params.id);
   if (!podeAcessarEmpresa((req as any).user, id)) return res.status(404).json({ error: "Empresa não encontrada." });
