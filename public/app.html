@@ -18485,6 +18485,17 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
       ${dateFieldHtml('mfpDe','De',dataDe)}
       ${dateFieldHtml('mfpAte','Até',dataAte)}
       <div class="field" style="min-width:220px; margin-bottom:0;"><label>Buscar</label><input id="mfpBusca" placeholder="Fornecedor, descrição, Nº NF…" value="${esc(filtro.busca||'')}"></div>
+      <div class="field" style="min-width:150px; margin-bottom:0;"><label>Situação</label><select id="mfpSituacao">
+        <option value="" ${!filtro.situacao?'selected':''}>Todas</option>
+        <option value="falta" ${filtro.situacao==='falta'?'selected':''}>Falta pagar</option>
+        <option value="pago" ${filtro.situacao==='pago'?'selected':''}>Já pago</option>
+        <option value="atrasado" ${filtro.situacao==='atrasado'?'selected':''}>Atrasado</option>
+        <option value="cancelado" ${filtro.situacao==='cancelado'?'selected':''}>Cancelado</option>
+      </select></div>
+      <div class="field" style="min-width:190px; margin-bottom:0;"><label>Natureza</label><select id="mfpNatureza">
+        <option value="">Todas</option><option value="__sem" ${filtro.natureza==='__sem'?'selected':''}>Sem natureza</option>
+        ${[...new Set(items.map(i=>i.naturezaNome).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'pt-BR')).map(n=>`<option ${filtro.natureza===n?'selected':''}>${esc(n)}</option>`).join('')}
+      </select></div>
       <div class="field" style="min-width:170px; margin-bottom:0;"><label>Ordenar por</label><select id="mfpOrdenar">
         <option value="vencimento" ${(filtro.ordenar||'vencimento')==='vencimento'?'selected':''}>Vencimento</option>
         <option value="dataBaixa" ${filtro.ordenar==='dataBaixa'?'selected':''}>Data de baixa</option>
@@ -18507,7 +18518,16 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
   document.getElementById('mfpAte').addEventListener('change', e=>{ filtro.dataAte = e.target.value; recarregar(); });
   if(podePostar) document.getElementById('btnNovoPagar').addEventListener('click', ()=>finLancamentoModal(basePath, 'pagar', null, recarregar));
   function pintar(){
-    const visiveis = finFiltrarBusca(items, filtro.busca);
+    const falta = i=>i.status!=='cancelado' && i.status!=='renegociado' && ((i.valor||0)-finBaixado(i))>0.004;
+    const visiveis = finFiltrarBusca(items, filtro.busca).filter(i=>{
+      const sit = filtro.situacao;
+      if(sit==='falta' && !falta(i)) return false;
+      if(sit==='pago' && !(i.status==='pago' || (i.status!=='cancelado' && finBaixado(i)>0 && !falta(i)))) return false;
+      if(sit==='atrasado' && !(i.status==='atrasado' || (falta(i) && i.vencimento && i.vencimento < new Date().toISOString().slice(0,10)))) return false;
+      if(sit==='cancelado' && i.status!=='cancelado') return false;
+      if(filtro.natureza==='__sem' ? !!i.naturezaNome : (filtro.natureza && i.naturezaNome!==filtro.natureza)) return false;
+      return true;
+    });
     const ordenar = filtro.ordenar||'vencimento';
     const numNota = i=>{ const s=String(finNumeroNf(i)||'').replace(/\D/g,''); return s?Number(s):-1; };
     const cmpDesc = (da,db)=>{ da=da||''; db=db||''; if(!da&&!db) return 0; if(!da) return 1; if(!db) return -1; return da<db?1:(da>db?-1:0); };
@@ -18578,6 +18598,8 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
   pintar();
   document.getElementById('mfpBusca').addEventListener('input', e=>{ filtro.busca = e.target.value; pintar(); });
   document.getElementById('mfpOrdenar').addEventListener('change', e=>{ filtro.ordenar = e.target.value; pintar(); });
+  document.getElementById('mfpSituacao').addEventListener('change', e=>{ filtro.situacao = e.target.value; pintar(); });
+  document.getElementById('mfpNatureza').addEventListener('change', e=>{ filtro.natureza = e.target.value; pintar(); });
 }
 // Relatórios: visão gerencial só de leitura — saldo consolidado das contas, resumo de pendente/
 // atrasado/baixado dos dois lados, e fluxo de caixa projetado (13 semanas, só títulos ainda
