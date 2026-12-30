@@ -14243,7 +14243,7 @@ setInterval(() => void reformaRoboRegras(), 6 * 3_600_000);
 const REGIME_CLIENTE_LABEL: Record<string, string> = { simples_nacional: "Simples Nacional", mei: "MEI", lucro_presumido: "Lucro Presumido", lucro_real: "Lucro Real", produtor_rural: "Produtor Rural", terceirizados: "Terceirizados" };
 // Recomendação, na auditoria das notas de SAÍDA, pra empresa corrigir o próprio emissor/cadastro.
 const REFORMA_RECO_SAIDA: Record<string, string> = {
-  GRUPO_AUSENTE: "Parametrizar o emissor para informar o grupo IBSCBS em todos os itens (obrigatório para o regime regular desde 03/08/2026). Sem o destaque, os clientes empresas não terão crédito a partir de 2027 — risco comercial e de autuação.",
+  GRUPO_AUSENTE: "Parametrizar o emissor para informar o grupo IBSCBS em todos os itens (obrigatório para o regime regular desde 03/08/2026). Sem o destaque, os clientes empresas não terão crédito a partir de 01/03/2027 (início da cobrança) — risco comercial e de autuação.",
   NCM_NAO_VIGENTE: "Atualizar o NCM do produto no cadastro para o código vigente e emitir CC-e nas notas afetadas.",
   NCM_INVALIDO: "Corrigir o NCM do produto no cadastro (8 dígitos, código vigente) e emitir CC-e nas notas afetadas.",
   NCM_FORA_ANEXO: "Redução aplicada a NCM fora do anexo da LC 214: corrigir o CST/cClassTrib no cadastro do produto (tributação integral) — recolhimento a menor gera risco de autuação.",

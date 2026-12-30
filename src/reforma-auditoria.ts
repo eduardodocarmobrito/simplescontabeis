@@ -5,6 +5,8 @@
 // se o fornecedor emitisse no regime regular), apontando evidências e o preenchimento esperado.
 //
 // Fontes (pesquisadas e conferidas em nov/2026):
+//  - (revisado em 30/12/2026: cobrança adiada p/ 01/03/2027 — STF ADIs 8.053/8.071 e Comunicado Conjunto
+//    RFB/CGIBS de 24/12/2026; NT 2025.002 v1.60: rejeições em 22/03/2027 e vItem em 26/04/2027)
 //  - NT 2025.002-RTC v1.53 (NF-e/NFC-e IBS/CBS/IS) — grupo UB12 (IBSCBS), regras UB12-10, UB14-10/20/25,
 //    UB16-10 (base de cálculo), UB18/UB37/UB56 (alíquotas), UB28 (pAliqEfet), totais W34+.
 //  - NT 2026.005 v1.00 (Simples Nacional) — emit/tpRegimeIBSCBS (C21a) e IBSCBS/gTribSN (UB115a).
@@ -143,6 +145,17 @@ export function definirAliquotasOficiais(lista: { ano: number; pCBS: number | nu
 const INICIO_OBRIGACAO_REGULAR = "2026-08-03";
 // Campos do Simples Nacional na NF-e (NT 2026.005) entram em produção em 16/11/2026.
 const INICIO_CAMPOS_SN = "2026-11-16";
+// Início da COBRANÇA de CBS/IBS (e do IS; fim de PIS/COFINS e IPI zero): adiado de 01/01 para 01/03/2027 —
+// acordo homologado no STF (ADIs 8.053 e 8.071, 21/12/2026) e Comunicado Conjunto RFB/CGIBS de 24/12/2026.
+// De 01/01 a 28/02/2027 o destaque já é com as alíquotas de 2027 (CBS 10,4% + IBS 0,1%), mas segue como TESTE:
+// sem recolhimento e sem crédito de CBS/IBS (o crédito do bimestre é de PIS/COFINS, aproveitável na CBS a partir
+// de março). Simples Nacional "puro" fica dispensado de destacar até 28/02/2027.
+export const INICIO_COBRANCA = "2027-03-01";
+// NT 2025.002 v1.60 (04/12/2026): a SEFAZ passa a rejeitar pelas novas regras de validação (inclui UB12-10,
+// grupo IBSCBS ausente) em 22/03/2027; vItem obrigatório com o grupo IBSCBS em 26/04/2027.
+export const INICIO_REJEICAO_SEFAZ = "2027-03-22";
+const INICIO_VITEM = "2027-04-26";
+const ddmmaaaa = (iso: string) => iso.slice(0, 10).split("-").reverse().join("/");
 
 const n = (v: any) => (v != null && v !== "" && !isNaN(Number(v)) ? Number(v) : 0);
 const arr = (v: any) => (Array.isArray(v) ? v : v != null ? [v] : []);
@@ -169,6 +182,8 @@ export interface ItemRT {
   combustivelMono: boolean;
   cstIcms: string | null; // CST/CSOSN do ICMS (51 = diferido)
   valorItem: number; // valor do item na nota (vProd − vDesc + frete/seguro/outras + ST + IPI) — peso na natureza da operação
+  temVItem?: boolean; // det/vItem (NT 2025.002 v1.60: obrigatório com o grupo IBSCBS a partir de 26/04/2027)
+  vIS?: number; // Imposto Seletivo destacado no item (imposto/IS/vIS)
 }
 export interface NotaRT {
   docId: number; chave: string; numero: string; serie: string; dhEmi: string; mod: string; finNFe: number;
@@ -247,6 +262,8 @@ export function lerNotaReforma(docId: number, xml: string): NotaRT | null {
       combustivelMono: !!(prod.comb && prod.comb.cProdANP),
       cstIcms: icms.CST != null ? String(icms.CST) : icms.CSOSN != null ? String(icms.CSOSN) : null,
       valorItem: r2(n(prod.vProd) - n(prod.vDesc) + n(prod.vFrete) + n(prod.vSeg) + n(prod.vOutro) + n(icms.vICMSST) + n(icms.vFCPST) + n(imp.IPI?.IPITrib?.vIPI)),
+      temVItem: d.vItem != null && String(d.vItem) !== "",
+      vIS: n(imp.IS?.vIS),
     };
   });
   const t = inf.total?.IBSCBSTot;
@@ -478,10 +495,25 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
       recomendacao: "Solicitar ao fornecedor que confirme se optou pelo regime regular de IBS/CBS (recolhimento por fora do DAS) e passe a informar o regime na NF-e. Sem a opção formal, o crédito do adquirente fica limitado ao valor pago no Simples." });
   }
 
+  // Jan–fev/2027: destaque com as alíquotas de 2027, mas ainda em TESTE (cobrança adiada para 01/03/2027).
+  if (nota.dhEmi >= "2027-01-01" && nota.dhEmi < INICIO_COBRANCA && nota.itens.some((i) => i.temIBSCBS)) {
+    add({ regra: "PERIODO_TESTE_2027", severidade: "info", titulo: "Nota do período de teste (jan–fev/2027)",
+      detalhe: `Emitida em ${ddmmaaaa(nota.dhEmi)}: a cobrança de CBS/IBS começa em 01/03/2027 (acordo homologado no STF — ADIs 8.053 e 8.071 — e Comunicado Conjunto RFB/CGIBS de 24/12/2026). Até 28/02/2027 o destaque já usa CBS 10,4% e IBS 0,1%, mas não há recolhimento nem crédito de CBS/IBS; continuam valendo PIS/COFINS e IPI, e o crédito de PIS/COFINS do bimestre pode ser usado na CBS a partir de março.`,
+      evidencia: `dhEmi ${nota.dhEmi} < 2027-03-01`,
+      recomendacao: "Conferir o destaque normalmente (os erros já valem para corrigir o emissor), mas tomar o crédito do período como PIS/COFINS, não como CBS/IBS." });
+  }
+  const itensIS = nota.itens.filter((i) => (i.vIS || 0) > 0);
+  if (itensIS.length && nota.dhEmi < INICIO_COBRANCA) {
+    add({ regra: "IS_ANTES_DA_COBRANCA", severidade: "media", titulo: "Imposto Seletivo destacado antes de 01/03/2027",
+      detalhe: `O destaque do Imposto Seletivo só começa em 01/03/2027 (Comunicado Conjunto RFB/CGIBS de 24/12/2026); até lá segue valendo o IPI. Itens: ${itensIS.map((i) => i.nItem).join(", ")}.`,
+      evidencia: itensIS.map((i) => `item ${i.nItem}: <vIS>${fx(i.vIS || 0)}</vIS>`).join(" · "),
+      recomendacao: "Pedir ao fornecedor a correção do emissor — o vIS também entra somando na base do IBS/CBS e infla o destaque." });
+  }
+
   // ---- Regras do regime do fornecedor (por nota) ----
   if (regime === "sn_indefinido" && nota.dhEmi >= INICIO_CAMPOS_SN) {
-    add({ regra: "SN_SEM_REGIME", severidade: "media", titulo: "Simples Nacional sem informar o regime de IBS/CBS",
-      detalhe: "Fornecedor do Simples (CRT " + nota.crt + ") emitiu sem tpRegimeIBSCBS e sem o grupo gTribSN, obrigatórios a partir de 16/11/2026 (NT 2026.005).",
+    add({ regra: "SN_SEM_REGIME", severidade: nota.dhEmi >= INICIO_COBRANCA ? "media" : "baixa", titulo: "Simples Nacional sem informar o regime de IBS/CBS",
+      detalhe: "Fornecedor do Simples (CRT " + nota.crt + ") emitiu sem tpRegimeIBSCBS e sem o grupo gTribSN, obrigatórios a partir de 16/11/2026 (NT 2026.005)." + (nota.dhEmi < INICIO_COBRANCA ? " Até 28/02/2027 o Simples que recolhe no DAS está dispensado de destacar (Comunicado Conjunto RFB/CGIBS de 24/12/2026) — por isso a gravidade é baixa; a partir de 01/03/2027 passa a ser exigido." : ""),
       evidencia: `<emit><CRT>${nota.crt}</CRT></emit> sem <tpRegimeIBSCBS> e sem <gTribSN>`,
       esperado: "Se recolhe IBS/CBS no DAS: informar <gTribSN><gIBSSN><pIBSSN/><vIBSSN/></gIBSSN><gCBSSN><pCBSSN/><vCBSSN/></gCBSSN></gTribSN>. Se optou pelo regime regular: <tpRegimeIBSCBS>1</tpRegimeIBSCBS> e os grupos gIBSUF/gIBSMun/gCBS.",
       recomendacao: "Pedir ao fornecedor a atualização do emissor (NT 2026.005) — sem esses campos o crédito do Simples não fica documentado." });
@@ -549,15 +581,18 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
         }
       }
     }
+    if (it.temIBSCBS && !it.temVItem && nota.dhEmi >= INICIO_VITEM && nota.mod === "55") {
+      addItem({ regra: "VITEM_AUSENTE", severidade: "baixa", titulo: "Item sem o valor total do item (vItem)", detalhe: `${ident}: com o grupo IBSCBS, o campo vItem é obrigatório desde 26/04/2027 (NT 2025.002 v1.60).`, evidencia: `<det nItem="${it.nItem}"> sem <vItem>`, recomendacao: "Avisar o fornecedor para atualizar o emissor." });
+    }
     if (!it.temIBSCBS) {
       if ((regime === "regular" || regime === "sn_regular") && nota.dhEmi >= INICIO_OBRIGACAO_REGULAR && !grupoDispensado(nota, it)) {
         const opAus = classificarOperacao(it.cfop, nota.natOp, nota.finNFe, nota.visao);
         const naoOneroso = CFOP_NAO_ONEROSO.test(it.cfop) || ["remessa", "transferencia", "parceria", "bonificacao"].includes(opAus.natureza);
         const transferencia = CFOP_TRANSFERENCIA.test(it.cfop) || opAus.natureza === "transferencia";
-        addItem({ regra: "GRUPO_AUSENTE", severidade: naoOneroso ? "baixa" : (ano >= 2027 ? "alta" : "media"), titulo: "Item sem o grupo IBS/CBS",
+        addItem({ regra: "GRUPO_AUSENTE", severidade: naoOneroso ? "baixa" : (nota.dhEmi >= INICIO_COBRANCA ? "alta" : "media"), titulo: "Item sem o grupo IBS/CBS",
           detalhe: naoOneroso
-            ? `${ident}: fornecedor emitiu sem o grupo IBSCBS. CFOP ${it.cfop} é de remessa/movimentação sem contraprestação (não é venda) — pela LC 214/2025 (art. 4º a 9º) normalmente não há incidência de IBS/CBS nesse tipo de operação, mas o grupo com CST 410 (não incidência) ainda é obrigatório no documento desde 03/08/2026 (Ato Conjunto RFB/CGIBS nº 4/2026; NT 2025.002, UB12). A SEFAZ ainda não rejeita (regra UB12-10 em "implementação futura" na produção), por isso a nota foi autorizada.`
-            : `${ident}: fornecedor do regime regular emitiu sem o grupo IBSCBS, obrigatório desde 03/08/2026 (Ato Conjunto RFB/CGIBS nº 4/2026; NT 2025.002, UB12). A SEFAZ ainda não rejeita (regra UB12-10 em "implementação futura" na produção), por isso a nota foi autorizada.`,
+            ? `${ident}: fornecedor emitiu sem o grupo IBSCBS. CFOP ${it.cfop} é de remessa/movimentação sem contraprestação (não é venda) — pela LC 214/2025 (art. 4º a 9º) normalmente não há incidência de IBS/CBS nesse tipo de operação, mas o grupo com CST 410 (não incidência) ainda é obrigatório no documento desde 03/08/2026 (Ato Conjunto RFB/CGIBS nº 4/2026; NT 2025.002, UB12). ${nota.dhEmi >= INICIO_REJEICAO_SEFAZ ? "A SEFAZ deveria ter rejeitado esta nota (regra UB12-10 em produção desde 22/03/2027, NT 2025.002 v1.60) — confira a autorização." : "A SEFAZ só passa a rejeitar em 22/03/2027 (regra UB12-10, NT 2025.002 v1.60), por isso a nota foi autorizada."}`
+            : `${ident}: fornecedor do regime regular emitiu sem o grupo IBSCBS, obrigatório desde 03/08/2026 (Ato Conjunto RFB/CGIBS nº 4/2026; NT 2025.002, UB12). ${nota.dhEmi >= INICIO_REJEICAO_SEFAZ ? "A SEFAZ deveria ter rejeitado esta nota (regra UB12-10 em produção desde 22/03/2027, NT 2025.002 v1.60) — confira a autorização." : "A SEFAZ só passa a rejeitar em 22/03/2027 (regra UB12-10, NT 2025.002 v1.60), por isso a nota foi autorizada."}`,
           evidencia: `<det nItem="${it.nItem}"><imposto> sem <IBSCBS>`,
           esperado: naoOneroso
             ? (transferencia
@@ -566,7 +601,7 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
             : (aliq ? xmlEsperado("000", "000001", vBCref, aliq, 0, 0) : undefined),
           recomendacao: naoOneroso
             ? "Não é venda — confirme com o fornecedor se a operação é mesmo não onerosa (nesse caso, exigir o grupo com CST 410/cClassTrib 410xxx) ou se há contraprestação disfarçada de remessa (nesse caso o CFOP está errado e a nota deveria ter sido emitida como venda, com CST 000)."
-            : (ano >= 2027 ? "Sem destaque não há crédito documentado de CBS/IBS. Exigir NF-e com o grupo IBSCBS." : "Notificar o fornecedor para adequar o emissor antes de 2027, quando o crédito passa a valer em dinheiro."),
+            : (nota.dhEmi >= INICIO_COBRANCA ? "Sem destaque não há crédito documentado de CBS/IBS. Exigir NF-e com o grupo IBSCBS." : "Notificar o fornecedor para adequar o emissor antes de 01/03/2027, quando começa a cobrança e o crédito passa a valer em dinheiro."),
           valor: vBCref });
       }
     } else {
@@ -615,8 +650,9 @@ export function auditarNota(nota: NotaRT, consultaNcm: ConsultaNcm, consultaVige
           const checa: [string, GrupoTrib | null, number | null][] = [["pIBSUF", it.uf, esperaZero ? 0 : aliq.pIBSUF], ["pIBSMun", it.mun, esperaZero ? 0 : aliq.pIBSMun], ["pCBS", it.cbs, esperaZero ? 0 : aliq.pCBS]];
           const errados = checa.filter(([, g, e]) => g && e != null && Math.abs(g.p - e) > 0.00005);
           if (errados.length && (regime === "regular" || regime === "sn_regular")) {
-            addItem({ regra: "ALIQUOTA_DIVERGENTE", severidade: "alta", titulo: "Alíquota de IBS/CBS diferente da vigente",
-              detalhe: `${ident}: alíquotas nominais de ${ano} — CBS ${aliq.pCBS ?? "referência"}%, IBS UF ${aliq.pIBSUF}%, IBS Mun ${aliq.pIBSMun}% (LC 214, arts. 343, 344 e 346).`,
+            const testeJanFev = nota.dhEmi >= "2027-01-01" && nota.dhEmi < INICIO_COBRANCA;
+            addItem({ regra: "ALIQUOTA_DIVERGENTE", severidade: testeJanFev ? "media" : "alta", titulo: "Alíquota de IBS/CBS diferente da vigente",
+              detalhe: `${ident}: alíquotas nominais de ${ano} — CBS ${aliq.pCBS ?? "referência"}%, IBS UF ${aliq.pIBSUF}%, IBS Mun ${aliq.pIBSMun}% (LC 214, arts. 343, 344 e 346).` + (testeJanFev ? " Desde 01/01/2027 o destaque deve usar CBS 10,4% e IBS 0,05% + 0,05% (Comunicado Conjunto RFB/CGIBS de 24/12/2026); como a cobrança só começa em 01/03/2027, o erro ainda não custa dinheiro, mas o emissor precisa ser corrigido antes de março." : ""),
               evidencia: errados.map(([k, g]) => `<${k}>${fx(g!.p, 4)}</${k}>`).join(" "),
               esperado: errados.map(([k, , e]) => `<${k}>${fx(e!, 4)}</${k}>`).join(" "),
               recomendacao: "Destaque a maior gera crédito indevido (risco de glosa); a menor, crédito perdido. Solicitar correção.", valor: vBCref });
@@ -862,15 +898,26 @@ export function ncmsParaConfirmarVigencia(notas: NotaRT[]): { ncm: string; data:
   }
   return [...out.values()];
 }
+// Raiz da API da Calculadora (RFB/CGIBS). Configurável por REFORMA_API_RAIZ: o ambiente beta foi fechado em
+// 14/12/2026 para a entrada em produção (jan/2027) e, fechado, devolve a página HTML do "Portal RTC" com HTTP 200.
+const API_CALC_RAIZ = (process.env.REFORMA_API_RAIZ || "https://consumo.tributos.gov.br/servico/calcular-tributos-consumo/api/calculadora").replace(/\/+$/, "");
+const API_CALCULADORA = `${API_CALC_RAIZ}/dados-abertos`;
+// Só aceita JSON: HTML com 200 (portal fora do ar/manutenção) NUNCA pode virar "válido"/"vigente".
+async function jsonOficial(r: Response, onde: string): Promise<any> {
+  const tipo = String(r.headers.get("content-type") || "");
+  if (!/json/i.test(tipo)) throw new Error(`Calculadora RFB fora do ar (devolveu ${tipo.split(";")[0] || "conteúdo"} em vez de dados em ${onde}) — mantidas as regras atuais; o robô tenta de novo sozinho`);
+  return r.json();
+}
 export async function consultarNcmVigenteNaDataApi(ncm: string, data: string): Promise<boolean> {
   const resp = await fetch(`${API_CALCULADORA}/ncm?ncm=${encodeURIComponent(ncm)}&data=${encodeURIComponent(data)}`, { signal: AbortSignal.timeout(20_000), headers: { Accept: "application/json" } });
   if (resp.status === 404) return false;
   if (!resp.ok) throw new Error(`Calculadora RFB respondeu HTTP ${resp.status}`);
+  await jsonOficial(resp, "ncm");
   return true;
 }
 // Listas oficiais completas (atualização a cada 15 dias).
 export async function baixarTabelasOficiaisApi(data: string) {
-  const get = async (u: string) => { const r = await fetch(`${API_CALCULADORA}/${u}`, { signal: AbortSignal.timeout(90_000), headers: { Accept: "application/json" } }); if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`); return r.json(); };
+  const get = async (u: string) => { const r = await fetch(`${API_CALCULADORA}/${u}`, { signal: AbortSignal.timeout(90_000), headers: { Accept: "application/json" } }); if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`); return jsonOficial(r, u.split("?")[0]); };
   const [ncms, classes, situacoes] = await Promise.all([get(`ncm/vigentes?data=${data}`), get(`classificacoes-tributarias/cbs-ibs?data=${data}`), get(`situacoes-tributarias/cbs-ibs?data=${data}&siglaDfe=NF-e`)]);
   return { data, ncms, classes, situacoes };
 }
@@ -891,14 +938,13 @@ export function paresParaValidar(notas: NotaRT[]): { cClassTrib: string; ncm: st
 }
 
 // Consulta oficial: Calculadora de Tributos (RFB/CGIBS), pública e sem autenticação.
-const API_CALCULADORA = "https://consumo.tributos.gov.br/servico/calcular-tributos-consumo/api/calculadora/dados-abertos";
 export async function consultarNcmAplicavelApi(cClassTrib: string, ncm: string, ano: number): Promise<boolean> {
   const hoje = new Date().toISOString().slice(0, 10);
   const data = `${ano}-12-31` < hoje ? `${ano}-12-31` : hoje;
   const url = `${API_CALCULADORA}/classificacoes-tributarias/ncm-aplicavel?cClassTrib=${encodeURIComponent(cClassTrib)}&ncm=${encodeURIComponent(ncm)}&dataOcorrenciaFatoGerador=${data}`;
   const resp = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { Accept: "application/json" } });
   if (!resp.ok) throw new Error(`Calculadora RFB respondeu HTTP ${resp.status}`);
-  const j: any = await resp.json();
+  const j: any = await jsonOficial(resp, "ncm-aplicavel");
   if (typeof j?.valido !== "boolean") throw new Error("Resposta inesperada da Calculadora RFB");
   return j.valido;
 }
@@ -951,12 +997,11 @@ export function conformidadeItem(nota: NotaRT, it: ItemRT, regime: RegimeFornece
 // ---- Robô de regras: versão da base da Receita, alíquotas oficiais e conferência do NOSSO cálculo ----
 // Tudo na API pública da Calculadora de Tributos (RFB/CGIBS), sem autenticação. Pedido do usuário (2026-11-30):
 // os robôs devem buscar sozinhos as regras novas e o cálculo do sistema tem que bater com o da Receita.
-const API_CALC_RAIZ = "https://consumo.tributos.gov.br/servico/calcular-tributos-consumo/api/calculadora";
 async function getOficial(caminho: string): Promise<any | null> {
   const r = await fetch(`${API_CALC_RAIZ}/${caminho}`, { signal: AbortSignal.timeout(25_000), headers: { Accept: "application/json" } });
   if (r.status === 404) return null; // "não encontrada" (ex.: alíquota de 2027 ainda não publicada)
   if (!r.ok) throw new Error(`Calculadora RFB respondeu HTTP ${r.status} em ${caminho.split("?")[0]}`);
-  return r.json();
+  return jsonOficial(r, caminho.split("?")[0]);
 }
 // Versão da base de regras da Calculadora (muda quando a Receita publica regra nova).
 export async function consultarVersaoRegrasApi(): Promise<{ versaoDb: string; dataVersaoDb: string; descricao: string; versaoApp: string }> {

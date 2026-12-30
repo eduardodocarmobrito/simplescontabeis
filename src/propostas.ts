@@ -60,7 +60,7 @@ function categoriaNcm(ncm: string | null): string | null {
 const REGRA_EXPLICA: Record<string, { titulo: string; consequencia: string }> = {
   BASE_DIVERGENTE: { titulo: "Base de cálculo do IBS/CBS fora da fórmula oficial", consequencia: "Com a base a menor, o crédito encolhe. Com a base a maior, há crédito inflado e <b>risco de glosa e multa</b> na fiscalização. A SEFAZ ainda não rejeita esse erro na emissão, então a nota passa e o problema fica com o comprador." },
   SEM_INCIDENCIA_EM_VENDA: { titulo: "Venda classificada como \"sem incidência\"", consequencia: "O fornecedor não destacou IBS/CBS numa venda comum. <b>Sem destaque não existe crédito.</b> Em 2027, com a CBS cheia, cada nota assim é dinheiro perdido." },
-  GRUPO_AUSENTE: { titulo: "Nota sem o grupo IBS/CBS", consequencia: "O grupo é obrigatório para fornecedor do regime normal desde 03/08/2026. <b>Sem destaque, o crédito de 2027 não tem documento.</b>" },
+  GRUPO_AUSENTE: { titulo: "Nota sem o grupo IBS/CBS", consequencia: "O grupo é obrigatório para fornecedor do regime normal desde 03/08/2026; a SEFAZ passa a rejeitar em 22/03/2027. <b>Sem destaque, o crédito (cobrança a partir de 01/03/2027) não tem documento.</b>" },
   SN_SEM_REGIME: { titulo: "Fornecedor do Simples sem informar o regime de IBS/CBS", consequencia: "O crédito fica limitado ao que o fornecedor paga no DAS. Vale negociar a opção pelo regime regular ou um <b>desconto no preço</b>." },
   NCM_NAO_VIGENTE: { titulo: "Produto com NCM vencido na data da emissão", consequencia: "Sem NCM vigente, a tributação do item fica sem amparo: <b>risco de glosa</b> do crédito." },
   NCM_INVALIDO: { titulo: "NCM inexistente", consequencia: "A classificação do produto não existe na tabela oficial: <b>risco de glosa</b> do crédito." },
@@ -70,6 +70,7 @@ const REGRA_EXPLICA: Record<string, { titulo: string; consequencia: string }> = 
   VALOR_DIVERGENTE: { titulo: "Valor do IBS/CBS não confere com base × alíquota", consequencia: "O crédito destacado está errado: <b>risco de glosa</b> ou crédito a menor." },
   CST_X_CCLASSTRIB: { titulo: "CST incompatível com a classificação tributária", consequencia: "Enquadramento inconsistente: o crédito fica <b>em risco</b>." },
   CCLASSTRIB_INEXISTENTE: { titulo: "Classificação tributária (cClassTrib) inexistente", consequencia: "Código que não existe na tabela oficial: o crédito fica <b>em risco</b>." },
+  IS_ANTES_DA_COBRANCA: { titulo: "Imposto Seletivo destacado antes de 01/03/2027", consequencia: "O IS só começa em março/2027 e ainda infla a base do IBS/CBS: <b>destaque errado</b>." },
 };
 const REGRA_CURTA: Record<string, string> = {
   BASE_DIVERGENTE: "base divergente", SEM_INCIDENCIA_EM_VENDA: "venda \"sem incidência\"", GRUPO_AUSENTE: "sem grupo IBS/CBS",

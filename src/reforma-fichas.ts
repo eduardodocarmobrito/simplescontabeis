@@ -24,10 +24,10 @@ const ITENS: { texto: string; regras?: string[]; verificavel?: (ctx: Ctx) => boo
   { texto: "NCM com 8 dígitos, vigente na data da emissão e compatível com o produto", regras: ["NCM_NAO_VIGENTE", "NCM_INVALIDO"], verificavel: () => true },
   { texto: "Grupo IBS/CBS preenchido em todos os itens (CST e cClassTrib)", regras: ["GRUPO_AUSENTE"], verificavel: (c) => c.regular, na: (c) => !c.regular },
   { texto: "CST/cClassTrib coerentes entre si e NCM autorizado para a classificação usada (validação na Calculadora oficial da RFB)", regras: ["CST_INEXISTENTE", "CCLASSTRIB_INEXISTENTE", "CST_X_CCLASSTRIB", "CCLASSTRIB_FORA_VIGENCIA", "CCLASSTRIB_MODELO", "NCM_FORA_ANEXO", "SEM_INCIDENCIA_EM_VENDA", "REDUCAO_ESQUECIDA", "CCLASSTRIB_FORA_LISTA"], verificavel: (c) => c.temGrupo, na: (c) => !c.regular && !c.temGrupo },
-  { texto: "Alíquotas do ano (2026: CBS 0,9% e IBS 0,1%, com redução/diferimento quando houver); base de cálculo e valores conferem com o total", regras: ["ALIQUOTA_DIVERGENTE", "VALOR_DIVERGENTE", "BASE_DIVERGENTE", "REDUCAO_INCOERENTE", "REDUCAO_NAO_INFORMADA", "TOTAL_DIVERGENTE"], verificavel: (c) => c.temGrupo, na: (c) => !c.regular && !c.temGrupo },
+  { texto: "Alíquotas do ano (2026: CBS 0,9% e IBS 0,1%; 2027: CBS 10,4% e IBS 0,05% + 0,05%, com redução/diferimento quando houver); base de cálculo e valores conferem com o total", regras: ["ALIQUOTA_DIVERGENTE", "VALOR_DIVERGENTE", "BASE_DIVERGENTE", "REDUCAO_INCOERENTE", "REDUCAO_NAO_INFORMADA", "TOTAL_DIVERGENTE"], verificavel: (c) => c.temGrupo, na: (c) => !c.regular && !c.temGrupo },
   { texto: "Fornecedor do Simples Nacional: regime de IBS/CBS identificado na nota (tpRegimeIBSCBS ou grupo gTribSN — NT 2026.005)", regras: ["SN_SEM_REGIME", "SN_OPCAO_INCONSISTENTE"], verificavel: (c) => c.simples, na: (c) => !c.simples },
   { texto: "ICMS: CST/CSOSN e benefício fiscal citado (isenção, redução de base, cBenef) compatíveis com o produto" },
-  { texto: "PIS/COFINS (até 2026): CST compatível e crédito identificado, quando o regime da empresa permitir" },
+  { texto: "PIS/COFINS (até 28/02/2027): CST compatível e crédito identificado, quando o regime da empresa permitir" },
   { texto: "Quantidade, preço, frete e condições iguais ao pedido/cotação" },
   { texto: "Manifestação do destinatário registrada e XML arquivado e enviado ao escritório" },
 ];

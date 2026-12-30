@@ -10099,18 +10099,19 @@ async function nfseModeloModal(m, opts){
     combo.querySelector('.combo-input').value = item.label;
   });
   const nmComboVal = cid=>document.querySelector('#'+cid+' .combo-value').value;
-  // Reforma Tributária: PIS e COFINS são extintos em 01/01/2027 (EC 132/2023, art. 126 do ADCT;
+  // Reforma Tributária: PIS e COFINS seriam extintos em 01/01/2027 — ADIADO para 01/03/2027 (acordo homologado no
+  // STF nas ADIs 8.053/8.071 e Comunicado Conjunto RFB/CGIBS de 24/12/2026: até 28/02/2027 PIS/COFINS seguem valendo) (EC 132/2023, art. 126 do ADCT;
   // LC 214/2025, arts. 509 e 542, que revogam as leis que instituem a retenção — Lei 10.833/2003 art.
   // 30). A retenção na fonte desses dois tributos fica sem objeto a partir dessa data (substituídos
   // pela CBS) — CSLL continua normal, não é alcançada pela reforma.
-  if(new Date() >= new Date('2027-01-01T00:00:00-03:00')){
+  if(new Date() >= new Date('2027-03-01T00:00:00-03:00')){
     document.getElementById('nmPctCofinsLabel').innerHTML = '⚠️ COFINS retido %';
     document.getElementById('nmPctPisLabel').innerHTML = '⚠️ PIS retido %';
     document.getElementById('nmPctCofins').style.borderColor = 'var(--debit)';
     document.getElementById('nmPctPis').style.borderColor = 'var(--debit)';
-    document.getElementById('nmPisCofinsExtintoAviso').innerHTML = `<p style="font-size:11.5px; color:var(--debit); margin:-4px 0 10px;">⚠️ PIS e COFINS foram extintos em 01/01/2027 pela Reforma Tributária (substituídos pela CBS) — a retenção na fonte desses dois tributos não se aplica mais. Zere "COFINS retido %" e "PIS retido %" neste modelo.</p>`;
+    document.getElementById('nmPisCofinsExtintoAviso').innerHTML = `<p style="font-size:11.5px; color:var(--debit); margin:-4px 0 10px;">⚠️ PIS e COFINS foram extintos em 01/03/2027 pela Reforma Tributária (substituídos pela CBS) — a retenção na fonte desses dois tributos não se aplica mais. Zere "COFINS retido %" e "PIS retido %" neste modelo.</p>`;
   } else {
-    document.getElementById('nmPisCofinsExtintoAviso').innerHTML = `<p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 10px;">A partir de 01/01/2027 PIS e COFINS são extintos pela Reforma Tributária (substituídos pela CBS) — a retenção de "COFINS retido %" e "PIS retido %" deixa de se aplicar a partir dessa data.</p>`;
+    document.getElementById('nmPisCofinsExtintoAviso').innerHTML = `<p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 10px;">A partir de 01/03/2027 PIS e COFINS são extintos pela Reforma Tributária (substituídos pela CBS; a data era 01/01/2027 e foi adiada — até 28/02/2027 a retenção continua normal) — a retenção de "COFINS retido %" e "PIS retido %" deixa de se aplicar a partir dessa data.</p>`;
   }
   function desenhaExigSuspensaWrap(){
     const wrap = document.getElementById('nmExigSuspensaWrap');
@@ -13434,8 +13435,8 @@ function rtSimplesNaoInformouHtml(f){
   if(f.regime!=='sn_indefinido' || !f.perda2027) return '';
   return `<div style="font-size:11px; line-height:1.35; white-space:normal; max-width:250px; margin:4px 0 0 auto; text-align:right;">
     <span style="display:inline-block; padding:1px 7px; border-radius:999px; border:1px solid rgba(208,138,27,.6); background:rgba(208,138,27,.14); color:#d08a1b; font-weight:600; white-space:nowrap;">⚠ regime não informado</span>
-    <div class="rt-mut" style="margin-top:3px;"><b>Nota:</b> o Simples é obrigado a informar e destacar o IBS/CBS a partir de 01/01/2027 (em 2026 é facultativo).</div>
-    <div class="rt-mut"><b>Recolhimento:</b> CBS a partir de 01/01/2027, dentro do DAS ou por fora para quem optou pelo regime regular${new Date().getFullYear()>=2029 ? '; IBS dentro do DAS de 2029 a 2033, de forma gradual' : ''}.</div>
+    <div class="rt-mut" style="margin-top:3px;"><b>Nota:</b> o Simples informa o regime na nota desde 16/11/2026 e fica dispensado de destacar o IBS/CBS até 28/02/2027 (cobrança adiada para 01/03/2027).</div>
+    <div class="rt-mut"><b>Recolhimento:</b> CBS a partir de 01/03/2027, dentro do DAS ou por fora para quem optou pelo regime regular${new Date().getFullYear()>=2029 ? '; IBS dentro do DAS de 2029 a 2033, de forma gradual' : ''}.</div>
   </div>`;
 }
 // Fornecedor que destaca o IBS/CBS a MENOR que o devido (base de cálculo ou alíquota menor): mostra, na coluna

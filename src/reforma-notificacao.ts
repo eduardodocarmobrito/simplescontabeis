@@ -40,6 +40,8 @@ const FUNDAMENTO: Record<string, string> = {
   SN_SEM_REGIME: "NT 2026.005 v1.00 (tpRegimeIBSCBS e gTribSN)",
   SN_OPCAO_INCONSISTENTE: "NT 2026.005 v1.00; LC 214/2025, art. 41 §3º",
   MEI_COM_IBSCBS: "NT 2026.005 v1.00 (CRT 4)",
+  IS_ANTES_DA_COBRANCA: "Comunicado Conjunto RFB/CGIBS de 24/12/2026 (destaque do IS a partir de 01/03/2027)",
+  VITEM_AUSENTE: "NT 2025.002 v1.60 (vItem obrigatório com o grupo IBSCBS desde 26/04/2027)",
 };
 
 function pagina(corpo: string, titulo: string, css: string, timbrado: string | null) {
