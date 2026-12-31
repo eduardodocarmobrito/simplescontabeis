@@ -18361,8 +18361,12 @@ async function renderFinMovTodos(){
       <style>
         /* Grade no estilo Sankhya: linhas e colunas riscadas, linha baixa, texto longo cortado com reticências (inteiro no balão). */
         .movGrade{border-collapse:collapse; table-layout:fixed; width:0;}
-        .movGrade th, .movGrade td{border:1px solid var(--rule); padding:6px 9px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
-        .movGrade thead th{user-select:none;}
+        .movGrade th, .movGrade td{border:1px solid var(--rule); padding:3px 8px; height:24px; line-height:17px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+        .movGrade thead th{user-select:none; text-transform:none; letter-spacing:0; font-family:inherit; font-size:12.5px; font-weight:600; height:28px;}
+        .movGrade thead th[data-movord]{cursor:pointer;}
+        .movGrade .movSeta{margin-left:4px; color:var(--accent-deep, #159873);}
+        .movGrade .tag{padding:1px 7px; font-size:11px;}
+        .movGrade .btn.small{padding:1px 9px; font-size:11.5px; min-height:0; line-height:16px;}
         .movGrade .movPuxa{position:absolute; top:0; right:0; width:7px; height:100%; cursor:col-resize;}
         .movGrade .movPuxa:hover, .movGrade .movPuxa.on{background:rgba(46,204,143,.6);}
         .movGrade thead th{position:sticky; top:0; z-index:2; background:var(--surface-2, var(--surface)); white-space:nowrap;}
@@ -18371,7 +18375,7 @@ async function renderFinMovTodos(){
         body.theme-glass .movGrade thead th{background:#1b2430; color:#e8eef5;}
         body.theme-glass .movGrade th, body.theme-glass .movGrade td{border-color:rgba(255,255,255,.16);}
       </style>
-      <table class="data-table movGrade" id="movTabela"><colgroup id="movCols"></colgroup><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
+      <table class="data-table movGrade" id="movTabela"><colgroup id="movCols"></colgroup><thead><tr><th></th><th data-movord="id" title="Clique para ordenar" style="text-align:right;">Nº<span class="movSeta"></span></th><th data-movord="empresa" title="Clique para ordenar">Empresa<span class="movSeta"></span></th><th data-movord="nf" title="Clique para ordenar" style="text-align:right;">Nº NF<span class="movSeta"></span></th><th data-movord="parceiro" title="Clique para ordenar">Cliente / Fornecedor<span class="movSeta"></span></th><th data-movord="natureza" title="Clique para ordenar">Natureza<span class="movSeta"></span></th><th data-movord="emissao" title="Clique para ordenar">Emissão<span class="movSeta"></span></th><th data-movord="venc" title="Clique para ordenar">Vencimento<span class="movSeta"></span></th><th data-movord="baixa" title="Clique para ordenar">Data baixa<span class="movSeta"></span></th><th data-movord="valor" title="Clique para ordenar" style="text-align:right;">Valor<span class="movSeta"></span></th><th data-movord="baixado" title="Clique para ordenar" style="text-align:right;">Baixado<span class="movSeta"></span></th><th data-movord="saldo" title="Clique para ordenar" style="text-align:right;">Saldo<span class="movSeta"></span></th><th data-movord="conta" title="Clique para ordenar">Conta<span class="movSeta"></span></th><th data-movord="sit" title="Clique para ordenar">Situação<span class="movSeta"></span></th><th data-movord="desc" title="Clique para ordenar">Descrição<span class="movSeta"></span></th><th></th></tr></thead>
         <tbody id="movTbody"><tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr></tbody></table>
     </div>
 `;
@@ -18410,7 +18414,14 @@ async function renderFinMovTodos(){
       if(f.dataDe && venc < f.dataDe) return false;
       if(f.dataAte && venc > f.dataAte) return false;
       return true;
-    }).sort((a,b)=>{ const va=a.vencimento||'', vb=b.vencimento||''; return va<vb?-1:(va>vb?1:(a.id-b.id)); });
+    });
+    // Ordenação pelo cabeçalho (clique alterna crescente/decrescente), como no Sankhya. Padrão: vencimento.
+    const chave = { id:i=>i.id, empresa:i=>(i.empresaNome||'').toLowerCase(), nf:i=>Number(finNumeroNf(i))||0, parceiro:i=>((i._tipo==='receber'?i.clienteNome:i.fornecedor)||'').toLowerCase(),
+      natureza:i=>(i.naturezaNome||'').toLowerCase(), emissao:i=>String(i.dataEmissaoNota||'').slice(0,10), venc:i=>String(i.vencimento||'').slice(0,10), baixa:i=>String((i._tipo==='receber'?i.dataRecebimento:i.dataPagamento)||'').slice(0,10),
+      valor:i=>i.valor||0, baixado:i=>finBaixado(i), saldo:i=>(i.valor||0)-finBaixado(i), conta:i=>(i.contaNome||'').toLowerCase(), sit:i=>!finFalta(i)?2:(String(i.vencimento||'').slice(0,10)<hoje?0:1), desc:i=>(i.descricao||'').toLowerCase() }[f.ordem||'venc'];
+    const sinal = f.ordemDesc ? -1 : 1;
+    vis.sort((a,b)=>{ const va=chave(a), vb=chave(b); return (va<vb?-1:(va>vb?1:0))*sinal || (a.id-b.id); });
+    box.querySelectorAll('[data-movord]').forEach(th=>{ th.querySelector('.movSeta').textContent = th.dataset.movord===(f.ordem||'venc') ? (f.ordemDesc?'▼':'▲') : ''; });
     const d = iso => iso ? String(iso).slice(0,10).split('-').reverse().join('/') : '—';
     const tb = document.getElementById('movTbody');
     tb.innerHTML = vis.length ? vis.map(i=>{ const rec = i._tipo==='receber', bx = finBaixado(i), saldo = (i.valor||0)-bx, falta = finFalta(i), venc = String(i.vencimento||'').slice(0,10);
@@ -18485,6 +18496,8 @@ async function renderFinMovTodos(){
   document.getElementById('movAte').addEventListener('change', e=>{ f.dataAte = e.target.value; pintar(); });
   document.getElementById('movBusca').addEventListener('input', e=>{ f.busca = e.target.value; pintar(); });
   document.getElementById('movConta').addEventListener('change', e=>{ f.conta = e.target.value; pintar(); });
+  box.querySelectorAll('[data-movord]').forEach(th=>th.addEventListener('click', ev=>{ if(ev.target.classList.contains('movPuxa')) return;
+    if((f.ordem||'venc')===th.dataset.movord) f.ordemDesc = !f.ordemDesc; else { f.ordem = th.dataset.movord; f.ordemDesc = false; } pintar(); }));
   document.getElementById("movHonorarios")?.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); });
   ['receber','pagar'].forEach(tipo=>{ const b = document.getElementById(tipo==='receber'?'movNovoReceber':'movNovoPagar'); if(!b) return;
     b.addEventListener('click', ()=>{
