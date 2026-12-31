@@ -21234,11 +21234,14 @@ async function honAsaasCardRender(){
       <h4 style="margin:16px 0 6px;">📤 Envio automático ao cliente</h4>
       <label class="checkbox-row"><input type="checkbox" id="haEnvio" ${c.envioBoleto?'checked':''} ${dis}> Enviar o boleto ao cliente sozinho (até 10 dias antes do vencimento)</label>
       <label class="checkbox-row"><input type="checkbox" id="haAvisoVenc" ${c.avisoVencimento?'checked':''} ${dis}> Lembrete no DIA do vencimento, com o boleto, para quem ainda não pagou</label>
-      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end;">
-        <div class="field" style="width:260px;"><label>Lembrete de atraso após (dias; 0 = não)</label><input id="haAtrasoDias" type="number" min="0" max="60" value="${c.avisoAtrasoDias}" ${dis}></div>
-        <label class="checkbox-row"><input type="checkbox" id="haWhats" ${c.envioWhatsapp?'checked':''} ${dis}> pelo WhatsApp (celular do cadastro da empresa)</label>
-        <label class="checkbox-row"><input type="checkbox" id="haEmail" ${c.envioEmail?'checked':''} ${dis}> por e-mail (e-mail do cadastro, pelo e-mail corporativo)</label>
+      <div class="row" style="gap:12px; flex-wrap:wrap;">
+        <div class="field" style="width:220px;"><label>Dia de vencimento dos boletos</label><input id="haDiaVenc" type="number" min="1" max="28" value="${c.diaVencimentoAtual}" ${dis}></div>
+        <div class="field" style="width:220px;"><label>Lembrete de atraso após (dias)</label><input id="haAtrasoDias" type="number" min="0" max="60" value="${c.avisoAtrasoDias}" ${dis}></div>
       </div>
+      <div style="font-size:12px; color:var(--ink-soft); margin:-4px 0 8px;">O dia de vencimento vale para todas as empresas com honorário${c.diasVencimentoDiferentes?` (hoje há empresas com dias diferentes: ${esc(c.diasVencimentoDiferentes)})`:''} e para os lançamentos ainda sem boleto; boleto já emitido não muda. Uma empresa específica pode ter outro dia em Honorários por empresa. Lembrete de atraso: 0 = não envia.</div>
+      <div style="font-weight:600; font-size:13px; margin-top:4px;">Enviar por:</div>
+      <label class="checkbox-row"><input type="checkbox" id="haWhats" ${c.envioWhatsapp?'checked':''} ${dis}> WhatsApp (celular do cadastro da empresa)</label>
+      <label class="checkbox-row"><input type="checkbox" id="haEmail" ${c.envioEmail?'checked':''} ${dis}> E-mail (e-mail do cadastro, pelo e-mail corporativo)</label>
       <div style="font-size:12px; color:var(--ink-soft);">Sai das 8h às 19h, uma vez por boleto e por tipo (nunca em dobro). Mensagem com valor, vencimento, linha digitável, link de Pix e o PDF do boleto. Empresa sem celular/e-mail fica marcada como "sem contato" no histórico abaixo.</div>
       <h4 style="margin:16px 0 6px;">⚖️ Negativação / protesto (Serasa, pelo Asaas)</h4>
       <label class="checkbox-row"><input type="checkbox" id="haProt" ${c.protestoAtivo?'checked':''} ${admin?dis:'disabled'}> Negativar sozinho o boleto vencido e não pago</label>
@@ -21277,7 +21280,7 @@ async function honAsaasCardRender(){
     const tipo = {boleto:'Boleto', vencimento:'Vence hoje', atraso:'Atraso'}, st = {enviado:'✅ enviado', erro:'❌ erro', sem_contato:'⚠️ sem contato'};
     el.innerHTML = ls.length ? `<table class="table"><thead><tr><th>Quando</th><th>Empresa</th><th>Tipo</th><th>Canal</th><th>Situação</th></tr></thead><tbody>${ls.slice(0,50).map(x=>`<tr><td>${esc(String(x.em||'').replace(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2}).*/,'$3/$2/$1 $4'))}</td><td>${esc(x.empresa)}</td><td>${tipo[x.tipo]||esc(x.tipo)}</td><td>${x.canal==='whatsapp'?'WhatsApp':'E-mail'}</td><td title="${esc(x.erro||x.destino||'')}">${st[x.status]||esc(x.status)}${x.erro?' — '+esc(x.erro):''}</td></tr>`).join('')}</tbody></table>` : '<span style="color:var(--ink-soft)">Nenhum envio ainda.</span>';
   }).catch(()=>{});
-  const haIds = ['haAuto','haDia','haMulta','haJuros','haAviso','haEnvio','haAvisoVenc','haAtrasoDias','haWhats','haEmail','haProt','haProtDias','haProtMin'];
+  const haIds = ['haAuto','haDia','haDiaVenc','haMulta','haJuros','haAviso','haEnvio','haAvisoVenc','haAtrasoDias','haWhats','haEmail','haProt','haProtDias','haProtMin'];
   const haVal = id => { const el = document.getElementById(id); return el ? (el.type==='checkbox' ? el.checked : el.value) : null; };
   const haNegIds = ()=>[...document.querySelectorAll('.haNeg:checked')].map(x=>Number(x.value));
   const haSnap = ()=>JSON.stringify([haIds.map(haVal), haNegIds()]);
@@ -21305,7 +21308,7 @@ async function honAsaasCardRender(){
     if(g('haProt').checked && !c.protestoAtivo && !confirmar(`Ligar a negativação automática? Boleto vencido há ${g('haProtDias').value} dias ou mais e não pago será negativado no Serasa pelo Asaas (com taxa do Asaas).`)) return;
     try{
       const body = { geracaoAutomatica: g('haAuto').checked, diaGeracao: Number(g('haDia').value)||1, multaPercentual: g('haMulta').value, jurosPercentual: g('haJuros').value, avisoAsaas: g('haAviso').checked,
-        envioBoleto: g('haEnvio').checked, avisoVencimento: g('haAvisoVenc').checked, avisoAtrasoDias: Number(g('haAtrasoDias').value)||0, envioWhatsapp: g('haWhats').checked, envioEmail: g('haEmail').checked };
+        ...(Number(g('haDiaVenc').value)!==c.diaVencimentoAtual ? { diaVencimentoTodas: Number(g('haDiaVenc').value) } : {}), envioBoleto: g('haEnvio').checked, avisoVencimento: g('haAvisoVenc').checked, avisoAtrasoDias: Number(g('haAtrasoDias').value)||0, envioWhatsapp: g('haWhats').checked, envioEmail: g('haEmail').checked };
       if(admin) Object.assign(body, { protestoAtivo: g('haProt').checked, protestoDias: Number(g('haProtDias').value), protestoValorMinimo: g('haProtMin').value, naoNegativar: haNegIds() });
       await api('/financeiro/honorarios-asaas/config', { method:'PUT', body });
       toast('Regras salvas.','ok');

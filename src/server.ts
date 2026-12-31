@@ -31333,6 +31333,8 @@ function honAsaasCfgPublica(cfg: any) {
     envioBoleto: !!cfg.envio_boleto, envioWhatsapp: !!cfg.envio_whatsapp, envioEmail: !!cfg.envio_email, avisoVencimento: !!cfg.aviso_vencimento, avisoAtrasoDias: Number(cfg.aviso_atraso_dias) || 0,
     protestoAtivo: !!cfg.protesto_ativo, protestoDias: Number(cfg.protesto_dias) || 30, protestoValorMinimo: Number(cfg.protesto_valor_minimo) || 0,
     naoNegativar: (sqlite.prepare(`SELECT h.empresa_id FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND h.nao_negativar = 1`).all(cfg.escritorio_id) as any[]).map((x) => x.empresa_id),
+    ...(() => { const ds = sqlite.prepare(`SELECT h.dia_vencimento d, COUNT(*) n FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND e.ativo = 1 AND h.ativo = 1 GROUP BY h.dia_vencimento ORDER BY n DESC`).all(cfg.escritorio_id) as any[];
+      return { diaVencimentoAtual: Number(ds[0]?.d) || 10, diasVencimentoDiferentes: ds.length > 1 ? ds.map((x) => `dia ${x.d}: ${x.n}`).join(", ") : "" }; })(),
     empresasHonorarios: (sqlite.prepare(`SELECT e.id, e.nome, e.cnpj, (COALESCE(e.cep,'') <> '' AND COALESCE(e.endereco,'') <> '') temEndereco FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND e.ativo = 1 AND h.ativo = 1 ORDER BY e.nome`).all(cfg.escritorio_id) as any[]) };
 }
 // Histórico dos envios automáticos (últimos 300) — pra conferir quem recebeu e quem ficou sem contato.
@@ -31402,6 +31404,13 @@ app.put("/api/financeiro/honorarios-asaas/config", blockCliente, requirePermissa
     };
     if (b.multaPercentual !== undefined) num(b.multaPercentual, 2, "Multa por atraso (limite legal do CDC: 2%)");
     if (b.jurosPercentual !== undefined) num(b.jurosPercentual, 1, "Juros ao mês (limite usual: 1%)");
+    // Dia de vencimento de TODAS as empresas com honorário + lançamentos ainda sem boleto (a partir de hoje). Boleto emitido não muda.
+    if (b.diaVencimentoTodas !== undefined) {
+      const d = Math.round(Number(b.diaVencimentoTodas));
+      if (!(d >= 1 && d <= 28)) throw new Error("Dia de vencimento: entre 1 e 28.");
+      sqlite.prepare(`UPDATE honorarios SET dia_vencimento = ?, updated_at = datetime('now') WHERE empresa_id IN (SELECT id FROM empresas WHERE escritorio_id = ?)`).run(d, user.escritorioId);
+      sqlite.prepare(`UPDATE honorarios_lancamentos SET vencimento = substr(vencimento, 1, 8) || ? WHERE status = 'pendente' AND asaas_payment_id IS NULL AND vencimento >= ? AND empresa_id IN (SELECT id FROM empresas WHERE escritorio_id = ?)`).run(String(d).padStart(2, "0"), honHojeSp(), user.escritorioId);
+    }
     const lig = (k: string, col: string) => { if (b[k] !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET ${col} = ? WHERE escritorio_id = ?`).run(b[k] ? 1 : 0, user.escritorioId); };
     lig("envioBoleto", "envio_boleto"); lig("envioWhatsapp", "envio_whatsapp"); lig("envioEmail", "envio_email"); lig("avisoVencimento", "aviso_vencimento");
     if (b.avisoAtrasoDias !== undefined) sqlite.prepare(`UPDATE honorarios_asaas_config SET aviso_atraso_dias = ? WHERE escritorio_id = ?`).run(Math.min(60, Math.max(0, Math.round(Number(b.avisoAtrasoDias)) || 0)), user.escritorioId);
