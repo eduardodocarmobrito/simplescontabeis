@@ -19276,7 +19276,7 @@ const ROTINAS_CATALOGO: { chave: string; grupo: string; nome: string; frequencia
   { chave: "reforma_tabelas", grupo: "Reforma Tributária", nome: "Tabelas oficiais IBS/CBS", frequencia: "Verifica a cada 6 h; baixa a cada 15 dias", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
   { chave: "reforma_regras", grupo: "Reforma Tributária", nome: "Robô de regras da Reforma", frequencia: "A cada 6 horas", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
   { chave: "reforma_notif", grupo: "Reforma Tributária", nome: "Notificação da auditoria ao cliente", frequencia: "A cada 1 hora", destino: "E-mail / WhatsApp do cliente" },
-  { chave: "integra_busca", grupo: "Integra Contador (Serpro)", nome: "Busca automática (DAS, declarações, SITFIS, caixa postal)", frequencia: "1× por dia, às 12h (SITFIS a cada 15 dias)", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
+  { chave: "integra_busca", grupo: "Integra Contador (Serpro)", nome: "Busca automática (DAS, declarações, SITFIS, caixa postal)", frequencia: "", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
   { chave: "das_nao_pago", grupo: "Integra Contador (Serpro)", nome: "DAS não pago", frequencia: "1× por mês, a partir do dia 23 às 08h", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
   { chave: "dctfweb", grupo: "Integra Contador (Serpro)", nome: "DCTFWeb transmitida (e-CAC)", frequencia: "1× por mês, no dia/hora configurado", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
   { chave: "pesquisa_pagamento", grupo: "Integra Contador (Serpro)", nome: "Pesquisa de pagamento (DAS/DARF)", frequencia: "Envio a cada 5 min; coleta a cada 1 min", destino: "WhatsApp do cliente" },
@@ -19305,8 +19305,29 @@ app.get("/api/rotinas", blockCliente, requireAdmin, (req, res) => {
   const info = sqlite.prepare(`SELECT ativo, dia_mes, mes_ultima_auto, ultima_execucao_em, token_cifrado FROM infosimples_config WHERE escritorio_id = ?`).get(user.escritorioId) as any;
   res.json({
     infosimples: { ativo: !!info?.ativo, temToken: !!info?.token_cifrado, diaMes: info?.dia_mes || 1, mesUltimaAuto: info?.mes_ultima_auto || null, ultimaExecucao: info?.ultima_execucao_em || null },
-    itens: ROTINAS_CATALOGO.map((r) => ({ ...r, ultimaEm: (ult.get(r.chave) as any)?.ultima_em || null, resultado: (ult.get(r.chave) as any)?.resultado || null, rodando: rotinaRodando.has(`${r.chave}:${user.escritorioId}`) })),
+    integraBusca: (() => { const c = sqlite.prepare(`SELECT busca_mensal_dia, busca_mensal_mes, sitfis_frequencia_dias FROM integracontador_config WHERE escritorio_id = 1`).get() as any; const ag = getAgendaBusca(1); return { diaMes: c?.busca_mensal_dia || null, mesUltima: c?.busca_mensal_mes || null, horas: ag.horas, dias: ag.dias, sitfisDias: c?.sitfis_frequencia_dias || 15 }; })(),
+    itens: ROTINAS_CATALOGO.map((r) => ({ ...r, ...(r.chave === "integra_busca" ? { frequencia: integraBuscaFrequenciaTexto() } : {}), ultimaEm: (ult.get(r.chave) as any)?.ultima_em || null, resultado: (ult.get(r.chave) as any)?.resultado || null, rodando: rotinaRodando.has(`${r.chave}:${user.escritorioId}`) })),
   });
+});
+function integraBuscaFrequenciaTexto(): string {
+  const c = sqlite.prepare(`SELECT busca_mensal_dia, sitfis_frequencia_dias FROM integracontador_config WHERE escritorio_id = 1`).get() as any;
+  const ag = getAgendaBusca(1), h = [...ag.horas].sort();
+  const sit = ` (SITFIS a cada ${c?.sitfis_frequencia_dias || 15} dias)`;
+  if (c?.busca_mensal_dia) return `1× por mês, a partir do dia ${c.busca_mensal_dia} às ${h[0] || "12:00"}${sit}`;
+  const nomes = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+  const dias = ag.dias.length === 7 ? "todo dia" : ag.dias.map((d) => nomes[d]).join(", ");
+  return `${dias}, às ${h.join(" e ") || "—"}${sit}`;
+}
+// Integra Contador: busca automática diária (agenda semanal da tela do Integra Contador) ou mensal (dia N).
+app.put("/api/rotinas/integra-busca", blockCliente, requireAdmin, (req, res) => {
+  const user = (req as any).user;
+  if (user.escritorioId !== 1) return res.status(403).json({ error: "A agenda do Integra Contador é do escritório principal." });
+  const dia = req.body?.diaMes == null || req.body.diaMes === "" ? null : Math.min(28, Math.max(1, Number(req.body.diaMes) || 1));
+  const a = agoraBrasilia(), mes = `${a.ano}-${String(a.mes).padStart(2, "0")}`;
+  // Ao ligar o mensal, o mês corrente conta como feito (a diária já rodou) — 1ª rodada mensal no mês seguinte.
+  const r = sqlite.prepare(`UPDATE integracontador_config SET busca_mensal_dia = ?, busca_mensal_mes = CASE WHEN ? IS NULL THEN busca_mensal_mes ELSE ? END WHERE escritorio_id = 1`).run(dia, dia, mes);
+  if (!r.changes) return res.status(400).json({ error: "Configure o Integra Contador primeiro." });
+  res.json({ ok: true, frequencia: integraBuscaFrequenciaTexto() });
 });
 app.put("/api/rotinas/infosimples", blockCliente, requireAdmin, (req, res) => {
   const user = (req as any).user;
@@ -22343,6 +22364,9 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS integracontador_busca_slots (slot TEXT P
 {
   const colsIc = sqlite.prepare(`PRAGMA table_info(integracontador_config)`).all() as any[];
   if (!colsIc.some((c) => c.name === "agenda_busca_json")) sqlite.exec(`ALTER TABLE integracontador_config ADD COLUMN agenda_busca_json TEXT`);
+  // Busca automática mensal (aba Buscas): dia do mês (NULL = segue a agenda semanal) + trava do mês já rodado.
+  if (!colsIc.some((c) => c.name === "busca_mensal_dia")) sqlite.exec(`ALTER TABLE integracontador_config ADD COLUMN busca_mensal_dia INTEGER`);
+  if (!colsIc.some((c) => c.name === "busca_mensal_mes")) sqlite.exec(`ALTER TABLE integracontador_config ADD COLUMN busca_mensal_mes TEXT`);
   // Cadência da Situação Fiscal (SITFIS): de quantos em quantos dias a busca automática rebusca a
   // Situação Fiscal de cada empresa. Padrão 7 (semanal) — é o passo mais lento/caro e uma foto do
   // momento, não precisa de todo dia. Controlado na tela do Integra Contador.
@@ -22417,6 +22441,18 @@ setInterval(() => {
   // 2) horário devido de hoje ainda não rodado
   const { data, hora, diaSemana } = agoraBrasiliaTextos();
   const agenda = getAgendaBusca(1);
+  // Modo MENSAL (aba Buscas): 1 rodada por mês, a partir do dia escolhido, no 1º horário da agenda.
+  const mensal = sqlite.prepare(`SELECT busca_mensal_dia, busca_mensal_mes FROM integracontador_config WHERE escritorio_id = 1`).get() as any;
+  if (mensal?.busca_mensal_dia) {
+    const mes = data.slice(0, 7), h = [...agenda.horas].sort()[0] || "12:00";
+    if (mensal.busca_mensal_mes === mes || Number(data.slice(8, 10)) < mensal.busca_mensal_dia || hora < h) return;
+    sqlite.prepare(`UPDATE integracontador_config SET busca_mensal_mes = ? WHERE escritorio_id = 1`).run(mes);
+    const slot = `${data} ${h}`;
+    if (sqlite.prepare(`SELECT 1 FROM integracontador_busca_slots WHERE slot = ?`).get(slot)) return;
+    sqlite.prepare(`INSERT INTO integracontador_busca_slots (slot) VALUES (?)`).run(slot);
+    integraContadorRodar(slot, (sqlite.prepare(`SELECT iniciada_em FROM integracontador_busca_slots WHERE slot = ?`).get(slot) as any).iniciada_em);
+    return;
+  }
   if (!agenda.dias.includes(diaSemana)) return;
   const devidos = agenda.horas.filter((h) => h <= hora).sort();
   for (const h of devidos) {

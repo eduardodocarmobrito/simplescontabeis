@@ -30106,6 +30106,11 @@ async function renderCfgBuscas(box){
       <div style="font-size:12.5px;"><span style="color:var(--ink-soft);">Frequência:</span> ${esc(i.frequencia)}</div>
       <div style="font-size:12.5px;"><span style="color:var(--ink-soft);">Sai para:</span> ${esc(i.destino)}</div>
       <div style="font-size:12px; color:var(--ink-soft);">${i.ultimaEm?('Última execução: '+fmtDateHora(i.ultimaEm)+(i.resultado?' — '+esc(i.resultado):'')):'Última execução: sem registro nesta tela'}</div>
+      ${i.chave==='integra_busca'?`<div class="row" style="gap:8px; align-items:flex-end; flex-wrap:wrap; margin-top:4px;">
+        <div class="field" style="margin:0; width:130px;"><label>Frequência</label><select id="cfgIcModo"><option value="diaria" ${d.integraBusca.diaMes?'':'selected'}>Diária</option><option value="mensal" ${d.integraBusca.diaMes?'selected':''}>Mensal</option></select></div>
+        <div class="field" style="margin:0; width:90px;" id="cfgIcDiaBox"><label>Dia (1–28)</label><input id="cfgIcDia" type="number" min="1" max="28" value="${d.integraBusca.diaMes||1}"></div>
+        <button class="btn small primary" id="cfgIcSalvar" disabled>Salvar</button><button class="btn small ghost" id="cfgIcCancelar" disabled>Cancelar</button>
+      </div><div style="font-size:11.5px; color:var(--ink-soft);">Horário: ${esc((d.integraBusca.horas||[]).slice().sort()[0]||'12:00')} (agenda da tela do Integra Contador).</div>`:''}
       ${i.executar?`<div style="margin-top:4px;"><button class="btn small ${i.rodando?'':'primary'} cfgBuscaRun" data-chave="${esc(i.chave)}" ${i.rodando?'disabled':''}>${i.rodando?'⏳ Rodando…':'▶ Buscar agora'}</button></div>`:''}
     </div>`;
   box.innerHTML = `
@@ -30121,6 +30126,15 @@ async function renderCfgBuscas(box){
     </div>
     ${grupos.map(g=>`<h3 style="margin:18px 0 8px; font-size:14px;">${esc(g)}</h3>
       <div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px;">${d.itens.filter(i=>i.grupo===g).map(card).join('')}</div>`).join('')}`;
+  (function(){
+    const modo = document.getElementById('cfgIcModo'); if(!modo) return;
+    const dia = document.getElementById('cfgIcDia'), box2 = document.getElementById('cfgIcDiaBox'), sv = document.getElementById('cfgIcSalvar'), cc = document.getElementById('cfgIcCancelar');
+    const orig = { modo: d.integraBusca.diaMes?'mensal':'diaria', dia: String(d.integraBusca.diaMes||1) };
+    const upd = ()=>{ box2.style.display = modo.value==='mensal'?'':'none'; const m = modo.value!==orig.modo || (modo.value==='mensal' && String(dia.value)!==orig.dia); sv.disabled = cc.disabled = !m; };
+    modo.addEventListener('change', upd); dia.addEventListener('input', upd); upd();
+    cc.addEventListener('click', ()=>{ modo.value = orig.modo; dia.value = orig.dia; upd(); });
+    sv.addEventListener('click', async ()=>{ try{ await api('/rotinas/integra-busca',{ method:'PUT', body:{ diaMes: modo.value==='mensal'?Number(dia.value):null } }); toast('Frequência salva.','ok'); renderCfgTab(); }catch(e){ toast(e.message,'err'); } });
+  })();
   const dia = document.getElementById('cfgBuscaDia'), sv = document.getElementById('cfgBuscaSalvar'), cc = document.getElementById('cfgBuscaCancelar');
   const mudou = ()=>{ const m = String(dia.value)!==String(inf.diaMes); sv.disabled = cc.disabled = !m; };
   dia.addEventListener('input', mudou);
