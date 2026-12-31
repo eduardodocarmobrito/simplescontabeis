@@ -18318,7 +18318,7 @@ async function renderFinMovTodos(){
   setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text');
   const ROT = { pendentes:'Pendentes', baixados:'Baixados', receitas:'Receitas', despesas:'Despesas', avencer:'A vencer', vencidos:'Vencidos' };
   const ligado = k => k==='avencer' ? f.prazo==='avencer' : k==='vencidos' ? f.prazo==='vencidos' : !!f[k];
-  const pintarChips = ()=>box.querySelectorAll('[data-movchip]').forEach(c=>{ const on = ligado(c.dataset.movchip); c.textContent = (on?'✓ ':'')+ROT[c.dataset.movchip]; c.style.background = on?'rgba(46,204,143,.18)':'transparent'; c.style.border = '1px solid '+(on?'rgba(46,204,143,.6)':'var(--rule)'); c.style.color = on?'var(--accent-deep)':'var(--ink-soft)'; c.style.fontWeight = on?'600':'400'; });
+  const pintarChips = ()=>box.querySelectorAll('[data-movchip]').forEach(c=>{ const on = ligado(c.dataset.movchip); c.textContent = (on?'✓ ':'')+ROT[c.dataset.movchip]; c.style.background = on?'rgba(46,204,143,.18)':'transparent'; c.style.border = '1px solid '+(on?'rgba(46,204,143,.6)':'var(--rule)'); c.style.color = on?'var(--ink)':'var(--ink-soft)'; c.style.fontWeight = on?'600':'400'; });
   let itens = [];
   function pintar(){
     pintarChips();
