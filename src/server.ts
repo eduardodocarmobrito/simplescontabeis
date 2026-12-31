@@ -27988,6 +27988,7 @@ app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financei
   const receber = sqlite.prepare(
     `SELECT r.id, r.empresa_id as empresaId, e.nome as empresaNome, r.descricao, r.cliente_nome as clienteNome, r.valor, r.vencimento, r.status, r.valor_pago as valorPago,
             r.data_recebimento as dataRecebimento, r.conta_id as contaId, c.nome as contaNome, n.nome as naturezaNome, td.nome as tipoDocumentoNome,
+            r.observacao, r.origem, r.tipo_documento_id as tipoDocumentoId, r.natureza_id as naturezaId, r.forma_pagamento_id as formaPagamentoId, r.nfe_documento_id as nfeDocumentoId,
             COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota
      FROM financeiro_receber r JOIN empresas e ON e.id = r.empresa_id
      LEFT JOIN financeiro_contas c ON c.id = r.conta_id
@@ -28000,6 +28001,7 @@ app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financei
   const pagar = sqlite.prepare(
     `SELECT p.id, p.empresa_id as empresaId, e.nome as empresaNome, p.descricao, p.fornecedor, p.valor, p.vencimento, p.status, p.valor_pago as valorPago,
             p.data_pagamento as dataPagamento, p.conta_id as contaId, c.nome as contaNome, n.nome as naturezaNome, td.nome as tipoDocumentoNome,
+            p.observacao, p.origem, p.tipo_documento_id as tipoDocumentoId, p.natureza_id as naturezaId, p.forma_pagamento_id as formaPagamentoId, p.nfe_documento_id as nfeDocumentoId,
             nd.data_emissao as dataEmissaoNota
      FROM financeiro_pagar p JOIN empresas e ON e.id = p.empresa_id
      LEFT JOIN financeiro_contas c ON c.id = p.conta_id
@@ -29709,6 +29711,41 @@ app.put("/api/financeiro/lancamentos/:id", blockCliente, requirePermissao("finan
   }
   honAsaasAoEditar("lancamento", existing, (req as any).user.escritorioId);
   res.json({ ok: true });
+});
+// Editar o título de honorário pela Movimentação Financeira (valor, vencimento, situação). Se o título tem boleto
+// no Asaas e mudou valor ou vencimento, o boleto antigo é cancelado e um novo é gerado na mesma chamada — a tela
+// avisa antes e mostra o boleto novo depois de salvar.
+app.post("/api/financeiro/lancamentos/:id/titulo", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user, id = Number(req.params.id);
+  const antes = sqlite.prepare(`SELECT * FROM honorarios_lancamentos WHERE id = ?`).get(id) as any;
+  if (!antes || !podeAcessarEmpresa(user, antes.empresa_id)) return res.status(404).json({ error: "Lançamento não encontrado." });
+  const b = req.body || {};
+  const valor = b.valor !== undefined ? Number(b.valor) : Number(antes.valor);
+  const vencimento = typeof b.vencimento === "string" && /^\d{4}-\d{2}-\d{2}$/.test(b.vencimento) ? b.vencimento : antes.vencimento;
+  let status = ["pendente", "pago", "cancelado"].includes(b.status) ? b.status : antes.status;
+  if (status === "pendente" && antes.status === "atrasado" && vencimento <= antes.vencimento) status = "atrasado"; // segue atrasado se o vencimento não foi adiado
+  if (!(valor >= 0) || !Number.isFinite(valor)) return res.status(400).json({ error: "Valor inválido." });
+  if (antes.asaas_payment_id && HON_ASAAS_PAGOS.includes(antes.asaas_status) && (valor !== Number(antes.valor) || vencimento !== antes.vencimento || status !== "pago"))
+    return res.status(400).json({ error: "O boleto deste título já foi pago no Asaas — não dá pra alterar valor, vencimento ou situação." });
+  const dataPagamento = status === "pago" ? (b.dataPagamento || antes.data_pagamento || honHojeSp()) : null;
+  sqlite.prepare(`UPDATE honorarios_lancamentos SET valor = ?, vencimento = ?, status = ?, data_pagamento = ?, observacao = ? WHERE id = ?`)
+    .run(valor, vencimento, status, dataPagamento, b.observacao !== undefined ? String(b.observacao || "") : antes.observacao, id);
+  if (status !== antes.status && (status === "pago" || status === "cancelado") && (antes.status === "pendente" || antes.status === "atrasado")) {
+    if (!honorariosLancamentosEmAberto(antes.empresa_id).some((h) => h.status === "atrasado")) void honorariosRoboLiberarEmpresa(antes.empresa_id).catch(() => {});
+  }
+  const mudouBoleto = valor !== Number(antes.valor) || vencimento !== antes.vencimento;
+  const tinhaBoletoAberto = !!antes.asaas_payment_id && ["pendente", "atrasado"].includes(antes.status);
+  let boletoNovo = false, aviso: string | null = null;
+  if (tinhaBoletoAberto && (status === "pendente" || status === "atrasado") && mudouBoleto) {
+    try {
+      await honAsaasCancelarBoleto("lancamento", id, user.escritorioId);
+      await honAsaasGerarBoleto("lancamento", id, user.escritorioId);
+      boletoNovo = true;
+    } catch (e: any) { aviso = "Título salvo, mas o boleto novo não foi gerado: " + String(e.message || e); }
+  } else honAsaasAoEditar("lancamento", antes, user.escritorioId);
+  const depois = sqlite.prepare(`SELECT * FROM honorarios_lancamentos WHERE id = ?`).get(id) as any;
+  if (boletoNovo && depois.asaas_erro) aviso = "Boleto novo gerado, mas o PDF ainda não veio do Asaas: " + depois.asaas_erro;
+  res.json({ ok: true, boletoNovo, temBoleto: !!(depois.boleto_path && fs.existsSync(depois.boleto_path)), aviso, item: depois });
 });
 // Upload do boleto (PDF) de um lançamento específico — anexado à mão todo mês; é o que o robô de
 // cobrança manda quando "Enviar o boleto automaticamente" estiver ligado.
@@ -31691,7 +31728,9 @@ app.post("/api/financeiro/honorarios-asaas/enviar/:alvo/:id", blockCliente, requ
   if (!l || !podeAcessarEmpresa(user, l.row.empresa_id)) return res.status(404).json({ error: "Cobrança não encontrada." });
   const cfg = honAsaasCfg(user.escritorioId);
   const tipo = (l.row.asaas_vencimento || l.row.vencimento) < honHojeSp() ? "atraso" : "boleto";
-  const r = await honEnviarCobranca(alvo, l.row.id, user.escritorioId, tipo, { ...cfg, envio_whatsapp: cfg.envio_whatsapp, envio_email: cfg.envio_email }, true);
+  // canal (opcional): manda só por WhatsApp ou só por e-mail, mesmo que a configuração tenha os dois ligados/desligados.
+  const canal = req.body?.canal === "whatsapp" || req.body?.canal === "email" ? req.body.canal : null;
+  const r = await honEnviarCobranca(alvo, l.row.id, user.escritorioId, tipo, { ...cfg, envio_whatsapp: canal ? (canal === "whatsapp" ? 1 : 0) : cfg.envio_whatsapp, envio_email: canal ? (canal === "email" ? 1 : 0) : cfg.envio_email }, true);
   if (!r.enviados.length) return res.status(400).json({ error: r.erros.join(" | ") || "Nenhum canal ligado (WhatsApp/e-mail) ou empresa sem contato." });
   res.json({ ok: true, ...r });
 });

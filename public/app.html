@@ -18035,10 +18035,12 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
     </div>
     <div class="field"><label>Observação (opcional)</label><textarea id="mflObs" rows="2">${item&&item.observacao?esc(item.observacao):''}</textarea></div>
     <div class="modal-actions">
+      ${item && finFalta(item) ? `<button class="btn" id="mflRenegociar" style="margin-right:auto;" title="Trocar este título por parcelas novas (acordo)">Renegociar…</button>` : ''}
       <button class="btn" id="mflCancel">Cancelar</button>
       <button class="btn primary" id="mflSalvar">Salvar</button>
     </div>
   `);
+  { const br = document.getElementById('mflRenegociar'); if(br) br.addEventListener('click', ()=>{ closeModal(); finRenegociarModal(basePath, tipo, item, onSaved); }); }
   setupDatePicker('mflVencimento','mflVencimento_text');
   const cadSel = document.getElementById('mflCadastro');
   if(cadSel) cadSel.addEventListener('change', ()=>{ if(cadSel.value) document.getElementById('mflTerceiro').value = cadSel.value; });
@@ -18092,6 +18094,80 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
       toast('Lançamento salvo.','ok');
       onSaved();
     }catch(e){ toast(e.message,'err'); }
+  });
+}
+// Boleto do honorário em tela (depois de salvar/gerar): imprimir e mandar pro cliente por WhatsApp ou e-mail.
+function finBoletoTelaModal(lancId, empresaNome, aviso){
+  const url = '/api/financeiro/lancamentos/'+lancId+'/boleto';
+  openModal(`
+    <h3>Boleto — ${esc(empresaNome||'')}</h3>
+    ${aviso?`<p style="font-size:12.5px; color:var(--ink-soft); margin:-4px 0 10px;">${esc(aviso)}</p>`:''}
+    <iframe src="${url}" style="width:100%; height:62vh; border:1px solid var(--rule); border-radius:8px; background:#fff;"></iframe>
+    <div class="modal-actions">
+      <a class="btn" href="${url}" target="_blank" rel="noopener" style="margin-right:auto;">🖨️ Abrir para imprimir</a>
+      <button class="btn" data-bolcanal="whatsapp">Enviar por WhatsApp</button>
+      <button class="btn" data-bolcanal="email">Enviar por e-mail</button>
+      <button class="btn primary" id="bolFechar">Fechar</button>
+    </div>`, 900);
+  document.getElementById('bolFechar').addEventListener('click', closeModal);
+  document.querySelectorAll('[data-bolcanal]').forEach(b=>b.addEventListener('click', async ()=>{
+    const canal = b.dataset.bolcanal, rot = canal==='whatsapp' ? 'WhatsApp' : 'e-mail';
+    if(!confirmar(`Enviar este boleto para ${empresaNome} por ${rot} agora?`)) return;
+    const txt = b.textContent; b.disabled = true; b.textContent = 'Enviando…';
+    try{ await api('/financeiro/honorarios-asaas/enviar/lancamento/'+lancId, { method:'POST', body:{ canal } }); toast('Boleto enviado por '+rot+'.','ok'); b.textContent = '✓ Enviado por '+rot; }
+    catch(e){ toast(e.message,'err'); b.disabled = false; b.textContent = txt; }
+  }));
+}
+// Editar o título de honorário (valor, vencimento, situação) direto da Movimentação Financeira.
+function finHonorarioTituloModal(l, onSaved){
+  const aberto = l.status==='pendente' || l.status==='atrasado';
+  const temBoletoAsaas = !!l.asaas_payment_id, temPdf = !!l.boleto_path;
+  const comp = String(l.competencia||'').split('-').reverse().join('/');
+  openModal(`
+    <h3>Editar título — honorários ${esc(comp)}</h3>
+    <p style="font-size:13px; margin:-4px 0 12px;"><b>${esc(l.empresaNome||'')}</b></p>
+    ${temBoletoAsaas && aberto ? `<div style="border:1px solid #e0b252; background:rgba(224,178,82,.14); border-radius:8px; padding:10px 12px; font-size:12.5px; margin-bottom:12px;">⚠️ Este título tem <b>boleto amarrado</b>. Se você alterar o <b>valor</b> ou o <b>vencimento</b>, o boleto antigo será <b>cancelado (baixado/excluído)</b> e um <b>novo boleto</b> será gerado ao salvar.</div>` : ''}
+    <div class="row">
+      <div class="field" style="width:170px;"><label>Valor (R$)</label><input id="mhtValor" type="number" step="0.01" min="0" value="${l.valor}"></div>
+      <div class="field" style="width:180px;">${dateFieldHtml('mhtVenc','Vencimento', l.vencimento||'')}</div>
+      <div class="field" style="width:170px;"><label>Situação</label><select id="mhtStatus">
+        <option value="pendente" ${aberto?'selected':''}>Pendente</option><option value="pago" ${l.status==='pago'?'selected':''}>Recebido</option><option value="cancelado" ${l.status==='cancelado'?'selected':''}>Cancelado</option></select></div>
+    </div>
+    <div class="field" id="mhtPagBox" style="width:180px;">${dateFieldHtml('mhtPag','Data do recebimento', l.data_pagamento||'')}</div>
+    <div class="field"><label>Observação (opcional)</label><textarea id="mhtObs" rows="2">${esc(l.observacao||'')}</textarea></div>
+    <div class="modal-actions">
+      ${temPdf ? `<button class="btn" id="mhtVer" style="margin-right:auto;">Ver boleto / enviar</button>` : (aberto && !temBoletoAsaas ? `<button class="btn" id="mhtGerar" style="margin-right:auto;" title="Gera o boleto na conta Asaas do escritório">🏦 Gerar boleto</button>` : '')}
+      <button class="btn" id="mhtCancel">Cancelar</button>
+      <button class="btn primary" id="mhtSalvar" disabled>Salvar</button>
+    </div>`);
+  setupDatePicker('mhtVenc','mhtVenc_text'); setupDatePicker('mhtPag','mhtPag_text');
+  const v = id=>document.getElementById(id).value;
+  const estado = ()=>JSON.stringify([Number(v('mhtValor')), v('mhtVenc'), v('mhtStatus'), v('mhtPag'), v('mhtObs')]);
+  const inicial = estado(), btnS = document.getElementById('mhtSalvar');
+  const atualizar = ()=>{ document.getElementById('mhtPagBox').style.display = v('mhtStatus')==='pago' ? '' : 'none'; btnS.disabled = estado()===inicial; };
+  ['mhtValor','mhtVenc','mhtVenc_text','mhtStatus','mhtPag','mhtPag_text','mhtObs'].forEach(id=>{ const el=document.getElementById(id); if(el){ el.addEventListener('input', atualizar); el.addEventListener('change', atualizar); } });
+  atualizar();
+  document.getElementById('mhtCancel').addEventListener('click', closeModal);
+  const bVer = document.getElementById('mhtVer'); if(bVer) bVer.addEventListener('click', ()=>finBoletoTelaModal(l.id, l.empresaNome));
+  const bGer = document.getElementById('mhtGerar'); if(bGer) bGer.addEventListener('click', async ()=>{
+    bGer.disabled = true; bGer.textContent = 'Gerando…';
+    try{ const r = await api('/financeiro/lancamentos/'+l.id+'/boleto-asaas', { method:'POST' }); onSaved();
+      if(r.item && r.item.boleto_path) finBoletoTelaModal(l.id, l.empresaNome, 'Boleto gerado.'); else { closeModal(); toast('Boleto gerado, mas o PDF ainda não veio'+(r.item&&r.item.asaas_erro?': '+r.item.asaas_erro:'.'),'err'); } }
+    catch(e){ toast(e.message,'err'); bGer.disabled = false; bGer.textContent = '🏦 Gerar boleto'; }
+  });
+  btnS.addEventListener('click', async ()=>{
+    const valor = Number(v('mhtValor')), vencimento = v('mhtVenc'), status = v('mhtStatus');
+    if(!(valor>0) || !vencimento){ toast('Informe o valor e o vencimento.','err'); return; }
+    const troca = temBoletoAsaas && aberto && status==='pendente' && (valor!==Number(l.valor) || vencimento!==l.vencimento);
+    if(troca && !confirmar('Este título tem boleto amarrado.\n\nO boleto antigo será CANCELADO (o cliente não consegue mais pagar por ele) e um NOVO boleto será gerado com o valor e o vencimento informados.\n\nContinuar?')) return;
+    if(temBoletoAsaas && aberto && status==='cancelado' && !confirmar('Cancelar o título também cancela o boleto amarrado a ele. Continuar?')) return;
+    btnS.disabled = true; btnS.textContent = troca ? 'Gerando boleto novo…' : 'Salvando…';
+    try{
+      const r = await api('/financeiro/lancamentos/'+l.id+'/titulo', { method:'POST', body:{ valor, vencimento, status, dataPagamento: v('mhtPag')||null, observacao: v('mhtObs').trim() } });
+      onSaved();
+      if(r.boletoNovo && r.temBoleto) finBoletoTelaModal(l.id, l.empresaNome, r.aviso || 'Boleto antigo cancelado e boleto novo gerado. Você pode imprimir ou enviar ao cliente.');
+      else { closeModal(); toast(r.aviso || 'Título salvo.', r.aviso?'err':'ok'); }
+    }catch(e){ toast(e.message,'err'); btnS.disabled = false; btnS.textContent = 'Salvar'; }
   });
 }
 // Renegociar: título vencido vira N parcelas novas (acordo com juros/multa, prazo maior etc.) — o
@@ -18453,14 +18529,16 @@ async function renderFinMovTodos(){
         <td style="white-space:nowrap;">${d(i.dataEmissaoNota)}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="white-space:nowrap;">${d(rec?i.dataRecebimento:i.dataPagamento)}</td>
         <td style="text-align:right; white-space:nowrap; color:${rec?'#059669':'var(--debit)'};">${fmtMoney(i.valor||0)}</td><td style="text-align:right; white-space:nowrap;">${bx?fmtMoney(bx):'—'}</td><td style="text-align:right; white-space:nowrap; font-weight:600;">${saldo>0.004?fmtMoney(saldo):'—'}</td>
         <td title="${esc(i.contaNome||'')}">${esc(i.contaNome||'—')}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td><td class="movCorta" title="${esc(i.descricao||'')}">${esc(i.descricao||'')}</td>
-        <td>${i._hon?`<button class="btn small" data-movhon="1" title="Abrir os boletos de honorários (gerar boleto, anexar, marcar pago)">Abrir</button>`:`<button class="btn small" data-movabrir="${i._tipo}" data-movid="${i.id}" title="Abrir em ${rec?'A Receber':'A Pagar'} para baixar, editar ou renegociar">Abrir</button>`}</td></tr>`; }).join('')
+        <td><button class="btn small" data-moveditar="${i._hon?'hon':i._tipo}" data-movid="${i.id}" title="Editar o título: valor, vencimento, situação, renegociar${i._hon?', boleto':''}">Editar</button></td></tr>`; }).join('')
       : `<tr><td colspan="16"><div class="empty-state">Nenhum título com esses filtros.</div></td></tr>`;
     // Clique na linha marca/desmarca; a marca continua depois de filtrar ou reordenar.
     tb.querySelectorAll('tr[data-movlinha]').forEach(tr=>{ if(tr.dataset.movlinha===movLinhaSel) tr.classList.add('movSel');
       tr.addEventListener('click', ev=>{ if(ev.target.closest('button')) return; const era = tr.classList.contains('movSel');
         tb.querySelectorAll('tr.movSel').forEach(x=>x.classList.remove('movSel')); movLinhaSel = era ? '' : tr.dataset.movlinha; if(!era) tr.classList.add('movSel'); }); });
-    tb.querySelectorAll('[data-movhon]').forEach(b=>b.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); }));
-    tb.querySelectorAll('[data-movabrir]').forEach(b=>b.addEventListener('click', ()=>{ const alvo = b.dataset.movabrir==='receber' ? FIN_RECEBER_EMPRESA_FILTRO : FIN_PAGAR_EMPRESA_FILTRO; const it = itens.find(x=>!x._hon && x._tipo===b.dataset.movabrir && String(x.id)===b.dataset.movid); alvo.busca = it ? (finNumeroNf(it)!=='—' ? finNumeroNf(it) : (it.clienteNome||it.fornecedor||'')) : ''; alvo.situacao=''; if(it && it.empresaId) FIN_EMPRESA_SELECIONADA = it.empresaId; FIN_MOV_MODO = b.dataset.movabrir; renderFinTabs(); }));
+    tb.querySelectorAll('[data-moveditar]').forEach(b=>b.addEventListener('click', ()=>{ const k = b.dataset.moveditar;
+      const it = itens.find(x=>String(x.id)===b.dataset.movid && (k==='hon' ? x._hon : (!x._hon && x._tipo===k))); if(!it) return;
+      if(k==='hon') finHonorarioTituloModal(it._raw, carregar);
+      else finLancamentoModal('/financeiro/empresas/'+it.empresaId, k, it, carregar); }));
     const soma = (arr,fn)=>arr.reduce((s,i)=>s+fn(i),0);
     const rec = vis.filter(i=>i._tipo==='receber'), desp = vis.filter(i=>i._tipo==='pagar');
     // Totais no topo: acompanham os filtros aplicados (o que está na grade é o que está somado).
@@ -18507,7 +18585,7 @@ async function renderFinMovTodos(){
         itens = [...r.items.map(i=>({...i,_tipo:'receber',empresaId:f.empresa,empresaNome:nome})), ...p.items.map(i=>({...i,_tipo:'pagar',empresaId:f.empresa,empresaNome:nome}))]; }
       // Honorários por empresa: cada lançamento do mês entra aqui como RECEITA (a receber) do escritório.
       try{ const h = await api('/financeiro/lancamentos');
-        itens.push(...h.items.filter(l=>f.empresa==='todas' || l.empresa_id===f.empresa).map(l=>({ _tipo:'receber', _hon:true, id:l.id, empresaId:l.empresa_id, empresaNome:l.empresaNome, clienteNome:l.empresaNome,
+        itens.push(...h.items.filter(l=>f.empresa==='todas' || l.empresa_id===f.empresa).map(l=>({ _tipo:'receber', _hon:true, _raw:l, id:l.id, empresaId:l.empresa_id, empresaNome:l.empresaNome, clienteNome:l.empresaNome,
           descricao:'Honorários contábeis '+String(l.competencia||'').split('-').reverse().join('/'), naturezaNome:'Honorários', valor:l.valor, vencimento:l.vencimento, status:l.status,
           valorPago: l.status==='pago' ? l.valor : 0, dataRecebimento:l.data_pagamento, contaNome: l.asaas_payment_id ? 'Asaas' : null })));
       }catch(_){}
