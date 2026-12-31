@@ -5914,6 +5914,7 @@ const EMP_CHECK_GRUPOS = [
   { id:'setores', label:'Setores' },
   { id:'documentos', label:'Documentos' },
   { id:'cadastro', label:'Cadastro básico' },
+  { id:'prefeitura', label:'Portal Prefeitura (Redenção)' },
 ];
 async function renderEmpresasChecklist(){
   const box = document.getElementById('empresasContent');
@@ -5926,6 +5927,8 @@ async function renderEmpresasChecklist(){
     <div class="tabs" style="margin-bottom:0;">
       ${EMP_CHECK_GRUPOS.map(g=>`<div class="tab" data-checkgrupo="${g.id}">${esc(g.label)}</div>`).join('')}
     </div>
+    <div id="checkPrefBox" style="display:none; margin-top:12px;"></div>
+    <div id="checkNormal">
     <div class="row" style="gap:12px; align-items:center; flex-wrap:wrap; margin:10px 0;">
       <div class="field" style="max-width:360px; flex:1; min-width:240px; margin:0;"><input type="text" id="checkBusca" placeholder="Buscar por nome ou CNPJ…" autocomplete="off" value="${esc(EMP_CHECK_BUSCA)}"></div>
       <div class="tabs" style="margin:0;" id="checkFlagTabs">
@@ -5936,6 +5939,7 @@ async function renderEmpresasChecklist(){
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table"><thead id="checkHead"></thead><tbody id="checkBody"></tbody></table>
+    </div>
     </div>
   `;
   box.querySelectorAll('[data-checkgrupo]').forEach(t=>t.addEventListener('click', ()=>{ EMP_CHECK_GRUPO=t.dataset.checkgrupo; pintarGrupo(); }));
@@ -6016,6 +6020,11 @@ async function renderEmpresasChecklist(){
 
   function pintarGrupo(){
     document.querySelectorAll('[data-checkgrupo]').forEach(t=>t.classList.toggle('active', t.dataset.checkgrupo===EMP_CHECK_GRUPO));
+    // Sub-aba "Portal Prefeitura (Redenção)": não é grade de Sim/Não — mostra a tela de acessos ao portal (veio de Configurações).
+    const ehPref = EMP_CHECK_GRUPO==='prefeitura', prefBox = document.getElementById('checkPrefBox');
+    document.getElementById('checkNormal').style.display = ehPref ? 'none' : '';
+    prefBox.style.display = ehPref ? '' : 'none';
+    if(ehPref){ prefBox.innerHTML = '<div class="empty-state">Carregando…</div>'; renderCfgPrefeituraRedencao(prefBox).catch(e=>{ prefBox.innerHTML = `<div class="empty-state" style="color:var(--debit)">${esc(e.message)}</div>`; }); return; }
     const head = document.getElementById('checkHead');
     const grupo = EMP_CHECK_GRUPO;
     let colunas = [];
@@ -29707,7 +29716,6 @@ const CFG_ABAS_TODAS = [
   { id:'envio-docs', label:'Envio de documentos' },
   { id:'atendimento', label:'Atendimento' },
   { id:'certidoes', label:'Certidões (Infosimples)' },
-  { id:'prefeitura-redencao', label:'Portal Prefeitura (Redenção)' },
   { id:'buscas', label:'Buscas', soAdmin:true },
   { id:'assinatura-plataforma', label:'Assinatura da plataforma' },
   { id:'identidade', label:'Identidade Visual', soAdmin:true },
@@ -29954,7 +29962,6 @@ async function renderCfgTab(){
     else if(CFG_TAB==='envio-docs') await renderCfgEnvioDocs(box);
     else if(CFG_TAB==='atendimento') await renderCfgAtendimento(box);
     else if(CFG_TAB==='certidoes') await renderCfgCertidoes(box);
-    else if(CFG_TAB==='prefeitura-redencao') await renderCfgPrefeituraRedencao(box);
     else if(CFG_TAB==='buscas') await renderCfgBuscas(box);
     else if(CFG_TAB==='identidade') await renderCfgIdentidade(box);
     else if(CFG_TAB==='senhas') await renderCfgSenhas(box);

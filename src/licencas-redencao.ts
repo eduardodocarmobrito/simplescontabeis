@@ -60,7 +60,7 @@ async function logar(page: any, cnpj: string, senha: string): Promise<void> {
   await page.waitForTimeout(3500);
   if (!/\/empresadigital\/(home\.jsf|pages\/)/.test(page.url())) {
     const aviso = await page.evaluate(() => (document.querySelector(".ui-messages-error, .ui-growl-message, .alert-danger, .ui-message-error")?.textContent || "").trim()).catch(() => "");
-    throw new LoginRedencaoFalhouError(`O portal da prefeitura recusou o login${aviso ? ` ("${aviso.slice(0, 150)}")` : ""}. Confira o CNPJ e a senha em Configurações › Portal Prefeitura (Redenção) — teste a mesma senha no site da prefeitura.`);
+    throw new LoginRedencaoFalhouError(`O portal da prefeitura recusou o login${aviso ? ` ("${aviso.slice(0, 150)}")` : ""}. Confira o CNPJ e a senha em Empresas › Checklist › Portal Prefeitura (Redenção) — teste a mesma senha no site da prefeitura.`);
   }
 }
 

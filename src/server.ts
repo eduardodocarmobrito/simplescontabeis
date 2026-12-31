@@ -19709,7 +19709,7 @@ if (!(sqlite.prepare(`PRAGMA table_info(empresa_licenca_redencao_config)`).all()
 const REDENCAO_DIAG_DIR = path.join(path.dirname(UPLOADS_DIR), "redencao-diagnostico");
 async function redencaoExtratoEmpresa(empresaId: number, browser?: any): Promise<{ ok: boolean; taxas: number; abertas: number; erro?: string }> {
   const cfg = sqlite.prepare(`SELECT * FROM empresa_licenca_redencao_config WHERE empresa_id = ?`).get(empresaId) as any;
-  if (!cfg) return { ok: false, taxas: 0, abertas: 0, erro: "Cadastre o CNPJ e a senha em Configurações › Portal Prefeitura (Redenção)." };
+  if (!cfg) return { ok: false, taxas: 0, abertas: 0, erro: "Cadastre o CNPJ e a senha em Empresas › Checklist › Portal Prefeitura (Redenção)." };
   const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
   try {
     const { taxas } = await licencasRedencao.consultarExtratoRedencao(cfg.cnpj_login, nfse.decifrarTexto(cfg.senha_cifrada), { browserExterno: browser, diagnosticoDir: REDENCAO_DIAG_DIR });
