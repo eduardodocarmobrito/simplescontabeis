@@ -7702,10 +7702,26 @@ async function abrirGrade(atribuicaoId, souCliente){
 
   if(grade.length){
     const tbody = document.getElementById('gradeBody');
+    // Anos passados RECOLHIDOS (clique no separador abre). Solicitação é da competência anterior: em janeiro o ano
+    // que passou ainda fica aberto (dezembro está sendo cobrado); a partir de fevereiro ele recolhe.
+    const hj = new Date().toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'});
+    const anoRef = Number(hj.slice(5,7))===1 ? Number(hj.slice(0,4))-1 : Number(hj.slice(0,4));
+    const nCol = 1 + (grade[0]?.slots?.length||0);
+    const contAno = {}; grade.forEach(p=>{ contAno[p.ano]=(contAno[p.ano]||0)+1; });
+    let anoVisto = null;
     tbody.innerHTML = grade.map(p=>{
       const cobrada = p.mes && manuaisSet.has(`${p.ano}-${p.mes}`);
-      return `<tr data-periodo="${p.periodoId}"><td style="white-space:nowrap;">${podeExcluirLinhas ? `<input type="checkbox" class="gradeLinhaChk" value="${p.periodoId}" ${p.semArquivo?'':'disabled title="Esta linha tem arquivo — não pode ser excluída"'} style="margin-right:8px; vertical-align:middle;">` : ''}<b>${esc(rotuloPeriodo(p))}</b>${cobrada?' <span class="tag warn" style="font-size:10px;">⚑ cobrada</span>':''}</td>${p.slots.map(s=>`<td>${slotInner(p.periodoId, s, opts)}</td>`).join('')}</tr>`;
+      const recolhe = atribuicao.periodicidade!=='avulso' && p.ano < anoRef;
+      const sep = recolhe && anoVisto!==p.ano ? `<tr class="ano-sep" data-ano="${p.ano}"><td colspan="${nCol}" style="cursor:pointer; background:var(--paper); font-weight:700; color:var(--ink-soft);">▸ ${p.ano} — ${contAno[p.ano]} competência(s) · clique para expandir</td></tr>` : '';
+      anoVisto = p.ano;
+      return sep + `<tr data-periodo="${p.periodoId}" ${recolhe?`class="ano-grp-${p.ano}" style="display:none;"`:''}><td style="white-space:nowrap;">${podeExcluirLinhas ? `<input type="checkbox" class="gradeLinhaChk" value="${p.periodoId}" ${p.semArquivo?'':'disabled title="Esta linha tem arquivo — não pode ser excluída"'} style="margin-right:8px; vertical-align:middle;">` : ''}<b>${esc(rotuloPeriodo(p))}</b>${cobrada?' <span class="tag warn" style="font-size:10px;">⚑ cobrada</span>':''}</td>${p.slots.map(s=>`<td>${slotInner(p.periodoId, s, opts)}</td>`).join('')}</tr>`;
     }).join('');
+    tbody.querySelectorAll('.ano-sep').forEach(sep=>sep.addEventListener('click', ()=>{
+      const rows = tbody.querySelectorAll('.ano-grp-'+sep.dataset.ano);
+      const abrir = rows.length && rows[0].style.display==='none';
+      rows.forEach(r=>{ r.style.display = abrir?'':'none'; });
+      const td = sep.querySelector('td'); td.textContent = (abrir?'▾ ':'▸ ') + td.textContent.slice(2);
+    }));
     wireSlotEvents(tbody, ()=>abrirGrade(atribuicaoId, souCliente));
   }
   if(podeExcluirLinhas){
@@ -9038,7 +9054,9 @@ async function abrirEnvioGrade(atribuicaoId, souCliente){
       grade.forEach(p=>{ (porAno[p.ano]=porAno[p.ano]||[]).push(p); });
       const anos = Object.keys(porAno).map(Number).sort((a,b)=>b-a);
       tbody.innerHTML = anos.map(ano=>{
-        if(ano>=anoAtual) return porAno[ano].map(p=>rowHtml(p)).join('');
+        // Em janeiro o ano anterior ainda fica aberto (guias da competência de dezembro saem em janeiro).
+        const mesSp = Number(new Date().toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'}).slice(5,7));
+        if(ano>=anoAtual || (mesSp===1 && ano===anoAtual-1)) return porAno[ano].map(p=>rowHtml(p)).join('');
         const sep = `<tr class="ano-sep" data-ano="${ano}"><td colspan="2" style="cursor:pointer; background:var(--paper); font-weight:700; color:var(--ink-soft);">▸ ${ano} — ${porAno[ano].length} competência(s) · clique para expandir</td></tr>`;
         return sep + porAno[ano].map(p=>rowHtml(p, `class="ano-grp-${ano}" style="display:none;"`)).join('');
       }).join('');

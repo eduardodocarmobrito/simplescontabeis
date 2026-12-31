@@ -11039,13 +11039,48 @@ function envioRolloverGerarAno(escritorioId: number, ano: number): { atribuicoes
        FROM envio_atribuicoes a
        JOIN envio_templates t ON t.id = a.template_id AND t.escritorio_id = ? AND t.periodicidade IN ('mensal','trimestral','anual')
        JOIN empresas e ON e.id = a.empresa_id AND e.escritorio_id = ? AND e.ativo = 1
-       WHERE a.ativo = 1 AND EXISTS (SELECT 1 FROM envio_periodos p WHERE p.atribuicao_id = a.id AND p.ano = ?)`
+       WHERE a.ativo = 1 AND EXISTS (SELECT 1 FROM envio_periodos p WHERE p.atribuicao_id = a.id AND p.ano <= ?)`
     )
     .all(escritorioId, escritorioId, anoAnterior) as any[];
+  // "p.ano <= anoAnterior" (antes era "= anoAnterior"): anual com grade só de anos mais antigos (ex.: 2025) também
+  // renova — achado na revisão da virada 2026→2027 (12 atribuições anuais ficariam sem o ano novo).
   let periodosCriados = 0;
   for (const a of atribs) periodosCriados += envioGerarPeriodosAno(a.atribuicaoId, a.periodicidade, ano);
   return { atribuicoesRenovadas: atribs.length, periodosCriados };
 }
+// Mesma virada pra grade de SOLICITAÇÕES de Documentos (checklist) — não existia: em 2027 a grade de quem já usava
+// ficaria sem os meses novos. Mensal com período em algum ano anterior ganha os 12 meses do ano novo; anual, o ano.
+// Trava própria: escritorios.checklist_rollover_ultimo_ano.
+try { sqlite.exec(`ALTER TABLE escritorios ADD COLUMN checklist_rollover_ultimo_ano INTEGER`); sqlite.exec(`UPDATE escritorios SET checklist_rollover_ultimo_ano = 2026`); } catch {}
+function checklistRolloverGerarAno(escritorioId: number, ano: number): { atribuicoes: number; periodos: number } {
+  const atribs = sqlite.prepare(
+    `SELECT a.id, t.periodicidade FROM checklist_atribuicoes a
+     JOIN checklist_templates t ON t.id = a.template_id AND t.periodicidade IN ('mensal','anual')
+     JOIN empresas e ON e.id = a.empresa_id AND e.escritorio_id = ? AND e.ativo = 1
+     WHERE COALESCE(a.ativo, 1) = 1 AND EXISTS (SELECT 1 FROM checklist_periodos p WHERE p.atribuicao_id = a.id AND p.ano < ?)`
+  ).all(escritorioId, ano) as any[];
+  const existeMes = sqlite.prepare(`SELECT 1 FROM checklist_periodos WHERE atribuicao_id = ? AND ano = ? AND mes = ?`);
+  const existeAno = sqlite.prepare(`SELECT 1 FROM checklist_periodos WHERE atribuicao_id = ? AND ano = ? AND mes IS NULL AND rotulo IS NULL`);
+  const ins = sqlite.prepare(`INSERT INTO checklist_periodos (atribuicao_id, ano, mes, rotulo) VALUES (?, ?, ?, NULL)`);
+  let periodos = 0;
+  for (const a of atribs) {
+    if (a.periodicidade === "mensal") { for (let m = 1; m <= 12; m++) if (!existeMes.get(a.id, ano, m)) { ins.run(a.id, ano, m); periodos++; } }
+    else if (!existeAno.get(a.id, ano)) { ins.run(a.id, ano, null); periodos++; }
+  }
+  return { atribuicoes: atribs.length, periodos };
+}
+setInterval(() => {
+  const agora = agoraBrasilia();
+  if (agora.hora * 60 + agora.minuto < 3 * 60 + 10) return;
+  for (const e of sqlite.prepare(`SELECT id FROM escritorios WHERE ativo = 1 AND (checklist_rollover_ultimo_ano IS NULL OR checklist_rollover_ultimo_ano < ?)`).all(agora.ano) as any[]) {
+    try {
+      const r = checklistRolloverGerarAno(e.id, agora.ano);
+      sqlite.prepare(`UPDATE escritorios SET checklist_rollover_ultimo_ano = ? WHERE id = ?`).run(agora.ano, e.id);
+      rotinaMarcar("envio_rollover", e.id, `Solicitações ${agora.ano}: ${r.atribuicoes} grade(s), ${r.periodos} período(s)`);
+      console.log(`Virada de ano das Solicitações — escritório ${e.id}: ${r.atribuicoes} grade(s), ${r.periodos} período(s) pra ${agora.ano}.`);
+    } catch (err: any) { console.error(`Falha na virada de ano das Solicitações (escritório ${e.id}):`, err.message); }
+  }
+}, 60_000);
 // "Já passou das 03:10 hoje" em vez de "é exatamente 03:10" — mesmo motivo do agendamento de NFS-e
 // (ver setInterval de nfseExecutarAgendamentoAutomatico): sobrevive a um deploy que caia bem nesse
 // minuto. envio_rollover_ultimo_ano (por ano, não por dia) já evita rodar 2x.
@@ -19297,7 +19332,7 @@ const ROTINAS_CATALOGO: { chave: string; intervaloMin?: number; grupo: string; n
   { chave: "atendimento", intervaloMin: 1, grupo: "Atendimento (deskcomm)", nome: "Lembretes, mensagens agendadas, pesquisas, fila", frequencia: "De 1 a 5 minutos", destino: "WhatsApp (deskcomm)" },
   { chave: "deskcomm_sync", intervaloMin: 1, grupo: "Atendimento (deskcomm)", nome: "Sincronização de empresas / notas de situação", frequencia: "1 min (novos) / 6 h (completa) / 20 min (notas)", destino: "deskcomm" },
   { chave: "segmento", intervaloMin: 360, grupo: "Cadastro", nome: "Segmento / Nicho pelo CNAE", frequencia: "A cada 6 horas — só empresas sem segmento", destino: "BrasilAPI (Receita)", custo: "gratuito", executar: true },
-  { chave: "envio_rollover", grupo: "Cadastro", nome: "Virada de ano do Envio de Documentos", frequencia: "1× por ano, 1º de janeiro após 03h10", destino: "interno" },
+  { chave: "envio_rollover", grupo: "Cadastro", nome: "Virada de ano das grades (Envio e Solicitações)", frequencia: "1× por ano, 1º de janeiro após 03h10", destino: "interno" },
 ];
 // Próxima execução de cada rotina. setInterval conta a partir da subida do processo (ROTINAS_INICIO_MS);
 // as de agenda (dia/hora) são calculadas pela mesma regra do agendador. Devolve ISO ou texto.
