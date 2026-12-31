@@ -18348,6 +18348,7 @@ async function renderFinMovTodos(){
       <div class="field" style="min-width:320px; margin-bottom:0;"><label>Empresa</label>${comboSelectHtml('finMovEmpresaCombo','Buscar empresa…')}</div>
       ${dateFieldHtml('movDe','Vencimento de',f.dataDe)}
       ${dateFieldHtml('movAte','Até',f.dataAte)}
+      <span title="Título pendente com vencimento antes desta data fica fora da Movimentação (grade e totais). Vale para todos os usuários do escritório. Deixe em branco para ver tudo.">${dateFieldHtml('movCorte','Pendentes a partir de','')}</span>
       <div class="field" style="min-width:200px; margin-bottom:0;"><label>Banco / Conta</label><select id="movConta"><option value="">Todos</option></select></div>
       <div class="field" style="min-width:240px; margin-bottom:0;"><label>Buscar</label><input id="movBusca" placeholder="Cliente, fornecedor, Nº NF, valor…" value="${esc(f.busca||'')}"></div>
       <div style="flex:1;"></div>
@@ -18361,6 +18362,12 @@ async function renderFinMovTodos(){
       <style>
         /* Grade no estilo Sankhya: linhas e colunas riscadas, linha baixa, texto longo cortado com reticências (inteiro no balão). */
         .movGrade{border-collapse:collapse; table-layout:fixed; width:0;}
+        /* Última coluna (botão Abrir) presa à direita: nunca fica escondida, mesmo rolando a grade. */
+        .movGrade thead tr th:last-child{position:sticky; right:0; z-index:3;}
+        .movGrade tbody tr:nth-child(n) td:last-child{position:sticky; right:0; z-index:1; background:var(--paper, #fff); overflow:visible; text-align:center; box-shadow:-1px 0 0 var(--rule);}
+        .movGrade tbody tr:nth-child(n):hover td:last-child{background:#e3f6ee;}
+        body.theme-glass .movGrade tbody tr:nth-child(n) td:last-child{background:#151c26;}
+        body.theme-glass .movGrade tbody tr:nth-child(n):hover td:last-child{background:#1d3a33;}
         .movGrade th, .movGrade td{border:1px solid var(--rule); padding:3px 8px; height:24px; line-height:17px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
         .movGrade thead th{user-select:none; text-transform:none; letter-spacing:0; font-family:inherit; font-size:12.5px; font-weight:600; height:28px;}
         .movGrade thead th[data-movord]{cursor:pointer;}
@@ -18379,11 +18386,20 @@ async function renderFinMovTodos(){
         <tbody id="movTbody"><tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr></tbody></table>
     </div>
 `;
-  setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text');
+  setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text'); setupDatePicker('movCorte','movCorte_text');
+  // Corte dos pendentes antigos (configuração do escritório): carrega, aplica e grava ao mudar.
+  let movCorte = '';
+  const movCorteMostrar = ()=>{ const h = document.getElementById('movCorte'), t = document.getElementById('movCorte_text'); if(h) h.value = movCorte; if(t) t.value = movCorte ? movCorte.split('-').reverse().join('/') : ''; };
+  api('/financeiro/mov-corte').then(r=>{ movCorte = r.desde || ''; movCorteMostrar(); if(itens.length) pintar(); }).catch(()=>{});
+  document.getElementById('movCorte').addEventListener('change', async e=>{ const novo = e.target.value || '';
+    if(novo === movCorte) return;
+    if(!can('financeiro','editar')){ toast('Sem permissão para mudar essa data.','err'); movCorteMostrar(); return; }
+    try{ await api('/financeiro/mov-corte', { method:'PUT', body:{ desde: novo } }); movCorte = novo; toast(novo ? 'Pendentes anteriores a '+novo.split('-').reverse().join('/')+' ficam fora da Movimentação.' : 'Movimentação voltou a mostrar todos os pendentes.','ok'); pintar(); }
+    catch(err){ toast(err.message,'err'); movCorteMostrar(); } });
   // Colunas esticáveis (como no Sankhya): arrasta a borda direita do cabeçalho; duplo clique volta ao padrão. A largura fica salva neste navegador.
-  { const PADRAO = [26,64,220,84,220,150,96,96,96,116,116,116,110,92,300,70];
+  { const PADRAO = [26,64,220,84,220,150,96,96,96,116,116,116,110,92,300,84];
     let larg = PADRAO.slice();
-    try{ const s = JSON.parse(localStorage.getItem('movColunas')||'null'); if(Array.isArray(s) && s.length===PADRAO.length) larg = s.map((n,k)=>Math.max(24, Number(n)||PADRAO[k])); }catch(_){}
+    try{ const s = JSON.parse(localStorage.getItem('movColunas')||'null'); if(Array.isArray(s) && s.length===PADRAO.length) larg = s.map((n,k)=>Math.max(k===PADRAO.length-1?84:24, Number(n)||PADRAO[k])); }catch(_){}
     const tab = document.getElementById('movTabela'), cols = document.getElementById('movCols');
     const aplicar = ()=>{ cols.innerHTML = larg.map(w=>`<col style="width:${w}px">`).join(''); tab.style.width = larg.reduce((a,b)=>a+b,0)+'px'; };
     aplicar();
@@ -18391,7 +18407,7 @@ async function renderFinMovTodos(){
       const p = document.createElement('span'); p.className = 'movPuxa'; p.title = 'Arraste para esticar a coluna (duplo clique volta ao padrão)'; th.appendChild(p);
       p.addEventListener('dblclick', ()=>{ larg[k] = PADRAO[k]; aplicar(); localStorage.setItem('movColunas', JSON.stringify(larg)); });
       p.addEventListener('mousedown', ev=>{ ev.preventDefault(); const x0 = ev.clientX, w0 = larg[k]; p.classList.add('on');
-        const mover = e=>{ larg[k] = Math.max(24, w0 + e.clientX - x0); aplicar(); };
+        const mover = e=>{ larg[k] = Math.max(k===PADRAO.length-1?84:24, w0 + e.clientX - x0); aplicar(); };
         const soltar = ()=>{ p.classList.remove('on'); document.removeEventListener('mousemove', mover); document.removeEventListener('mouseup', soltar); localStorage.setItem('movColunas', JSON.stringify(larg)); };
         document.addEventListener('mousemove', mover); document.addEventListener('mouseup', soltar); });
     });
@@ -18409,6 +18425,7 @@ async function renderFinMovTodos(){
       if(f.conta && (f.conta==='__sem' ? !!i.contaNome : i.contaNome!==f.conta)) return false;
       const falta = finFalta(i), venc = String(i.vencimento||'').slice(0,10);
       if(falta ? !f.pendentes : !f.baixados) return false;
+      if(falta && movCorte && venc && venc < movCorte) return false;
       if(f.prazo==='avencer' && !(falta && (!venc || venc>=hoje))) return false;
       if(f.prazo==='vencidos' && !(falta && venc && venc<hoje)) return false;
       if(f.dataDe && venc < f.dataDe) return false;

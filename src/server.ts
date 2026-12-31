@@ -27968,6 +27968,19 @@ app.get("/api/financeiro/empresas/:empresaId/relatorios/csv", blockCliente, requ
   res.send(csv);
 });
 // Movimentação Financeira › Todos: receitas e despesas de TODAS as empresas que o usuário enxerga, numa chamada só.
+// CORTE DA MOVIMENTAÇÃO: título PENDENTE com vencimento antes desta data não entra na Movimentação Financeira
+// (nem na grade nem nos totais). Serve pra deixar de fora o passado que não é cobrança de verdade. Um por escritório.
+try { sqlite.exec(`ALTER TABLE escritorios ADD COLUMN fin_mov_corte TEXT`); } catch { /* já existe */ }
+app.get("/api/financeiro/mov-corte", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const r = sqlite.prepare(`SELECT fin_mov_corte FROM escritorios WHERE id = ?`).get((req as any).user.escritorioId) as any;
+  res.json({ desde: r?.fin_mov_corte && /^\d{4}-\d{2}-\d{2}$/.test(r.fin_mov_corte) ? r.fin_mov_corte : null });
+});
+app.put("/api/financeiro/mov-corte", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const bruto = String(req.body?.desde || "").trim();
+  if (bruto && !/^\d{4}-\d{2}-\d{2}$/.test(bruto)) return res.status(400).json({ error: "Data inválida." });
+  sqlite.prepare(`UPDATE escritorios SET fin_mov_corte = ? WHERE id = ?`).run(bruto || null, (req as any).user.escritorioId);
+  res.json({ ok: true, desde: bruto || null });
+});
 app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const ids = (empresasVisiveis((req as any).user) || []).map(Number).filter((n) => Number.isInteger(n));
   if (!ids.length) return res.json({ receber: [], pagar: [] });
