@@ -126,3 +126,65 @@ export async function consultarLicencasRedencao(
     if (!opts.browserExterno) await browser.close().catch(() => {});
   }
 }
+
+// ---- Extrato Financeiro (taxas de alvará / vigilância sanitária e suas guias) ----
+// Validado ao vivo em 2026-12-31 (LIBRA): home › "Extrato Financeiro" lista uma linha por taxa (processo, tipo de
+// débito, protocolo, vencimento, instituição, valor, situação); a seta da linha abre o quadro "Guias". Guia PAGA vem
+// sem botão de ação — o botão de emitir/gerar só aparece em guia em aberto, por isso `diagnosticoDir`: para taxa em
+// aberto, salva o HTML da linha expandida e da tela "Visualizar", pra mapear o botão do boleto.
+export type TaxaRedencao = { tipoProcesso: string; tipoDebito: string; protocolo: string; vencimento: string | null; instituicao: string; valor: number; situacao: string; guiasTexto: string };
+export const taxaRedencaoQuitada = (situacao: string) => /PAG|N[ÃA]O TRIBUT|CANCEL|ISENT/i.test(situacao);
+export async function consultarExtratoRedencao(cnpj: string, senha: string, opts: { browserExterno?: any; diagnosticoDir?: string } = {}): Promise<{ taxas: TaxaRedencao[] }> {
+  const browser = opts.browserExterno || (await abrirNavegadorRedencao());
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  try {
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(30000);
+    await logar(page, cnpj, senha);
+    const abrirExtrato = async () => {
+      if (!/home\.jsf/.test(page.url())) await page.goto(URL_LOGIN.replace("acessoSistema.jsf", "home.jsf"), { waitUntil: "networkidle", timeout: 40000 });
+      await page.waitForTimeout(1200);
+      await page.locator("a", { hasText: "Extrato Financeiro" }).first().click();
+      await page.waitForURL(/consultarExtratoFinanceiro/, { timeout: 30000 });
+      await page.waitForTimeout(2500);
+      // mostra até 30 por página, se o seletor existir
+      await page.locator("select.ui-paginator-rpp-options").first().selectOption("30").catch(() => {});
+      await page.waitForTimeout(1500);
+    };
+    await abrirExtrato();
+    const linhas: string[][] = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("tbody.ui-datatable-data > tr.ui-widget-content")).map((tr) =>
+        Array.from(tr.querySelectorAll(":scope > td")).map((td) => { const c = td.cloneNode(true) as HTMLElement; c.querySelectorAll(".ui-column-title").forEach((x) => x.remove()); return (c.textContent || "").replace(/\s+/g, " ").trim(); })));
+    const iso = (d: string) => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(d); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+    const taxas: TaxaRedencao[] = linhas.filter((c) => c.length >= 9).map((c) => ({ tipoProcesso: c[2], tipoDebito: c[3], protocolo: c[4], vencimento: iso(c[5]), instituicao: c[6], valor: Number(c[7].replace(/[^\d,]/g, "").replace(",", ".")) || 0, situacao: c[8], guiasTexto: "" }));
+    for (let i = 0; i < taxas.length; i++) {
+      if (taxaRedencaoQuitada(taxas[i].situacao)) continue;
+      try {
+        const tr = page.locator("tbody.ui-datatable-data > tr.ui-widget-content").nth(i);
+        await tr.locator(".ui-row-toggler").click();
+        await page.waitForTimeout(3000);
+        const exp = page.locator("tr.ui-expanded-row-content").first();
+        taxas[i].guiasTexto = ((await exp.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim().slice(0, 1500);
+        if (opts.diagnosticoDir) {
+          fs.mkdirSync(opts.diagnosticoDir, { recursive: true });
+          const base = `${opts.diagnosticoDir}/${cnpj}-${taxas[i].protocolo}-${i}`;
+          fs.writeFileSync(`${base}-guias.html`, (await exp.innerHTML().catch(() => "")) || "");
+          await page.screenshot({ path: `${base}-extrato.png`, fullPage: true }).catch(() => {});
+          const ver = tr.locator('a[id$="cmdVisualizar"]');
+          if (await ver.count()) {
+            await ver.click(); await page.waitForTimeout(5000);
+            await page.locator(".ui-row-toggler").first().click().catch(() => {}); await page.waitForTimeout(2500);
+            fs.writeFileSync(`${base}-visualizar.html`, (await page.locator("#formulario").innerHTML().catch(() => "")).slice(0, 400000));
+            await page.screenshot({ path: `${base}-visualizar.png`, fullPage: true }).catch(() => {});
+            await abrirExtrato();
+          }
+        }
+        await tr.locator(".ui-row-toggler").click().catch(() => {});
+      } catch (e: any) { console.error(`[licencas-redencao] extrato: falha ao abrir guias de ${taxas[i].protocolo}:`, String(e.message).split("\n")[0]); }
+    }
+    return { taxas };
+  } finally {
+    await ctx.close().catch(() => {});
+    if (!opts.browserExterno) await browser.close().catch(() => {});
+  }
+}

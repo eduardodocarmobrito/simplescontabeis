@@ -30188,7 +30188,7 @@ async function renderCfgBuscas(box){
 // guardada cifrada (nunca volta pra tela). Mesma credencial da aba Licenças da empresa — aqui fica tudo num lugar só.
 async function renderCfgPrefeituraRedencao(box){
   const podeEditar = can('empresas','editar');
-  const [{ items: configs }, { items: empresas }] = await Promise.all([ api('/licenca-redencao/configs'), api('/empresas') ]);
+  const [{ items: configs }, { items: empresas }, { items: taxas }] = await Promise.all([ api('/licenca-redencao/configs'), api('/empresas'), api('/licenca-redencao/taxas') ]);
   const ativas = empresas.filter(e=>e.ativo!==0 && e.ativo!==false);
   box.innerHTML = `
     <div class="card" style="max-width:980px;">
@@ -30207,8 +30207,13 @@ async function renderCfgPrefeituraRedencao(box){
       <h4 style="margin:18px 0 6px;">Empresas com acesso cadastrado (${configs.length})</h4>
       <div id="prLista">${configs.length ? `<table class="table"><thead><tr><th>Empresa</th><th>CNPJ de acesso</th><th>Última consulta</th><th>Situação</th><th></th></tr></thead><tbody>${configs.map(c=>`<tr>
         <td>${esc(c.nome)}</td><td>${esc(fmtCnpjCpf(c.cnpjLogin))}</td><td>${c.ultimaConsultaEm?esc(fmtDateHora(c.ultimaConsultaEm)):'—'}</td>
-        <td>${c.ultimoErro?`<span style="color:var(--debit)">${esc(c.ultimoErro)}</span>`:(c.ultimaConsultaEm?'✅ ok':'aguardando 1ª consulta')}</td>
+        <td>${(c.ultimoErro||c.extratoErro)?`<span style="color:var(--debit)">${esc(c.ultimoErro||c.extratoErro)}</span>`:(c.ultimaConsultaEm?'✅ ok':'aguardando 1ª consulta')}</td>
         <td style="white-space:nowrap;">${podeEditar?`<button class="btn small" data-pr-consultar="${c.empresaId}">Consultar agora</button> <button class="btn small danger" data-pr-remover="${c.empresaId}">Remover</button>`:''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty-state">Nenhuma empresa com acesso cadastrado ainda.</div>'}</div>
+      <h4 style="margin:18px 0 6px;">Taxas de alvará e vigilância sanitária no portal (${taxas.filter(x=>!x.quitada).length} em aberto)</h4>
+      <div style="font-size:12px; color:var(--ink-soft); margin-bottom:6px;">Atualiza sozinho, sem clicar: de 02/01 a 31/03 (época da renovação) o robô entra no portal todo dia, a partir das 7h, lê o Extrato Financeiro e procura o alvará novo de cada empresa cadastrada acima.</div>
+      ${taxas.length ? `<div style="max-height:360px; overflow:auto;"><table class="table"><thead><tr><th>Empresa</th><th>Taxa</th><th>Processo</th><th>Vencimento</th><th>Valor</th><th>Situação</th></tr></thead><tbody>${taxas.map(x=>`<tr>
+        <td>${esc(x.empresa)}</td><td>${esc(x.tipo_debito)} <span style="color:var(--ink-soft)">(${esc(x.instituicao||'')})</span></td><td>${esc(x.protocolo)}</td><td style="white-space:nowrap;">${x.vencimento?x.vencimento.split('-').reverse().join('/'):'—'}</td>
+        <td style="white-space:nowrap;">${fmtMoney(x.valor)}</td><td><span class="tag ${x.quitada?'ok':'bad'}" title="${esc(x.guias_texto||'')}">${esc(x.situacao||'')}</span></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-state">Ainda não lido — a primeira leitura automática é em 02/01.</div>'}
     </div>`;
   if(!podeEditar) return;
   const g = id=>document.getElementById(id);

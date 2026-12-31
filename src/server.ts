@@ -19644,7 +19644,7 @@ async function licencaRedencaoConsultarTodas(escritorioId: number): Promise<{ to
 app.get("/api/licenca-redencao/configs", blockCliente, requirePermissao("empresas", "visualizar"), (req, res) => {
   const user = (req as any).user;
   const visiveis = empresasVisiveis(user);
-  const rows = (sqlite.prepare(`SELECT c.empresa_id empresaId, e.nome, e.cnpj, c.cnpj_login cnpjLogin, c.ativo, c.ultima_consulta_em ultimaConsultaEm, c.ultimo_erro ultimoErro FROM empresa_licenca_redencao_config c JOIN empresas e ON e.id = c.empresa_id WHERE e.escritorio_id = ? ORDER BY e.nome`).all(user.escritorioId) as any[])
+  const rows = (sqlite.prepare(`SELECT c.empresa_id empresaId, e.nome, e.cnpj, c.cnpj_login cnpjLogin, c.ativo, c.ultima_consulta_em ultimaConsultaEm, c.ultimo_erro ultimoErro, c.extrato_em extratoEm, c.extrato_erro extratoErro FROM empresa_licenca_redencao_config c JOIN empresas e ON e.id = c.empresa_id WHERE e.escritorio_id = ? ORDER BY e.nome`).all(user.escritorioId) as any[])
     .filter((r) => visiveis === null || visiveis.includes(r.empresaId));
   res.json({ items: rows });
 });
@@ -19693,6 +19693,74 @@ app.post("/api/empresas/:id/licenca-redencao/consultar", blockCliente, requirePe
   const r = await licencaRedencaoConsultarEmpresa(user.escritorioId, empresa, cfg.cnpj_login, senha);
   if (!r.ok) return res.status(400).json({ error: r.erro || "Falha na consulta." });
   res.json({ ok: true, novos: r.novos });
+});
+// ---- Taxas de alvará / vigilância sanitária (Extrato Financeiro do portal) ----
+// Programado (pedido de 2026-12-31): de 02/01 a 31/03 — época da renovação, o portal abre o processo do ano em 02/01 —
+// roda 1x por dia, a partir das 7h, para toda empresa com acesso cadastrado. Fora da época, só pelo botão.
+// Taxa em aberto guarda também o HTML/prints da tela das guias em data/redencao-diagnostico (pra mapear o botão do boleto).
+sqlite.exec(`CREATE TABLE IF NOT EXISTS empresa_redencao_taxas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+  protocolo TEXT NOT NULL, tipo_debito TEXT NOT NULL, tipo_processo TEXT, instituicao TEXT, vencimento TEXT, valor REAL, situacao TEXT, guias_texto TEXT,
+  primeira_vez_em TEXT DEFAULT (datetime('now')), atualizado_em TEXT, UNIQUE(empresa_id, protocolo, tipo_debito))`);
+if (!(sqlite.prepare(`PRAGMA table_info(empresa_licenca_redencao_config)`).all() as any[]).some((c: any) => c.name === "extrato_em")) {
+  sqlite.exec(`ALTER TABLE empresa_licenca_redencao_config ADD COLUMN extrato_em TEXT`);
+  sqlite.exec(`ALTER TABLE empresa_licenca_redencao_config ADD COLUMN extrato_erro TEXT`);
+}
+const REDENCAO_DIAG_DIR = path.join(path.dirname(UPLOADS_DIR), "redencao-diagnostico");
+async function redencaoExtratoEmpresa(empresaId: number, browser?: any): Promise<{ ok: boolean; taxas: number; abertas: number; erro?: string }> {
+  const cfg = sqlite.prepare(`SELECT * FROM empresa_licenca_redencao_config WHERE empresa_id = ?`).get(empresaId) as any;
+  if (!cfg) return { ok: false, taxas: 0, abertas: 0, erro: "Cadastre o CNPJ e a senha em Configurações › Portal Prefeitura (Redenção)." };
+  const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+  try {
+    const { taxas } = await licencasRedencao.consultarExtratoRedencao(cfg.cnpj_login, nfse.decifrarTexto(cfg.senha_cifrada), { browserExterno: browser, diagnosticoDir: REDENCAO_DIAG_DIR });
+    const up = sqlite.prepare(`INSERT INTO empresa_redencao_taxas (empresa_id, protocolo, tipo_debito, tipo_processo, instituicao, vencimento, valor, situacao, guias_texto, atualizado_em) VALUES (?,?,?,?,?,?,?,?,?,datetime('now'))
+      ON CONFLICT(empresa_id, protocolo, tipo_debito) DO UPDATE SET tipo_processo=excluded.tipo_processo, instituicao=excluded.instituicao, vencimento=excluded.vencimento, valor=excluded.valor, situacao=excluded.situacao, guias_texto=CASE WHEN excluded.guias_texto <> '' THEN excluded.guias_texto ELSE guias_texto END, atualizado_em=datetime('now')`);
+    for (const x of taxas) up.run(empresaId, x.protocolo, x.tipoDebito, x.tipoProcesso, x.instituicao, x.vencimento, x.valor, x.situacao, x.guiasTexto);
+    sqlite.prepare(`UPDATE empresa_licenca_redencao_config SET extrato_em = ?, extrato_erro = NULL WHERE empresa_id = ?`).run(hoje, empresaId);
+    return { ok: true, taxas: taxas.length, abertas: taxas.filter((x) => !licencasRedencao.taxaRedencaoQuitada(x.situacao)).length };
+  } catch (e: any) {
+    const msg = licencasRedencao.erroClaroRedencao(e);
+    console.error(`[redencao-extrato] empresa ${empresaId}: ${String(e?.message || e).split("\n")[0]}`);
+    sqlite.prepare(`UPDATE empresa_licenca_redencao_config SET extrato_em = ?, extrato_erro = ? WHERE empresa_id = ?`).run(hoje, msg, empresaId);
+    return { ok: false, taxas: 0, abertas: 0, erro: msg };
+  }
+}
+let redencaoExtratoRodando = false;
+async function redencaoExtratoRotina(): Promise<void> {
+  if (redencaoExtratoRodando) return;
+  const agora = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
+  const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" }), md = hoje.slice(5);
+  if (md < "01-02" || md > "03-31" || agora.getHours() < 7) return;
+  const pend = sqlite.prepare(`SELECT c.empresa_id, c.cnpj_login, c.senha_cifrada, e.nome, e.escritorio_id FROM empresa_licenca_redencao_config c JOIN empresas e ON e.id = c.empresa_id WHERE c.ativo = 1 AND e.ativo = 1 AND COALESCE(c.extrato_em,'') <> ?`).all(hoje) as any[];
+  if (!pend.length) return;
+  redencaoExtratoRodando = true;
+  let browser: any = null;
+  try {
+    let i = 0, abertas = 0;
+    for (const p of pend) {
+      if (!browser || i % 6 === 0 || !browser.isConnected?.()) { if (browser) await browser.close().catch(() => {}); browser = await licencasRedencao.abrirNavegadorRedencao(); }
+      i++;
+      abertas += (await redencaoExtratoEmpresa(p.empresa_id, browser)).abertas;
+      // Na mesma passada: procura alvará / licença sanitária novos (anexa sozinho na aba Licenças da empresa).
+      try { await licencaRedencaoConsultarEmpresa(p.escritorio_id, { id: p.empresa_id, nome: p.nome }, p.cnpj_login, nfse.decifrarTexto(p.senha_cifrada), browser); } catch { /* erro já fica gravado na config */ }
+    }
+    console.log(`[redencao-extrato] rotina ${hoje}: ${pend.length} empresa(s), ${abertas} taxa(s) em aberto`);
+  } catch (e: any) { console.error("[redencao-extrato] rotina:", e.message); }
+  finally { if (browser) await browser.close().catch(() => {}); redencaoExtratoRodando = false; }
+}
+setInterval(() => { void redencaoExtratoRotina(); }, 30 * 60_000);
+app.get("/api/licenca-redencao/taxas", blockCliente, requirePermissao("empresas", "visualizar"), (req, res) => {
+  const user = (req as any).user, visiveis = empresasVisiveis(user);
+  const rows = (sqlite.prepare(`SELECT t.*, e.nome empresa FROM empresa_redencao_taxas t JOIN empresas e ON e.id = t.empresa_id WHERE e.escritorio_id = ? ORDER BY (t.situacao LIKE 'PAG%') ASC, t.vencimento DESC, e.nome`).all(user.escritorioId) as any[])
+    .filter((r) => visiveis === null || visiveis.includes(r.empresa_id)).map((r) => ({ ...r, quitada: licencasRedencao.taxaRedencaoQuitada(r.situacao || "") }));
+  res.json({ items: rows });
+});
+app.post("/api/empresas/:id/licenca-redencao/extrato", blockCliente, requirePermissao("empresas", "editar"), async (req, res) => {
+  const user = (req as any).user, empresaId = Number(req.params.id);
+  if (!podeAcessarEmpresa(user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  const r = await redencaoExtratoEmpresa(empresaId);
+  if (!r.ok) return res.status(400).json({ error: r.erro });
+  res.json(r);
 });
 // "Executar agora" geral (botão na página Licenças) — roda TODAS as empresas do escritório em
 // segundo plano, mesmo padrão de polling do DAS Não Pago (não trava a requisição, pode levar minutos).
