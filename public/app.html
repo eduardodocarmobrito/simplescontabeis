@@ -17859,12 +17859,17 @@ async function finOfxVincularDocumentoModal(ofxId, onDone, basePath){
   openModal(`
     <h3>Vincular a um documento</h3>
     <p style="font-size:12px; color:var(--ink-soft); margin-top:-4px;">Associa essa movimentação a uma nota recebida, só pra referência — não muda nada no Financeiro.</p>
+    <style>
+      /* Lista alta e compacta: cabem 30+ notas sem rolar (pedido do usuário). Fica no fluxo do modal (não flutua). */
+      #ofxVincDocCombo .combo-list{position:static; max-height:calc(100vh - 260px); margin-top:4px;}
+      #ofxVincDocCombo .combo-item{padding:4px 10px; font-size:12.5px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+    </style>
     <div class="field"><label>Nota</label>${comboSelectHtml('ofxVincDocCombo','Digite para buscar a nota…')}</div>
     <div class="modal-actions">
       <button class="btn" id="ofxVincCancel">Cancelar</button>
       <button class="btn primary" id="ofxVincSalvar">Vincular</button>
     </div>
-  `);
+  `, '900px');
   setupComboSelect('ofxVincDocCombo', opcoes, id=>{ documentoEscolhido = id; });
   document.getElementById('ofxVincCancel').addEventListener('click', closeModal);
   document.getElementById('ofxVincSalvar').addEventListener('click', async ()=>{
