@@ -18368,6 +18368,10 @@ async function renderFinMovTodos(){
         .movGrade tbody tr:nth-child(n):hover td:last-child{background:#e3f6ee;}
         body.theme-glass .movGrade tbody tr:nth-child(n) td:last-child{background:#151c26;}
         body.theme-glass .movGrade tbody tr:nth-child(n):hover td:last-child{background:#1d3a33;}
+        /* Linha clicada fica marcada (como no Sankhya) para acompanhar os dados na horizontal. */
+        .movGrade tbody tr:nth-child(n).movSel td, .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#bfe9d6; color:#0c2b20;}
+        body.theme-glass .movGrade tbody tr:nth-child(n).movSel td, body.theme-glass .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#1f6b54; color:#fff;}
+        .movGrade tbody tr{cursor:default;}
         .movGrade th, .movGrade td{border:1px solid var(--rule); padding:3px 8px; height:24px; line-height:17px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
         .movGrade thead th{user-select:none; text-transform:none; letter-spacing:0; font-family:inherit; font-size:12.5px; font-weight:600; height:28px;}
         .movGrade thead th[data-movord]{cursor:pointer;}
@@ -18415,7 +18419,7 @@ async function renderFinMovTodos(){
   const ROT = { pendentes:'Pendentes', baixados:'Baixados', receitas:'Receitas', despesas:'Despesas', avencer:'A vencer', vencidos:'Vencidos' };
   const ligado = k => k==='avencer' ? f.prazo==='avencer' : k==='vencidos' ? f.prazo==='vencidos' : !!f[k];
   const pintarChips = ()=>box.querySelectorAll('[data-movchip]').forEach(c=>{ const on = ligado(c.dataset.movchip); c.textContent = (on?'✓ ':'')+ROT[c.dataset.movchip]; c.style.background = on?'rgba(46,204,143,.18)':'transparent'; c.style.border = '1px solid '+(on?'rgba(46,204,143,.6)':'var(--rule)'); c.style.color = on?'var(--ink)':'var(--ink-soft)'; c.style.fontWeight = on?'600':'400'; });
-  let itens = [];
+  let itens = [], movLinhaSel = '';
   function pintar(){
     pintarChips();
     const hoje = finHojeIso();
@@ -18443,13 +18447,17 @@ async function renderFinMovTodos(){
     const tb = document.getElementById('movTbody');
     tb.innerHTML = vis.length ? vis.map(i=>{ const rec = i._tipo==='receber', bx = finBaixado(i), saldo = (i.valor||0)-bx, falta = finFalta(i), venc = String(i.vencimento||'').slice(0,10);
       const sit = !falta ? ['Baixado','ok'] : (venc && venc<hoje) ? ['Vencido','bad'] : ['A vencer','warn'];
-      return `<tr><td title="${rec?'Receita (a receber)':'Despesa (a pagar)'}"><span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${rec?'#059669':'#d64545'};"></span></td>
+      return `<tr data-movlinha="${i._tipo}${i._hon?'H':''}${i.id}"><td title="${rec?'Receita (a receber)':'Despesa (a pagar)'}"><span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${rec?'#059669':'#d64545'};"></span></td>
         <td>${i._hon?'H':''}${i.id}</td><td class="movCorta" title="${esc(i.empresaNome||'')}">${esc(i.empresaNome||'')}</td><td>${esc(finNumeroNf(i))}</td><td class="movCorta" title="${esc(rec?(i.clienteNome||''):(i.fornecedor||''))}">${esc(rec?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td class="movCorta" title="${esc(i.naturezaNome||'')}">${esc(i.naturezaNome||'—')}</td>
         <td style="white-space:nowrap;">${d(i.dataEmissaoNota)}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="white-space:nowrap;">${d(rec?i.dataRecebimento:i.dataPagamento)}</td>
         <td style="text-align:right; white-space:nowrap; color:${rec?'#059669':'var(--debit)'};">${fmtMoney(i.valor||0)}</td><td style="text-align:right; white-space:nowrap;">${bx?fmtMoney(bx):'—'}</td><td style="text-align:right; white-space:nowrap; font-weight:600;">${saldo>0.004?fmtMoney(saldo):'—'}</td>
         <td title="${esc(i.contaNome||'')}">${esc(i.contaNome||'—')}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td><td class="movCorta" title="${esc(i.descricao||'')}">${esc(i.descricao||'')}</td>
         <td>${i._hon?`<button class="btn small" data-movhon="1" title="Abrir os boletos de honorários (gerar boleto, anexar, marcar pago)">Abrir</button>`:`<button class="btn small" data-movabrir="${i._tipo}" data-movid="${i.id}" title="Abrir em ${rec?'A Receber':'A Pagar'} para baixar, editar ou renegociar">Abrir</button>`}</td></tr>`; }).join('')
       : `<tr><td colspan="16"><div class="empty-state">Nenhum título com esses filtros.</div></td></tr>`;
+    // Clique na linha marca/desmarca; a marca continua depois de filtrar ou reordenar.
+    tb.querySelectorAll('tr[data-movlinha]').forEach(tr=>{ if(tr.dataset.movlinha===movLinhaSel) tr.classList.add('movSel');
+      tr.addEventListener('click', ev=>{ if(ev.target.closest('button')) return; const era = tr.classList.contains('movSel');
+        tb.querySelectorAll('tr.movSel').forEach(x=>x.classList.remove('movSel')); movLinhaSel = era ? '' : tr.dataset.movlinha; if(!era) tr.classList.add('movSel'); }); });
     tb.querySelectorAll('[data-movhon]').forEach(b=>b.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); }));
     tb.querySelectorAll('[data-movabrir]').forEach(b=>b.addEventListener('click', ()=>{ const alvo = b.dataset.movabrir==='receber' ? FIN_RECEBER_EMPRESA_FILTRO : FIN_PAGAR_EMPRESA_FILTRO; const it = itens.find(x=>!x._hon && x._tipo===b.dataset.movabrir && String(x.id)===b.dataset.movid); alvo.busca = it ? (finNumeroNf(it)!=='—' ? finNumeroNf(it) : (it.clienteNome||it.fornecedor||'')) : ''; alvo.situacao=''; if(it && it.empresaId) FIN_EMPRESA_SELECIONADA = it.empresaId; FIN_MOV_MODO = b.dataset.movabrir; renderFinTabs(); }));
     const soma = (arr,fn)=>arr.reduce((s,i)=>s+fn(i),0);
