@@ -19053,7 +19053,7 @@ async function finRenderRelatorios(basePath, containerId){
           ${btnGran('dia')}${btnGran('semana')}${btnGran('mes')}
         </div>
       </div>
-      <div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:10px;">Só títulos ainda pendentes (vencido e não baixado entra no primeiro período) — verde = entradas, vermelho = saídas.</div>
+      <div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:10px;">Só títulos ainda pendentes (vencido e não baixado entra no primeiro período) — verde = entradas, vermelho = saídas.${d.recorrentesPrevistos && d.recorrentesPrevistos.qtd ? ` <b>Inclui ${d.recorrentesPrevistos.qtd} pagamento(s) recorrente(s) previsto(s)</b> (favorecidos com "Repetir todo mês"): <span style="white-space:nowrap;">${fmtMoney(d.recorrentesPrevistos.valor)}</span>.` : ''}</div>
       <div style="overflow-x:auto;">
         <table class="data-table" style="white-space:nowrap;">
           <thead><tr><th>Período</th><th></th><th>Entradas</th><th>Saídas</th><th>Saldo do período</th><th>Saldo acumulado</th></tr></thead>

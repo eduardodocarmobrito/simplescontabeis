@@ -26423,6 +26423,32 @@ function financeiroRelatorio(empresaId: number, granularidade: "dia" | "semana" 
   const periodos = Array.from({ length: N }, () => ({ entradas: 0, saidas: 0 }));
   for (const r of pendentesReceber) periodos[indiceDe(r.vencimento)].entradas += r.valor || 0;
   for (const p of pendentesPagar) periodos[indiceDe(p.vencimento)].saidas += p.valor || 0;
+  // PREVISÃO DOS RECORRENTES: favorecido marcado "Repetir todo mês" (Pagamentos Asaas) já entra nas saídas dos
+  // meses seguintes, antes do pagamento do mês existir. Só na empresa da conta ligada ao Asaas (onde o título
+  // nasce) e só nos meses que ainda não têm pagamento preparado — o preparado já é título em A Pagar.
+  const recorrentesPrevistos = { qtd: 0, valor: 0 };
+  try {
+    const emp = sqlite.prepare(`SELECT escritorio_id FROM empresas WHERE id = ?`).get(empresaId) as any;
+    const vinc = emp ? honAsaasContaVinculada(emp.escritorio_id) : null;
+    if (vinc && vinc.conta.empresa_id === empresaId) {
+      const favs = sqlite.prepare(`SELECT id, valor_padrao, dia_pagamento, ultima_competencia FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1 AND recorrente = 1 AND valor_padrao > 0`).all(emp.escritorio_id) as any[];
+      const compAtual = hoje.slice(0, 7);
+      for (const fv of favs) {
+        for (let m = 0; m < 14; m++) {
+          const dt = new Date(Date.UTC(hojeDate.getFullYear(), hojeDate.getMonth() + m, 1));
+          const comp = dt.toISOString().slice(0, 7);
+          const venc = asaasPgVencimentoDoMes(comp, fv.dia_pagamento);
+          if (venc > fimHorizonteIso) break;
+          if (desde && venc < desde) continue;
+          // Mês atual já gerado (ou excluído pela pessoa): vale o que está em A Pagar, não projeta de novo.
+          if (comp === compAtual && fv.ultima_competencia && fv.ultima_competencia >= compAtual) continue;
+          if (sqlite.prepare(`SELECT 1 FROM asaas_pagamentos WHERE escritorio_id = ? AND favorecido_id = ? AND competencia = ? AND status NOT IN ('cancelado','falhou')`).get(emp.escritorio_id, fv.id, comp)) continue;
+          periodos[indiceDe(venc)].saidas += fv.valor_padrao;
+          recorrentesPrevistos.qtd++; recorrentesPrevistos.valor += fv.valor_padrao;
+        }
+      }
+    }
+  } catch (e: any) { console.error(`[financeiro-relatorio] recorrentes: ${e?.message || e}`); }
   const fmtDiaMes = (d: Date) => `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`;
   const MESES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
   let acumulado = saldoTotalContas;
@@ -26441,6 +26467,7 @@ function financeiroRelatorio(empresaId: number, granularidade: "dia" | "semana" 
     pagar: resumoLado("financeiro_pagar"),
     receber: resumoLado("financeiro_receber"),
     fluxoCaixa,
+    recorrentesPrevistos,
     granularidade,
     desde,
   };
