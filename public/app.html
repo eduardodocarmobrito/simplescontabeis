@@ -18352,7 +18352,6 @@ async function renderFinMovTodos(){
       <div class="field" style="min-width:240px; margin-bottom:0;"><label>Buscar</label><input id="movBusca" placeholder="Cliente, fornecedor, Nº NF, valor…" value="${esc(f.busca||'')}"></div>
       <div style="flex:1;"></div>
       ${can('financeiro','postar')?`<button class="btn primary" id="movNovoReceber" title="Lançar manualmente um título a receber">+ Lançar a receber</button><button class="btn primary" id="movNovoPagar" title="Lançar manualmente um título a pagar">+ Lançar a pagar</button>`:''}
-      <button class="btn" id="movHonorarios" title="Gerar os honorários do mês, gerar/anexar boleto, marcar pago">Boletos de honorários</button>
     </div>
     <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
       ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}<span style="width:10px;"></span>${chip('avencer')}${chip('vencidos')}
@@ -18438,7 +18437,7 @@ async function renderFinMovTodos(){
   document.getElementById('movAte').addEventListener('change', e=>{ f.dataAte = e.target.value; pintar(); });
   document.getElementById('movBusca').addEventListener('input', e=>{ f.busca = e.target.value; pintar(); });
   document.getElementById('movConta').addEventListener('change', e=>{ f.conta = e.target.value; pintar(); });
-  document.getElementById('movHonorarios').addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); });
+  document.getElementById("movHonorarios")?.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); });
   ['receber','pagar'].forEach(tipo=>{ const b = document.getElementById(tipo==='receber'?'movNovoReceber':'movNovoPagar'); if(!b) return;
     b.addEventListener('click', ()=>{
       if(f.empresa==='todas'){ toast('Escolha no campo Empresa de qual empresa é o lançamento.','err'); document.querySelector('#finMovEmpresaCombo .combo-input').focus(); return; }
