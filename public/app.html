@@ -18360,20 +18360,38 @@ async function renderFinMovTodos(){
     <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 300px); min-height:320px;">
       <style>
         /* Grade no estilo Sankhya: linhas e colunas riscadas, linha baixa, texto longo cortado com reticências (inteiro no balão). */
-        .movGrade{border-collapse:collapse; width:100%;}
-        .movGrade th, .movGrade td{border:1px solid var(--rule); padding:6px 9px; font-size:12.5px; vertical-align:middle;}
+        .movGrade{border-collapse:collapse; table-layout:fixed; width:0;}
+        .movGrade th, .movGrade td{border:1px solid var(--rule); padding:6px 9px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+        .movGrade thead th{user-select:none;}
+        .movGrade .movPuxa{position:absolute; top:0; right:0; width:7px; height:100%; cursor:col-resize;}
+        .movGrade .movPuxa:hover, .movGrade .movPuxa.on{background:rgba(46,204,143,.6);}
         .movGrade thead th{position:sticky; top:0; z-index:2; background:var(--surface-2, var(--surface)); white-space:nowrap;}
         .movGrade tbody tr:nth-child(even) td{background:rgba(127,127,127,.06);}
         .movGrade tbody tr:hover td{background:rgba(46,204,143,.12);}
-        .movGrade td.movCorta{max-width:230px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
         body.theme-glass .movGrade thead th{background:#1b2430; color:#e8eef5;}
         body.theme-glass .movGrade th, body.theme-glass .movGrade td{border-color:rgba(255,255,255,.16);}
       </style>
-      <table class="data-table movGrade"><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
+      <table class="data-table movGrade" id="movTabela"><colgroup id="movCols"></colgroup><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
         <tbody id="movTbody"><tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr></tbody></table>
     </div>
 `;
   setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text');
+  // Colunas esticáveis (como no Sankhya): arrasta a borda direita do cabeçalho; duplo clique volta ao padrão. A largura fica salva neste navegador.
+  { const PADRAO = [26,64,220,84,220,150,96,96,96,116,116,116,110,92,300,70];
+    let larg = PADRAO.slice();
+    try{ const s = JSON.parse(localStorage.getItem('movColunas')||'null'); if(Array.isArray(s) && s.length===PADRAO.length) larg = s.map((n,k)=>Math.max(24, Number(n)||PADRAO[k])); }catch(_){}
+    const tab = document.getElementById('movTabela'), cols = document.getElementById('movCols');
+    const aplicar = ()=>{ cols.innerHTML = larg.map(w=>`<col style="width:${w}px">`).join(''); tab.style.width = larg.reduce((a,b)=>a+b,0)+'px'; };
+    aplicar();
+    tab.querySelectorAll('thead th').forEach((th,k)=>{
+      const p = document.createElement('span'); p.className = 'movPuxa'; p.title = 'Arraste para esticar a coluna (duplo clique volta ao padrão)'; th.appendChild(p);
+      p.addEventListener('dblclick', ()=>{ larg[k] = PADRAO[k]; aplicar(); localStorage.setItem('movColunas', JSON.stringify(larg)); });
+      p.addEventListener('mousedown', ev=>{ ev.preventDefault(); const x0 = ev.clientX, w0 = larg[k]; p.classList.add('on');
+        const mover = e=>{ larg[k] = Math.max(24, w0 + e.clientX - x0); aplicar(); };
+        const soltar = ()=>{ p.classList.remove('on'); document.removeEventListener('mousemove', mover); document.removeEventListener('mouseup', soltar); localStorage.setItem('movColunas', JSON.stringify(larg)); };
+        document.addEventListener('mousemove', mover); document.addEventListener('mouseup', soltar); });
+    });
+  }
   const ROT = { pendentes:'Pendentes', baixados:'Baixados', receitas:'Receitas', despesas:'Despesas', avencer:'A vencer', vencidos:'Vencidos' };
   const ligado = k => k==='avencer' ? f.prazo==='avencer' : k==='vencidos' ? f.prazo==='vencidos' : !!f[k];
   const pintarChips = ()=>box.querySelectorAll('[data-movchip]').forEach(c=>{ const on = ligado(c.dataset.movchip); c.textContent = (on?'✓ ':'')+ROT[c.dataset.movchip]; c.style.background = on?'rgba(46,204,143,.18)':'transparent'; c.style.border = '1px solid '+(on?'rgba(46,204,143,.6)':'var(--rule)'); c.style.color = on?'var(--ink)':'var(--ink-soft)'; c.style.fontWeight = on?'600':'400'; });
@@ -18401,7 +18419,7 @@ async function renderFinMovTodos(){
         <td>${i._hon?'H':''}${i.id}</td><td class="movCorta" title="${esc(i.empresaNome||'')}">${esc(i.empresaNome||'')}</td><td>${esc(finNumeroNf(i))}</td><td class="movCorta" title="${esc(rec?(i.clienteNome||''):(i.fornecedor||''))}">${esc(rec?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td class="movCorta" title="${esc(i.naturezaNome||'')}">${esc(i.naturezaNome||'—')}</td>
         <td style="white-space:nowrap;">${d(i.dataEmissaoNota)}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="white-space:nowrap;">${d(rec?i.dataRecebimento:i.dataPagamento)}</td>
         <td style="text-align:right; white-space:nowrap; color:${rec?'#059669':'var(--debit)'};">${fmtMoney(i.valor||0)}</td><td style="text-align:right; white-space:nowrap;">${bx?fmtMoney(bx):'—'}</td><td style="text-align:right; white-space:nowrap; font-weight:600;">${saldo>0.004?fmtMoney(saldo):'—'}</td>
-        <td>${esc(i.contaNome||'—')}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td><td class="movCorta" style="max-width:320px;" title="${esc(i.descricao||'')}">${esc(i.descricao||'')}</td>
+        <td title="${esc(i.contaNome||'')}">${esc(i.contaNome||'—')}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td><td class="movCorta" title="${esc(i.descricao||'')}">${esc(i.descricao||'')}</td>
         <td>${i._hon?`<button class="btn small" data-movhon="1" title="Abrir os boletos de honorários (gerar boleto, anexar, marcar pago)">Abrir</button>`:`<button class="btn small" data-movabrir="${i._tipo}" data-movid="${i.id}" title="Abrir em ${rec?'A Receber':'A Pagar'} para baixar, editar ou renegociar">Abrir</button>`}</td></tr>`; }).join('')
       : `<tr><td colspan="16"><div class="empty-state">Nenhum título com esses filtros.</div></td></tr>`;
     tb.querySelectorAll('[data-movhon]').forEach(b=>b.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); }));
