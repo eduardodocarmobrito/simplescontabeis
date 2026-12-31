@@ -21324,9 +21324,9 @@ async function renderHonorariosRobo(){
     <div class="card" style="max-width:820px;">
       <h3 style="margin-top:0;">Cobrança automática de honorários pelo WhatsApp</h3>
       <p class="subtitle" style="margin-bottom:12px;">Quando um cliente marcado abaixo manda mensagem com honorários em atraso, o robô responde
-        sozinho com o aviso de cobrança (e o boleto do lançamento — o gerado no Asaas ou o anexado à mão) e segura a conversa — ela some da fila do
-        atendimento até o pagamento ser marcado. Os dois interruptores nascem <b>desligados</b>; ligue só depois de validar.</p>
-      <label class="checkbox-row"><input type="checkbox" id="hrValidacao" ${cfg.validacaoAtiva?'checked':''} ${podeEditar?'':'disabled'}> Validar inadimplência (responde e segura a conversa de quem está em atraso)</label>
+        sozinho, antes de tudo, com o aviso de cobrança e o boleto em atraso (o gerado no Asaas ou o anexado à mão) — uma vez por dia. A conversa <b>não é travada</b>:
+        continua normalmente na fila do atendimento. Os dois interruptores nascem <b>desligados</b>; ligue só depois de validar.</p>
+      <label class="checkbox-row"><input type="checkbox" id="hrValidacao" ${cfg.validacaoAtiva?'checked':''} ${podeEditar?'':'disabled'}> Validar inadimplência (quando o cliente em atraso manda mensagem, a primeira resposta é o aviso com o boleto em atraso — sem travar a conversa)</label>
       <label class="checkbox-row"><input type="checkbox" id="hrBoletoAuto" ${cfg.envioBoletoAutomatico?'checked':''} ${podeEditar?'':'disabled'}> Enviar o boleto automaticamente junto com o aviso (se estiver anexado)</label>
       <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--rule);">
         <div style="font-weight:600; margin-bottom:6px;">Empresas que participam da validação</div>

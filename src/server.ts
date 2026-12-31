@@ -38717,9 +38717,9 @@ async function honorariosRoboLiberarEmpresa(empresaId: number, mensagem: string 
   }
 }
 const HONORARIOS_ROBO_TEXTO_COM_BOLETO =
-  "Olá! Identificamos que há honorários contábeis em atraso para esta empresa. Para liberar o acesso e a comunicação com o escritório, por favor regularize o pagamento — segue o boleto em anexo.";
+  "Olá! Antes de seguirmos com o seu atendimento: identificamos honorários contábeis em atraso para esta empresa. Segue o boleto para pagamento. Se já pagou, desconsidere esta mensagem.";
 const HONORARIOS_ROBO_TEXTO_SEM_BOLETO =
-  "Olá! Identificamos que há honorários contábeis em atraso para esta empresa. Para liberar o acesso e a comunicação com o escritório, por favor regularize o pagamento. Entre em contato por outro canal pra receber o boleto.";
+  "Olá! Antes de seguirmos com o seu atendimento: identificamos honorários contábeis em atraso para esta empresa. Em instantes enviaremos o boleto para pagamento. Se já pagou, desconsidere esta mensagem.";
 // Confere UMA conversa: acha a empresa pelo telefone, confere atraso, manda o aviso (1x por dia) e
 // segura a conversa. `gate` é a linha 'ativo' já existente em honorarios_robo_gate pra essa conversa,
 // se houver — só chama /claim quando NÃO existe ainda (reclamar de novo uma conversa que o próprio
@@ -38746,27 +38746,22 @@ async function honorariosRoboVerificarConversa(
   if (!hon?.participa_cobranca_robo) return;
   const atrasados = honorariosLancamentosEmAberto(empresa.id).filter((h) => h.status === "atrasado");
   if (!atrasados.length) return;
-  if (gate && gate.ultimo_aviso_em === hojeSp) return; // já avisou hoje — fica quieto, só continua segurando
-  const comBoleto = atrasados.find((h) => h.boletoPath);
-  await deskcommRoboEnviar(conv.id, comBoleto ? HONORARIOS_ROBO_TEXTO_COM_BOLETO : HONORARIOS_ROBO_TEXTO_SEM_BOLETO);
-  if (cfg.envio_boleto_automatico && comBoleto && comBoleto.boletoPath && fs.existsSync(comBoleto.boletoPath)) {
+  // Pedido de 2026-12-30: NÃO trava mais a conversa (sem /claim) — manda, antes de tudo, o aviso com o boleto
+  // em atraso, 1x por dia por conversa. A linha em honorarios_robo_gate (status 'aviso') é só o controle diário.
+  const reg = (sqlite.prepare(`SELECT * FROM honorarios_robo_gate WHERE conversation_id = ? AND status = 'aviso' ORDER BY id DESC LIMIT 1`).get(conv.id) as any);
+  if (reg && reg.ultimo_aviso_em === hojeSp) return;
+  const comBoleto = atrasados.find((h) => h.boletoPath && fs.existsSync(h.boletoPath));
+  let foiArquivo = false;
+  if (cfg.envio_boleto_automatico && comBoleto) {
     try {
-      const buf = fs.readFileSync(comBoleto.boletoPath);
-      await deskcommRoboEnviarArquivo(conv.contactPhone, empresa.nome, { nome: `Boleto ${comBoleto.competencia}.pdf`, tipo: "application/pdf", buffer: buf }, `Boleto honorários — ${comBoleto.competencia}`);
-    } catch (e: any) {
-      console.error(`[honorarios-robo] falha ao mandar o boleto (empresa ${empresa.id}):`, e.message);
-    }
+      await deskcommRoboEnviarArquivo(conv.contactPhone, empresa.nome, { nome: `Boleto ${comBoleto.competencia}.pdf`, tipo: "application/pdf", buffer: fs.readFileSync(comBoleto.boletoPath!) }, HONORARIOS_ROBO_TEXTO_COM_BOLETO);
+      foiArquivo = true;
+    } catch (e: any) { console.error(`[honorarios-robo] falha ao mandar o boleto (empresa ${empresa.id}):`, e.message); }
   }
-  if (!gate) {
-    try {
-      await deskcommRoboApi(`/conversations/${conv.id}/claim`, { method: "POST", body: {} });
-    } catch (e: any) {
-      console.error(`[honorarios-robo] falha ao assumir a conversa ${conv.id}:`, e.message);
-    }
-    sqlite.prepare(`INSERT INTO honorarios_robo_gate (empresa_id, conversation_id, status, ultimo_aviso_em) VALUES (?, ?, 'ativo', ?)`).run(empresa.id, conv.id, hojeSp);
-  } else {
-    sqlite.prepare(`UPDATE honorarios_robo_gate SET ultimo_aviso_em = ? WHERE id = ?`).run(hojeSp, gate.id);
-  }
+  if (!foiArquivo) await deskcommRoboEnviar(conv.id, HONORARIOS_ROBO_TEXTO_SEM_BOLETO);
+  if (reg) sqlite.prepare(`UPDATE honorarios_robo_gate SET ultimo_aviso_em = ? WHERE id = ?`).run(hojeSp, reg.id);
+  else sqlite.prepare(`INSERT INTO honorarios_robo_gate (empresa_id, conversation_id, status, ultimo_aviso_em) VALUES (?, ?, 'aviso', ?)`).run(empresa.id, conv.id, hojeSp);
+  void gate;
 }
 let honorariosRoboRodando = false;
 async function honorariosRoboRodar(): Promise<void> {
@@ -38804,23 +38799,9 @@ async function honorariosRoboRodar(): Promise<void> {
     // 2) conversas já SEGURADAS pelo robô — libera quem não está mais em atraso (ex.: pagamento
     // marcado direto, sem passar pela liberação automática) e reavisa (1x por dia) quem mandou
     // mensagem nova desde a última checagem.
-    const gatesAtivos = sqlite.prepare(`SELECT * FROM honorarios_robo_gate WHERE status = 'ativo'`).all() as any[];
-    for (const g of gatesAtivos) {
-      try {
-        const { data: conv } = await deskcommCtx().admin.from("conversations").select("id, status, last_inbound_at, contact:contacts(phone_number)").eq("id", g.conversation_id).maybeSingle();
-        if (!conv) continue;
-        if (!honorariosLancamentosEmAberto(g.empresa_id).some((h) => h.status === "atrasado")) {
-          await honorariosRoboLiberarEmpresa(g.empresa_id);
-          continue;
-        }
-        if (conv.status === "closed" || conv.status === "archived") continue; // fechada: nada a fazer
-        const inboundAtual = (conv as any).last_inbound_at;
-        if (!inboundAtual || inboundAtual === g.ultimo_inbound_visto) continue; // sem mensagem nova
-        sqlite.prepare(`UPDATE honorarios_robo_gate SET ultimo_inbound_visto = ? WHERE id = ?`).run(inboundAtual, g.id);
-        await honorariosRoboVerificarConversa({ id: conv.id, contactPhone: (conv as any).contact?.phone_number || null }, cfg, empresas, hojeSp, g);
-      } catch (e: any) {
-        console.error(`[honorarios-robo] falha ao reconferir a conversa segurada ${g.conversation_id}:`, e.message);
-      }
+    // 2) O modelo antigo segurava a conversa: solta as que ainda estiverem presas (sem mandar mensagem).
+    for (const g of sqlite.prepare(`SELECT DISTINCT empresa_id FROM honorarios_robo_gate WHERE status = 'ativo'`).all() as any[]) {
+      await honorariosRoboLiberarEmpresa(g.empresa_id, null);
     }
   } catch (e: any) {
     console.error("[honorarios-robo]", e.message);
