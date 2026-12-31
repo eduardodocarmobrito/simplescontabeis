@@ -25005,12 +25005,15 @@ function nfseGerarRecebivelSeEmitida(emissaoId: number) {
   if (!linha || linha.status !== "emitida") return;
   const jaExiste = sqlite.prepare(`SELECT 1 FROM financeiro_receber WHERE nfse_emissao_id = ?`).get(emissaoId);
   if (jaExiste) return;
+  // Honorário do mês já provisionado em A Receber: a provisão vira o título desta nota (não nasce um segundo título).
+  if (honTituloPromoverParaNfse(linha)) return;
   sqlite
     .prepare(
       `INSERT INTO financeiro_receber (empresa_id, descricao, cliente_nome, valor, vencimento, origem, nfse_emissao_id)
        VALUES (?, ?, ?, ?, ?, 'nfse', ?)`
     )
     .run(linha.empresa_id, `NFS-e nº ${linha.numero_nfse || linha.id} — ${linha.descricao_servico}`, linha.tomador_nome, linha.valor_servico, linha.competencia, emissaoId);
+  honTitulosSincSoon(); // se for a nota do honorário do mês, o lançamento passa a acompanhar este título
 }
 
 // ---------- Rotina automática de emissão de NFS-e (honorários do próprio escritório) ----------
@@ -26788,6 +26791,7 @@ function financeiroTitulosPorTipoDoc(empresaId: number): { tipo: string; recQtd:
   const rotulo = (r: any): string => {
     if (r.origem === "nfe") return mapFiscal[r.docFiscalTipo] || "Nota fiscal";
     if (r.origem === "nfse") return "NFS-e";
+    if (r.origem === "honorario") return "Honorários";
     if (r.origem === "ofx") return "Extrato";
     return r.tipoDocNome || "Sem tipo";
   };
@@ -27264,6 +27268,7 @@ function financeiroOfxConciliarTitulo(ofxRow: any, tabela: "financeiro_pagar" | 
   sqlite.prepare(`UPDATE ${tabela} SET status = 'pago', ${campoData} = ?, conta_id = ? WHERE id = ?`).run(ofxRow.data, ofxRow.conta_id, titulo.id);
   sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = ?, vinculo_id = ? WHERE id = ?`).run(tabela, titulo.id, ofxRow.id);
   financeiroOfxAprender(ofxRow.empresa_id, ofxRow.descricao, tabela === "financeiro_pagar" ? titulo.fornecedor : titulo.cliente_nome, tabela);
+  if (tabela === "financeiro_receber") honTitulosSincSoon(); // se o título é um honorário mensal, o lançamento vira pago
 }
 // Auto-conciliação no import: pra cada transação recém-trazida com valor igual + vencimento na janela:
 //  - 1 único candidato → baixa sozinho;
@@ -27835,7 +27840,9 @@ app.put("/api/financeiro/minha-empresa/receber/:id", requireCliente, requireModu
   // Lançamentos gerados por NFS-e OU por NF-e integrada (origem='nfse'|'nfe') têm descrição/valor
   // travados — só vencimento, status, conta e observação são editáveis, pra não desalinhar do valor
   // real da nota emitida.
-  const travadoPelaNfse = existente.origem === "nfse" || existente.origem === "nfe" || existente.origem === "ofx";
+  const travadoPelaNfse = existente.origem === "nfse" || existente.origem === "nfe" || existente.origem === "ofx" || existente.origem === "honorario";
+  const erroHonorario = honTituloAoEditarReceber(existente, statusValido, vencimento || existente.vencimento);
+  if (erroHonorario) return res.status(400).json({ error: erroHonorario });
   let tipoDocFinal = existente.tipo_documento_id;
   if (existente.origem === "manual") {
     const td = validarTipoDocManual(user.empresaId, { tipoDocumentoId: req.body?.tipoDocumentoId !== undefined ? req.body.tipoDocumentoId : existente.tipo_documento_id });
@@ -27854,7 +27861,9 @@ app.put("/api/financeiro/minha-empresa/receber/:id", requireCliente, requireModu
       travadoPelaNfse ? existente.valor : valor != null ? Number(valor) : existente.valor,
       vencimento || existente.vencimento,
       statusValido,
-      statusValido === "pago" ? new Date().toISOString().slice(0, 10) : statusValido === existente.status ? existente.data_recebimento : null,
+      // Já estava recebido (edição de natureza, observação etc.): a data do recebimento não muda — antes ela pulava
+      // pra hoje a cada edição, mesmo em título baixado pelo extrato.
+      statusValido === "pago" ? (existente.status === "pago" && existente.data_recebimento ? existente.data_recebimento : honHojeSp()) : statusValido === existente.status ? existente.data_recebimento : null,
       observacao !== undefined ? observacao || null : existente.observacao,
       contaId !== undefined ? (contaId ? Number(contaId) : null) : existente.conta_id,
       tipoDocFinal,
@@ -27862,12 +27871,14 @@ app.put("/api/financeiro/minha-empresa/receber/:id", requireCliente, requireModu
       formaPagamentoFinal,
       existente.id
     );
+  honTitulosSincronizar(); // título que é honorário mensal: o lançamento acompanha a nova situação
   res.json({ ok: true });
 });
 app.delete("/api/financeiro/minha-empresa/receber/:id", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
   const existente = sqlite.prepare(`SELECT origem FROM financeiro_receber WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), user.empresaId) as any;
   if (!existente) return res.status(404).json({ error: "Lançamento não encontrado." });
+  { const bloqueio = honTituloBloqueioExcluir(Number(req.params.id)); if (bloqueio) return res.status(409).json({ error: bloqueio }); }
   if (existente.origem === "nfse") return res.status(409).json({ error: "Este recebível veio de uma NFS-e emitida — cancele a nota se não for mais válido, em vez de excluir aqui." });
   if (existente.origem === "nfe") return res.status(409).json({ error: "Este recebível veio de uma nota integrada — desmarque a integração na nota (Notas de Entradas/Saídas) em vez de excluir aqui." });
   financeiroReverterUsoAdiantamento("financeiro_receber", Number(req.params.id));
@@ -28067,10 +28078,12 @@ app.post("/api/financeiro/baixar-titulos", blockCliente, requirePermissao("finan
     if (!honorariosLancamentosEmAberto(antes.empresa_id).some((h) => h.status === "atrasado")) void honorariosRoboLiberarEmpresa(antes.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar após a baixa:", e.message));
     if (!HON_ASAAS_PAGOS.includes(antes.asaas_status)) honAsaasAoEditar("lancamento", antes, user.escritorioId);
   }
+  honTitulosSincronizar(); // título que é honorário mensal: o lançamento vira pago junto
   console.log(`[financeiro] baixa manual em lote por ${user.nome || user.email || user.id}: ${n} título(s), data ${data}`);
   res.json({ ok: true, baixados: n });
 });
 app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  honTitulosSincronizar();
   const ids = (empresasVisiveis((req as any).user) || []).map(Number).filter((n) => Number.isInteger(n));
   if (!ids.length) return res.json({ receber: [], pagar: [] });
   const lista = ids.join(",");
@@ -28195,6 +28208,7 @@ app.delete("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requir
 app.get("/api/financeiro/empresas/:empresaId/receber", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
+  honTitulosSincronizar();
   const dataDe = typeof req.query.dataDe === "string" && req.query.dataDe ? req.query.dataDe : null;
   const dataAte = typeof req.query.dataAte === "string" && req.query.dataAte ? req.query.dataAte : null;
   let sql = `SELECT r.id, r.descricao, r.cliente_nome as clienteNome, r.valor, r.vencimento, r.status, r.valor_pago as valorPago, r.data_recebimento as dataRecebimento, r.observacao,
@@ -28239,7 +28253,9 @@ app.put("/api/financeiro/empresas/:empresaId/receber/:id", blockCliente, require
   if (!existente) return res.status(404).json({ error: "Lançamento não encontrado." });
   const { descricao, clienteNome, valor, vencimento, status, observacao, contaId } = req.body || {};
   const statusValido = ["pendente", "pago", "atrasado", "cancelado"].includes(status) ? status : existente.status;
-  const travadoPelaNfse = existente.origem === "nfse" || existente.origem === "nfe" || existente.origem === "ofx";
+  const travadoPelaNfse = existente.origem === "nfse" || existente.origem === "nfe" || existente.origem === "ofx" || existente.origem === "honorario";
+  const erroHonorario = honTituloAoEditarReceber(existente, statusValido, vencimento || existente.vencimento);
+  if (erroHonorario) return res.status(400).json({ error: erroHonorario });
   let tipoDocFinal = existente.tipo_documento_id;
   if (existente.origem === "manual") {
     const td = validarTipoDocManual(empresaId, { tipoDocumentoId: req.body?.tipoDocumentoId !== undefined ? req.body.tipoDocumentoId : existente.tipo_documento_id });
@@ -28256,7 +28272,9 @@ app.put("/api/financeiro/empresas/:empresaId/receber/:id", blockCliente, require
       travadoPelaNfse ? existente.valor : valor != null ? Number(valor) : existente.valor,
       vencimento || existente.vencimento,
       statusValido,
-      statusValido === "pago" ? new Date().toISOString().slice(0, 10) : statusValido === existente.status ? existente.data_recebimento : null,
+      // Já estava recebido (edição de natureza, observação etc.): a data do recebimento não muda — antes ela pulava
+      // pra hoje a cada edição, mesmo em título baixado pelo extrato.
+      statusValido === "pago" ? (existente.status === "pago" && existente.data_recebimento ? existente.data_recebimento : honHojeSp()) : statusValido === existente.status ? existente.data_recebimento : null,
       observacao !== undefined ? observacao || null : existente.observacao,
       contaId !== undefined ? (contaId ? Number(contaId) : null) : existente.conta_id,
       tipoDocFinal,
@@ -28264,6 +28282,7 @@ app.put("/api/financeiro/empresas/:empresaId/receber/:id", blockCliente, require
       formaPagamentoFinal,
       existente.id
     );
+  honTitulosSincronizar(); // título que é honorário mensal: o lançamento acompanha a nova situação
   res.json({ ok: true });
 });
 app.delete("/api/financeiro/empresas/:empresaId/receber/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
@@ -28271,6 +28290,7 @@ app.delete("/api/financeiro/empresas/:empresaId/receber/:id", blockCliente, requ
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });
   const existente = sqlite.prepare(`SELECT origem FROM financeiro_receber WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), empresaId) as any;
   if (!existente) return res.status(404).json({ error: "Lançamento não encontrado." });
+  { const bloqueio = honTituloBloqueioExcluir(Number(req.params.id)); if (bloqueio) return res.status(409).json({ error: bloqueio }); }
   if (existente.origem === "nfse") return res.status(409).json({ error: "Este recebível veio de uma NFS-e emitida — cancele a nota se não for mais válido, em vez de excluir aqui." });
   if (existente.origem === "nfe") return res.status(409).json({ error: "Este recebível veio de uma nota integrada — desmarque a integração na nota (Busca de XML) em vez de excluir aqui." });
   financeiroReverterUsoAdiantamento("financeiro_receber", Number(req.params.id));
@@ -29733,11 +29753,13 @@ app.put("/api/financeiro/honorarios/:empresaId", blockCliente, requirePermissao(
     )
     .run(empresaId, Number(valor) || 0, Number(diaVencimento) || 10, ativo === false ? 0 : 1, observacao || null);
   honorarioSincronizarParaNfse(empresaId, Number(valor) || 0);
+  honTitulosRotina(); // empresa marcada como ativa já aparece em A Receber
   res.json({ ok: true });
 });
 
 app.get("/api/financeiro/lancamentos", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const user = (req as any).user;
+  honTitulosSincronizar();
   const competencia = req.query.competencia ? String(req.query.competencia) : null;
   let sql = `SELECT l.*, e.nome as empresaNome FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id`;
   const params: any[] = [];
@@ -29799,6 +29821,7 @@ app.put("/api/financeiro/lancamentos/:id", blockCliente, requirePermissao("finan
     }
   }
   honAsaasAoEditar("lancamento", existing, (req as any).user.escritorioId);
+  honTitulosSincronizar(); // o título de A Receber deste honorário acompanha (baixa, reabre, cancela, valor)
   res.json({ ok: true });
 });
 // Editar o título de honorário pela Movimentação Financeira (valor, vencimento, situação). Se o título tem boleto
@@ -29832,6 +29855,7 @@ app.post("/api/financeiro/lancamentos/:id/titulo", blockCliente, requirePermissa
       boletoNovo = true;
     } catch (e: any) { aviso = "Título salvo, mas o boleto novo não foi gerado: " + String(e.message || e); }
   } else honAsaasAoEditar("lancamento", antes, user.escritorioId);
+  honTitulosSincronizar(); // o título de A Receber deste honorário acompanha (baixa, reabre, cancela, valor, vencimento)
   const depois = sqlite.prepare(`SELECT * FROM honorarios_lancamentos WHERE id = ?`).get(id) as any;
   if (boletoNovo && depois.asaas_erro) aviso = "Boleto novo gerado, mas o PDF ainda não veio do Asaas: " + depois.asaas_erro;
   res.json({ ok: true, boletoNovo, temBoleto: !!(depois.boleto_path && fs.existsSync(depois.boleto_path)), aviso, item: depois });
@@ -30012,6 +30036,7 @@ function honAsaasAplicar(paymentId: string, info: { status: string; dataPagament
         .run(info.dataPagamento, honHojeSp(), info.status === "RECEIVED_IN_CASH" ? "Recebido direto" : HON_FORMA[info.forma || ""] || "Asaas", row.id).changes > 0;
       if (virou) {
         console.log(`[honorarios-asaas] ${alvo} ${row.id} (empresa ${row.empresa_id}) pago — cobrança ${paymentId}`);
+        if (alvo === "lancamento") honTitulosSincSoon();
         if (!honorariosLancamentosEmAberto(row.empresa_id).some((h) => h.status === "atrasado"))
           void honorariosRoboLiberarEmpresa(row.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar após pagamento:", e.message));
       }
@@ -30338,6 +30363,32 @@ function honAsaasClassificarRecebimentos(empresaId: number, contaId: number, pay
       if (l) origem = { cliente: l.nome, descricao: `Honorários ${String(l.competencia || "").split("-").reverse().join("/")}`, vencimento: l.vencimento, natureza: "Honorários" };
     }
     if (!origem) continue; // cobrança criada direto no Asaas: fica pra conciliar na mão
+    // Honorário do mês com título em A Receber (provisão ou NFS-e): a baixa é NESSE título, não por nome e valor.
+    const lancTit = av ? null : (sqlite.prepare(`SELECT receber_id FROM honorarios_lancamentos WHERE asaas_payment_id = ? AND receber_id IS NOT NULL`).get(paymentId) as any);
+    const tit = lancTit ? (sqlite.prepare(`SELECT * FROM financeiro_receber WHERE id = ? AND empresa_id = ?`).get(lancTit.receber_id, empresaId) as any) : null;
+    const titAberto = !!tit && (tit.status === "pendente" || tit.status === "atrasado");
+    // Já baixado (à mão, ou pela espera do extrato) e ainda sem movimento do banco ligado: este movimento é o dele.
+    const titBaixadoSolto = !!tit && tit.status === "pago" && !sqlite.prepare(`SELECT 1 FROM financeiro_ofx_transacoes WHERE vinculo_tabela = 'financeiro_receber' AND vinculo_id = ?`).get(tit.id);
+    if (tit && (titAberto || titBaixadoSolto)) {
+      // Entrou valor diferente do título (juros/multa ou desconto no boleto): a provisão passa a valer o que entrou;
+      // título de nota mantém o valor da nota e a diferença vira um lançamento próprio na mesma conta e data — assim o
+      // saldo da conta fecha com o Asaas.
+      const diferenca = Math.round((t.valor - Number(tit.valor)) * 100) / 100;
+      if (tit.origem === "honorario" && !(Number(tit.valor_pago) > 0)) {
+        if (Math.abs(diferenca) >= 0.01) sqlite.prepare(`UPDATE financeiro_receber SET valor = ? WHERE id = ?`).run(t.valor, tit.id);
+      } else if (diferenca >= 0.01)
+        sqlite.prepare(`INSERT INTO financeiro_receber (empresa_id, descricao, cliente_nome, valor, vencimento, status, data_recebimento, conta_id, origem, natureza_id) VALUES (?, ?, ?, ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+          .run(empresaId, `Juros e multa — ${origem.descricao}`, origem.cliente, diferenca, t.data, t.data, contaId, naturezaCriar(empresaId, { nome: "Juros e Multas Recebidos" }).id || null);
+      else if (diferenca <= -0.01)
+        sqlite.prepare(`INSERT INTO financeiro_pagar (empresa_id, descricao, fornecedor, valor, vencimento, status, data_pagamento, conta_id, origem, natureza_id) VALUES (?, ?, ?, ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+          .run(empresaId, `Desconto concedido — ${origem.descricao}`, origem.cliente, -diferenca, t.data, t.data, contaId, naturezaCriar(empresaId, { nome: "Descontos Concedidos" }).id || null);
+      if (titAberto) financeiroOfxConciliarTitulo(t, "financeiro_receber", tit);
+      else {
+        sqlite.prepare(`UPDATE financeiro_receber SET conta_id = ?, data_recebimento = ? WHERE id = ?`).run(contaId, t.data, tit.id);
+        sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET status = 'conciliado', vinculo_tabela = 'financeiro_receber', vinculo_id = ? WHERE id = ?`).run(tit.id, t.id);
+      }
+      n++; continue;
+    }
     const abertos = (sqlite.prepare(`SELECT * FROM financeiro_receber WHERE empresa_id = ? AND status IN ('pendente','atrasado') AND ABS(valor - ?) < 0.01 ORDER BY date(vencimento), id`).all(empresaId, t.valor) as any[])
       .filter((r) => ofxNorm(r.cliente_nome || "") === ofxNorm(origem!.cliente));
     if (abertos.length) { financeiroOfxConciliarTitulo(t, "financeiro_receber", abertos[0]); n++; continue; }
@@ -32040,6 +32091,250 @@ function honAsaasAoEditar(alvo: HonAlvo, antes: any, escritorioId: number): void
   try { cred = honAsaasCred(escritorioId); } catch (e: any) { return falhou(e); }
   if (depois.status === "pago") void asaas.receberEmDinheiro(antes.asaas_payment_id, Number(depois.valor), depois.data_pagamento || honHojeSp(), cred).then(() => sqlite.prepare(`UPDATE ${honTabela(alvo)} SET asaas_status = 'RECEIVED_IN_CASH' WHERE id = ?`).run(antes.id)).catch(falhou);
   else if (depois.status === "cancelado" || Number(depois.valor) !== Number(antes.valor) || depois.vencimento !== antes.vencimento) void honAsaasCancelarBoleto(alvo, antes.id, escritorioId).catch(falhou);
+}
+// ======================= HONORÁRIOS EM A RECEBER (título do honorário mensal) =======================
+// Pedido (2026-12-31): empresa marcada como Ativa em Honorários por empresa já tem que aparecer em A Receber do
+// Financeiro do escritório, e o extrato importado tem que conciliar e baixar sozinho o que encontrar.
+// Cada lançamento mensal (honorarios_lancamentos) passa a ter UM título em A Receber da empresa do próprio escritório
+// (receber_id):
+//  - se a NFS-e de honorários contábeis daquele cliente e daquele mês já gerou um título, é ESSE o título (não duplica);
+//  - senão nasce a provisão (origem 'honorario'): "Honorários contábeis MM/AAAA", no nome do cliente e no vencimento do
+//    lançamento. Quando a NFS-e sai depois, a própria provisão vira o título da nota (honTituloPromoverParaNfse).
+// Como o título é um título comum de A Receber, a conciliação do extrato (OFX ou Asaas) já o encontra e baixa, e ele entra
+// nos relatórios e no fluxo de caixa. A situação anda junta nos dois sentidos: título baixado → honorário pago; honorário
+// marcado como pago (tela de Honorários) → título baixado; um lado reaberto ou cancelado → o outro acompanha.
+try { sqlite.exec(`ALTER TABLE honorarios_lancamentos ADD COLUMN receber_id INTEGER`); } catch { /* já existe */ }
+// receber_estado = como os dois estavam na última conferência ('aberto' | 'pago'). Quando divergem, é por ele que se sabe
+// QUEM mudou (ex.: os dois estavam pagos e o título voltou pra pendente → foi o título; o honorário volta junto).
+try { sqlite.exec(`ALTER TABLE honorarios_lancamentos ADD COLUMN receber_estado TEXT`); } catch { /* já existe */ }
+sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_hon_lanc_receber ON honorarios_lancamentos(receber_id)`);
+const HON_TITULO_NATUREZA = "Honorários";
+const honTituloDescricao = (competencia: string) => `Honorários contábeis ${String(competencia || "").split("-").reverse().join("/")}`;
+// Empresa do PRÓPRIO escritório (mesmo CNPJ do escritório; na falta, a indicada no cadastro do escritório).
+function honEmpresaPropria(escritorioId: number): number | null {
+  const r = sqlite.prepare(`SELECT empresa_id, cnpj FROM escritorios WHERE id = ?`).get(escritorioId) as any;
+  if (!r) return null;
+  const cnpj = String(r.cnpj || "").replace(/\D/g, "");
+  const porCnpj = cnpj ? (sqlite.prepare(`SELECT id FROM empresas WHERE escritorio_id = ? AND replace(replace(replace(cnpj,'.',''),'/',''),'-','') = ? ORDER BY ativo DESC, id LIMIT 1`).get(escritorioId, cnpj) as any)?.id : null;
+  return porCnpj || r.empresa_id || null;
+}
+// Título gerado pela NFS-e de honorários contábeis do cliente naquela competência (emissão automática do escritório).
+function honTituloDaNfse(empresaPropria: number, clienteId: number, competencia: string): any | null {
+  const item = honorarioItemContabil(clienteId);
+  if (!item) return null;
+  return (sqlite.prepare(
+    `SELECT r.* FROM financeiro_receber r JOIN nfse_emissoes ne ON ne.id = r.nfse_emissao_id
+     WHERE r.empresa_id = ? AND ne.agendamento_item_id = ? AND substr(ne.competencia, 1, 7) = ? AND ne.status = 'emitida'
+       AND r.status NOT IN ('cancelado','renegociado')
+       AND NOT EXISTS (SELECT 1 FROM honorarios_lancamentos x WHERE x.receber_id = r.id)
+     ORDER BY r.id DESC LIMIT 1`
+  ).get(empresaPropria, item.id, competencia) as any) || null;
+}
+// A NFS-e saiu e o honorário do mês já estava provisionado: a provisão vira o título da nota (não nasce um segundo).
+function honTituloPromoverParaNfse(emissao: any): boolean {
+  try {
+    if (!emissao?.agendamento_item_id) return false;
+    const item = sqlite.prepare(`SELECT empresa_id FROM nfse_agendamento_itens WHERE id = ?`).get(emissao.agendamento_item_id) as any;
+    if (!item || honorarioItemContabil(item.empresa_id)?.id !== emissao.agendamento_item_id) return false;
+    const l = sqlite.prepare(`SELECT id, receber_id, asaas_payment_id FROM honorarios_lancamentos WHERE empresa_id = ? AND competencia = ? AND receber_id IS NOT NULL`).get(item.empresa_id, String(emissao.competencia || "").slice(0, 7)) as any;
+    if (!l) return false;
+    const t = sqlite.prepare(`SELECT * FROM financeiro_receber WHERE id = ? AND empresa_id = ? AND origem = 'honorario' AND nfse_emissao_id IS NULL AND status NOT IN ('cancelado','renegociado')`).get(l.receber_id, emissao.empresa_id) as any;
+    if (!t) return false;
+    // Ainda em aberto, sem baixa parcial e sem boleto emitido: vale o valor da nota (o honorário pode ter mudado no mês).
+    const valorNota = Number(emissao.valor_servico);
+    const acompanha = (t.status === "pendente" || t.status === "atrasado") && !(Number(t.valor_pago) > 0) && !l.asaas_payment_id && valorNota > 0 && Math.abs(valorNota - Number(t.valor)) >= 0.005;
+    sqlite.prepare(`UPDATE financeiro_receber SET origem = 'nfse', nfse_emissao_id = ?, descricao = ?, valor = ? WHERE id = ?`)
+      .run(emissao.id, `NFS-e nº ${emissao.numero_nfse || emissao.id} — ${emissao.descricao_servico}`, acompanha ? valorNota : t.valor, t.id);
+    if (acompanha) sqlite.prepare(`UPDATE honorarios_lancamentos SET valor = ? WHERE id = ?`).run(valorNota, l.id);
+    return true;
+  } catch (e: any) {
+    console.error("[honorarios-titulo] provisão → NFS-e:", e?.message || e);
+    return false;
+  }
+}
+// Troca a situação do lançamento com os mesmos efeitos de quando é feito na tela de Honorários: solta a conversa que o
+// robô de cobrança segurava e acerta o boleto em aberto no Asaas (pago por fora dá baixa lá; cancelado cancela o boleto).
+function honLancamentoMudar(l: any, status: "pago" | "pendente" | "cancelado", dataPagamento: string | null, obs: string | null, semAvisoAsaas = false): void {
+  const antes = { ...l };
+  const observacao = obs ? (l.observacao ? `${l.observacao} — ${obs}` : obs).slice(0, 500) : l.observacao ?? null;
+  const data = status === "pago" ? dataPagamento || honHojeSp() : null;
+  sqlite.prepare(`UPDATE honorarios_lancamentos SET status = ?, data_pagamento = ?, forma_pagamento = CASE WHEN ? = 'pago' THEN COALESCE(forma_pagamento, 'Financeiro') ELSE forma_pagamento END, observacao = ? WHERE id = ?`)
+    .run(status, data, status, observacao, l.id);
+  l.status = status; l.data_pagamento = data; l.observacao = observacao;
+  if (status !== "pendente" && (antes.status === "pendente" || antes.status === "atrasado")) {
+    if (!honorariosLancamentosEmAberto(l.empresa_id).some((h) => h.status === "atrasado")) void honorariosRoboLiberarEmpresa(l.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar:", e.message));
+    if (!semAvisoAsaas && !HON_ASAAS_PAGOS.includes(antes.asaas_status)) honAsaasAoEditar("lancamento", antes, l._esc);
+  }
+}
+function honTituloSincronizarLinha(l: any, propria: number): void {
+  const aberto = (s: any) => s === "pendente" || s === "atrasado";
+  const hoje = honHojeSp();
+  const gravar = (campos: string, ...p: any[]) => { sqlite.prepare(`UPDATE honorarios_lancamentos SET ${campos} WHERE id = ?`).run(...p, l.id); };
+  const extratoDe = (id: number) => sqlite.prepare(`SELECT fitid FROM financeiro_ofx_transacoes WHERE vinculo_tabela = 'financeiro_receber' AND vinculo_id = ? LIMIT 1`).get(id) as any;
+  const intocada = (x: any) => x.origem === "honorario" && aberto(x.status) && !(Number(x.valor_pago) > 0) && !extratoDe(x.id);
+  let t = l.receber_id ? (sqlite.prepare(`SELECT * FROM financeiro_receber WHERE id = ?`).get(l.receber_id) as any) : null;
+  const soltar = () => { gravar(`receber_id = NULL, receber_estado = NULL`); l.receber_id = null; l.receber_estado = null; t = null; };
+  if (l.receber_id && (!t || t.empresa_id !== propria)) soltar();
+  // Título cancelado ou renegociado no Financeiro. Provisão cancelada = honorário do mês cancelado; renegociado = as
+  // parcelas novas substituem o honorário; nota cancelada só solta (o honorário segue em aberto e ganha provisão).
+  if (t && (t.status === "cancelado" || t.status === "renegociado")) {
+    const reneg = t.status === "renegociado";
+    if ((reneg || t.origem === "honorario") && aberto(l.status)) honLancamentoMudar(l, "cancelado", null, `${reneg ? "Renegociado" : "Cancelado"} no Financeiro (título nº ${t.id}).`);
+    soltar();
+  }
+  if (l.status === "cancelado") {
+    if (t) { if (intocada(t)) sqlite.prepare(`DELETE FROM financeiro_receber WHERE id = ?`).run(t.id); soltar(); }
+    return;
+  }
+  if (!t) {
+    if (!aberto(l.status)) return; // pago sem título: nada a provisionar
+    const nota = honTituloDaNfse(propria, l.empresa_id, l.competencia);
+    if (nota) t = nota;
+    else if (Number(l.valor) > 0) {
+      const naturezaId = naturezaCriar(propria, { nome: HON_TITULO_NATUREZA }).id || null;
+      const id = Number(sqlite.prepare(`INSERT INTO financeiro_receber (empresa_id, descricao, cliente_nome, valor, vencimento, status, origem, natureza_id, observacao) VALUES (?, ?, ?, ?, ?, 'pendente', 'honorario', ?, ?)`)
+        .run(propria, honTituloDescricao(l.competencia), l._cliente, Number(l.valor), l.vencimento, naturezaId, "Honorário mensal (Financeiro › Honorários por empresa)").lastInsertRowid);
+      t = sqlite.prepare(`SELECT * FROM financeiro_receber WHERE id = ?`).get(id) as any;
+    } else return;
+    gravar(`receber_id = ?, receber_estado = NULL`, t.id);
+    l.receber_id = t.id; l.receber_estado = null;
+  }
+  if (aberto(t.status)) {
+    // Honorário zerado: não há o que receber — a provisão (ainda intocada) sai.
+    if (t.origem === "honorario" && aberto(l.status) && !(Number(l.valor) > 0) && intocada(t)) { sqlite.prepare(`DELETE FROM financeiro_receber WHERE id = ?`).run(t.id); soltar(); return; }
+    // Provisão acompanha o valor do lançamento; título em aberto (provisão ou nota) acompanha o vencimento do honorário
+    // (a NFS-e nasce com vencimento no dia 1º, que é só a competência).
+    const sets: string[] = [], ps: any[] = [];
+    if (t.origem === "honorario" && Number(l.valor) > 0 && !(Number(t.valor_pago) > 0) && Math.abs(Number(t.valor) - Number(l.valor)) >= 0.005) { sets.push("valor = ?"); ps.push(Number(l.valor)); }
+    if (aberto(l.status) && /^\d{4}-\d{2}-\d{2}$/.test(String(l.vencimento || "")) && t.vencimento !== l.vencimento) { sets.push("vencimento = ?"); ps.push(l.vencimento); }
+    if (t.origem === "honorario" && l._cliente && t.cliente_nome !== l._cliente) { sets.push("cliente_nome = ?"); ps.push(l._cliente); }
+    if (sets.length) sqlite.prepare(`UPDATE financeiro_receber SET ${sets.join(", ")} WHERE id = ?`).run(...ps, t.id);
+  }
+  const tPago = t.status === "pago", lPago = l.status === "pago", base = l.receber_estado;
+  if (tPago && !lPago) {
+    if (base === "pago") {
+      // Os dois estavam pagos e o HONORÁRIO foi reaberto: o título volta a ficar em aberto (e solta o extrato).
+      financeiroSoltarVinculoOfx("financeiro_receber", t.id);
+      sqlite.prepare(`UPDATE financeiro_receber SET status = 'pendente', data_recebimento = NULL WHERE id = ?`).run(t.id);
+      gravar(`receber_estado = 'aberto'`);
+    } else {
+      // O título foi baixado (extrato, baixa manual, adiantamento): o honorário vira pago na mesma data. Se a baixa veio
+      // do próprio extrato do Asaas, o boleto já está pago lá — não manda o aviso de "recebido por fora".
+      const doAsaas = String(extratoDe(t.id)?.fitid || "").startsWith("asaas:");
+      honLancamentoMudar(l, "pago", /^\d{4}-\d{2}-\d{2}/.test(String(t.data_recebimento || "")) ? String(t.data_recebimento).slice(0, 10) : hoje, null, doAsaas);
+      gravar(`receber_estado = 'pago'`);
+    }
+  } else if (!tPago && lPago) {
+    const peloBoleto = !!l.asaas_payment_id && (l.asaas_status === "RECEIVED" || l.asaas_status === "CONFIRMED");
+    if (base === "pago" && !peloBoleto) {
+      // Os dois estavam pagos e o TÍTULO voltou pra pendente no Financeiro: o honorário volta junto.
+      honLancamentoMudar(l, "pendente", null, null);
+      gravar(`receber_estado = 'aberto'`);
+    } else {
+      // O honorário foi dado como pago do lado dele: baixa o título. Pago pelo boleto do Asaas: quem baixa é o extrato
+      // do Asaas (na conta certa, ligado ao movimento) — espera 3 dias por ele antes de baixar por aqui.
+      const dataPg = /^\d{4}-\d{2}-\d{2}/.test(String(l.data_pagamento || "")) ? String(l.data_pagamento).slice(0, 10) : hoje;
+      const v = peloBoleto ? honAsaasContaVinculada(l._esc) : null;
+      const contaAsaas = v && v.conta.empresa_id === t.empresa_id ? v.conta.id : null;
+      if (contaAsaas && dataPg > honSomaDias(hoje, -3)) { if (base) gravar(`receber_estado = NULL`); return; }
+      sqlite.prepare(`UPDATE financeiro_receber SET status = 'pago', data_recebimento = ?, conta_id = COALESCE(conta_id, ?) WHERE id = ? AND status IN ('pendente','atrasado')`).run(dataPg, contaAsaas, t.id);
+      gravar(`receber_estado = 'pago'`);
+    }
+  } else {
+    const estado = tPago ? "pago" : "aberto";
+    if (base !== estado) gravar(`receber_estado = ?`, estado);
+  }
+}
+// Confere todos os lançamentos que ainda têm algo a acertar (os já quitados dos dois lados ficam de fora da consulta).
+// Nunca lança erro: é chamada de dentro de rotas e de leituras.
+// (var, não let: estas funções são chamadas de rotas definidas antes deste ponto do arquivo.)
+var honTitulosSincronizando = false;
+function honTitulosSincronizar(): void {
+  if (honTitulosSincronizando) return;
+  honTitulosSincronizando = true;
+  try {
+    const linhas = sqlite.prepare(
+      `SELECT l.*, e.nome AS _cliente, e.escritorio_id AS _esc
+       FROM honorarios_lancamentos l JOIN empresas e ON e.id = l.empresa_id
+       LEFT JOIN financeiro_receber r ON r.id = l.receber_id
+       WHERE (l.receber_id IS NULL AND l.status IN ('pendente','atrasado'))
+          OR (l.receber_id IS NOT NULL AND NOT (l.status = 'pago' AND COALESCE(r.status, '') = 'pago' AND COALESCE(l.receber_estado, '') = 'pago'))
+       ORDER BY l.id`
+    ).all() as any[];
+    const proprias = new Map<number, number | null>();
+    for (const l of linhas) {
+      if (!proprias.has(l._esc)) proprias.set(l._esc, honEmpresaPropria(l._esc));
+      const propria = proprias.get(l._esc);
+      // Sem empresa do escritório cadastrada não há onde lançar; honorário da própria empresa do escritório não se cobra.
+      if (!propria || propria === l.empresa_id) continue;
+      try { honTituloSincronizarLinha(l, propria); }
+      catch (e: any) { console.error(`[honorarios-titulo] lançamento ${l.id}: ${e?.message || e}`); }
+    }
+  } catch (e: any) {
+    console.error("[honorarios-titulo] conferência:", e?.message || e);
+  } finally { honTitulosSincronizando = false; }
+}
+// Pra quem dá baixa em vários títulos em sequência (conciliação do extrato): uma conferência só, logo depois.
+var honTitulosSincMarcada = false;
+function honTitulosSincSoon(): void {
+  if (honTitulosSincMarcada) return;
+  honTitulosSincMarcada = true;
+  setImmediate(() => { honTitulosSincMarcada = false; honTitulosSincronizar(); });
+}
+// Todo mês os honorários ATIVOS ganham sozinhos o lançamento da competência (antes dependia de um clique). Só cria o que
+// falta e não gera boleto. Se o vencimento deste mês já passou (honorário ligado depois do dia de vencimento, ou a
+// rotina entrando no ar no fim do mês), começa no mês que vem — assim nenhum título nasce vencido. O mês que ficou de
+// fora ainda pode ser gerado à mão (Gerar lançamentos).
+function honLancamentosDoMes(): number {
+  const hoje = honHojeSp(), comp = hoje.slice(0, 7);
+  const [ano, mes] = comp.split("-").map(Number);
+  const ultimoDia = new Date(ano, mes, 0).getDate();
+  const faltam = sqlite.prepare(
+    `SELECT h.empresa_id, h.valor, h.dia_vencimento
+     FROM honorarios h JOIN empresas e ON e.id = h.empresa_id
+     WHERE h.ativo = 1 AND e.ativo = 1 AND NOT EXISTS (SELECT 1 FROM honorarios_lancamentos l WHERE l.empresa_id = h.empresa_id AND l.competencia = ?)`
+  ).all(comp) as any[];
+  let criados = 0;
+  for (const h of faltam) {
+    const vencimento = `${comp}-${String(Math.min(Math.max(1, Number(h.dia_vencimento) || 10), ultimoDia)).padStart(2, "0")}`;
+    if (vencimento < hoje) continue;
+    criados += Number(sqlite.prepare(`INSERT OR IGNORE INTO honorarios_lancamentos (empresa_id, competencia, valor, vencimento, status) VALUES (?, ?, ?, ?, 'pendente')`).run(h.empresa_id, comp, Number(h.valor) || 0, vencimento).changes);
+  }
+  if (criados) console.log(`[honorarios-titulo] ${comp}: ${criados} lançamento(s) do mês criado(s) para os honorários ativos`);
+  return criados;
+}
+function honTitulosRotina(): void {
+  try { honLancamentosDoMes(); } catch (e: any) { console.error("[honorarios-titulo] lançamentos do mês:", e?.message || e); }
+  honTitulosSincronizar();
+}
+setTimeout(honTitulosRotina, 100_000);
+setInterval(honTitulosRotina, 10 * 60_000);
+// Título de A Receber que é o honorário mensal de um cliente, editado pelo Financeiro. Devolve o motivo quando a
+// alteração não pode ser feita por ali; vencimento novo passa a valer também no honorário (senão voltaria atrás).
+function honTituloAoEditarReceber(existente: any, novoStatus: string, novoVencimento: string): string | null {
+  const l = sqlite.prepare(`SELECT * FROM honorarios_lancamentos WHERE receber_id = ?`).get(existente.id) as any;
+  if (!l) {
+    // Provisão cancelada já não pertence a honorário nenhum: reabrir por aqui criaria um título solto (e em dobro, se o
+    // honorário do mês for reativado).
+    if (existente.origem === "honorario" && existente.status === "cancelado" && novoStatus !== "cancelado")
+      return "Este título era a provisão de um honorário que foi cancelado. Para voltar a cobrar, reative o honorário do mês em Financeiro › Honorários por empresa.";
+    return null;
+  }
+  const comp = String(l.competencia || "").split("-").reverse().join("/");
+  if (l.asaas_payment_id && (l.asaas_status === "RECEIVED" || l.asaas_status === "CONFIRMED") && novoStatus !== "pago")
+    return `O boleto do honorário de ${comp} já foi pago no Asaas — o título não pode voltar para pendente nem ser cancelado.`;
+  if (novoVencimento && novoVencimento !== existente.vencimento && (l.status === "pendente" || l.status === "atrasado")) {
+    if (l.asaas_payment_id) return `Este título é o honorário de ${comp} e tem boleto do Asaas. Altere o vencimento pelo botão Editar da Movimentação Financeira: o boleto é trocado junto.`;
+    sqlite.prepare(`UPDATE honorarios_lancamentos SET vencimento = ? WHERE id = ?`).run(novoVencimento, l.id);
+  }
+  // Baixado pelo extrato e agora reaberto ou cancelado: o movimento do banco fica livre de novo na conciliação (igual
+  // a quando o honorário é reaberto pela tela de Honorários) — senão ficaria preso a um título que não está pago.
+  if (existente.status === "pago" && novoStatus !== "pago") financeiroSoltarVinculoOfx("financeiro_receber", existente.id);
+  return null;
+}
+function honTituloBloqueioExcluir(receberId: number): string | null {
+  const l = sqlite.prepare(`SELECT competencia FROM honorarios_lancamentos WHERE receber_id = ?`).get(receberId) as any;
+  return l ? `Este título é o honorário de ${String(l.competencia || "").split("-").reverse().join("/")} do cliente. Para tirar, cancele o honorário (botão Editar da Movimentação Financeira) em vez de excluir aqui.` : null;
 }
 // ---------- Cobranças avulsas de honorários (serviço extra, fora da mensalidade) ----------
 app.get("/api/financeiro/honorarios-avulsas", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {

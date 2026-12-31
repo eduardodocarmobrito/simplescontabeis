@@ -2965,6 +2965,7 @@ const GUIAS = {
     { t:'Gere cobranças', d:'Emita boleto/Pix pelo Asaas, individual ou em lote.' },
     { t:'Registre pagamentos', d:'Baixas chegam automaticamente pelo Asaas; ajuste manualmente se preciso.' },
     { t:'Baixa manual de um ou vários títulos', d:'Na Movimentação Financeira, clique no título (Ctrl+clique marca vários): aparece o somatório e o botão Baixar. Informe a data da baixa e a conta de cada empresa (a pagar exige a conta).' },
+    { t:'Honorários em A Receber e baixa pelo extrato', d:'Empresa com cobrança ativa (e valor) em Honorários por empresa entra sozinha, todo mês, em A Receber do escritório, como “Honorários contábeis MM/AAAA”. Quando a NFS-e do mês é emitida, esse mesmo título passa a ser o da nota. Ao importar o extrato do banco ou atualizar o Asaas, o sistema concilia e baixa o que encontrar, e o honorário do mês fica como recebido. Baixar, reabrir ou cancelar de um lado vale no outro.' },
     { t:'Pagamentos a fornecedores', d:'Pagamentos feitos por outro usuário passam pela aprovação no WhatsApp.' },
   ], dicas:['Título de nota cancelada sai do Financeiro automaticamente.'] },
   certificados: { resumo:'Cofre dos certificados digitais das empresas: entrega controlada aos computadores dos colaboradores, rastro de todo uso e assinatura de PDFs.', passos:[
@@ -17988,8 +17989,17 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
   const rotuloTerceiro = ehReceber ? 'Cliente' : 'Fornecedor';
   const campoTerceiro = ehReceber ? 'clienteNome' : 'fornecedor';
   const valorTerceiro = item ? (ehReceber? item.clienteNome : item.fornecedor) : '';
-  const travado = item && (item.origem==='nfse' || item.origem==='nfe');
+  const travado = item && (item.origem==='nfse' || item.origem==='nfe' || item.origem==='honorario');
   const origemLabel = item&&item.origem==='nfse' ? 'uma NFS-e emitida' : item&&item.origem==='nfe' ? 'uma nota (NF-e) integrada' : '';
+  // Título que é o honorário mensal de um cliente (a provisão do mês, ou a NFS-e do honorário). _honLanc = o lançamento
+  // do honorário, preenchido pela Movimentação Financeira.
+  const hl = (item && item._honLanc) || null;
+  const honComp = hl ? String(hl.competencia||'').split('-').reverse().join('/') : '';
+  const avisoTravado = !travado ? '' : (item.origem==='honorario'
+      ? `Este título é o <b>honorário mensal</b>${honComp?' de '+esc(honComp):''} do cliente — descrição, cliente e valor acompanham o honorário.`
+      : `Este título veio de ${origemLabel} — descrição, ${rotuloTerceiro.toLowerCase()} e valor ficam travados.${hl?` É o <b>honorário mensal</b> de ${esc(honComp)} deste cliente.`:''}`)
+    + (hl || item.origem==='honorario' ? ' Dar baixa, reabrir ou cancelar aqui vale também no honorário do mês.' : '')
+    + (hl ? ' Para mudar o valor ou gerar o boleto, use o botão <b>Honorário…</b>' : '');
   const contas = await finContasCache(basePath);
   // Seletor opcional pra puxar um terceiro já cadastrado (A Pagar: fornecedor/funcionário; A Receber:
   // cliente) — ex.: lançar pagamento de férias de um funcionário sem redigitar o nome.
@@ -18002,7 +18012,7 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
   try{ [naturezas, formasPagamento] = await Promise.all([ api(basePath+'/naturezas').then(r=>r.items||[]), api(basePath+'/formas-pagamento').then(r=>r.items||[]) ]); }catch(e){}
   openModal(`
     <h3>${item?'Editar':'Novo'} lançamento — ${ehReceber?'a receber':'a pagar'}</h3>
-    ${travado?`<p style="font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;">Este título veio de ${origemLabel} — descrição, ${rotuloTerceiro.toLowerCase()} e valor ficam travados.</p>`:''}
+    ${travado?`<p style="font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;">${avisoTravado}</p>`:''}
     <div class="field"><label>Descrição</label><input id="mflDescricao" value="${item?esc(item.descricao):''}" ${travado?'readonly style="background:var(--paper);"':''}></div>
     ${!travado&&cadastros.length?`<div class="field"><label>Escolher do cadastro (opcional)</label>
       <select id="mflCadastro"><option value="">— Digitar manualmente —</option>
@@ -18039,12 +18049,14 @@ async function finLancamentoModal(basePath, tipo, item, onSaved){
     </div>
     <div class="field"><label>Observação (opcional)</label><textarea id="mflObs" rows="2">${item&&item.observacao?esc(item.observacao):''}</textarea></div>
     <div class="modal-actions">
+      ${hl ? `<button class="btn" id="mflHonorario" style="white-space:nowrap;${item && finFalta(item) ? '' : ' margin-right:auto;'}" title="Valor do honorário do mês, boleto do Asaas e envio ao cliente">Honorário…</button>` : ''}
       ${item && finFalta(item) ? `<button class="btn" id="mflRenegociar" style="margin-right:auto;" title="Trocar este título por parcelas novas (acordo)">Renegociar…</button>` : ''}
       <button class="btn" id="mflCancel">Cancelar</button>
       <button class="btn primary" id="mflSalvar">Salvar</button>
     </div>
   `);
   { const br = document.getElementById('mflRenegociar'); if(br) br.addEventListener('click', ()=>{ closeModal(); finRenegociarModal(basePath, tipo, item, onSaved); }); }
+  { const bh = document.getElementById('mflHonorario'); if(bh) bh.addEventListener('click', ()=>{ closeModal(); finHonorarioTituloModal(hl, onSaved); }); }
   setupDatePicker('mflVencimento','mflVencimento_text');
   const cadSel = document.getElementById('mflCadastro');
   if(cadSel) cadSel.addEventListener('change', ()=>{ if(cadSel.value) document.getElementById('mflTerceiro').value = cadSel.value; });
@@ -18393,6 +18405,7 @@ function finLabelDocumento(i){
   if(i.origem==='nfe'){ const M={nfe:'NF-e',nfce:'NFC-e',nfse:'NFS-e',cte:'CT-e'}; return M[i.docFiscalTipo]||'Nota fiscal'; }
   if(i.origem==='nfse') return 'NFS-e';
   if(i.origem==='ofx') return 'Extrato';
+  if(i.origem==='honorario') return 'Honorários';
   return i.tipoDocumentoNome || '—';
 }
 // Nº da nota (só nos títulos gerados por nota — extraído da descrição "... nº 109839 ...").
@@ -18657,7 +18670,12 @@ async function renderFinMovTodos(){
         itens = [...r.items.map(i=>({...i,_tipo:'receber',empresaId:f.empresa,empresaNome:nome})), ...p.items.map(i=>({...i,_tipo:'pagar',empresaId:f.empresa,empresaNome:nome}))]; }
       // Honorários por empresa: cada lançamento do mês entra aqui como RECEITA (a receber) do escritório.
       try{ const h = await api('/financeiro/lancamentos');
-        itens.push(...h.items.filter(l=>f.empresa==='todas' || l.empresa_id===f.empresa).map(l=>({ _tipo:'receber', _hon:true, _raw:l, id:l.id, empresaId:l.empresa_id, empresaNome:l.empresaNome, clienteNome:l.empresaNome,
+        // Honorário que já tem título em A Receber do escritório (a provisão do mês ou a NFS-e): quem aparece é o título,
+        // que leva o lançamento junto (_honLanc) pro Editar oferecer o botão "Honorário…". Só entra como linha própria
+        // (H) o que não tem título na lista — honorário sem valor, ou a tela filtrada na empresa do cliente.
+        const titPorId = new Map(itens.filter(i=>i._tipo==='receber').map(i=>[i.id, i]));
+        h.items.forEach(l=>{ const t = l.receber_id ? titPorId.get(l.receber_id) : null; if(t) t._honLanc = l; });
+        itens.push(...h.items.filter(l=>!(l.receber_id && titPorId.has(l.receber_id)) && (f.empresa==='todas' || l.empresa_id===f.empresa)).map(l=>({ _tipo:'receber', _hon:true, _raw:l, id:l.id, empresaId:l.empresa_id, empresaNome:l.empresaNome, clienteNome:l.empresaNome,
           descricao:'Honorários contábeis '+String(l.competencia||'').split('-').reverse().join('/'), naturezaNome:'Honorários', valor:l.valor, vencimento:l.vencimento, status:l.status,
           valorPago: l.status==='pago' ? l.valor : 0, dataRecebimento:l.data_pagamento, contaNome: l.asaas_payment_id ? 'Asaas' : null })));
       }catch(_){}
@@ -18749,7 +18767,7 @@ async function finRenderReceber(basePath, containerId, filtro, podePostar, podeE
   const { items } = await api(basePath+'/receber'+(qs.toString()?'?'+qs.toString():''));
   const box = document.getElementById(containerId);
   const STATUS_LABEL={pendente:'Pendente',pago:'Recebido',atrasado:'Atrasado',cancelado:'Cancelado',renegociado:'Renegociado'};
-  const ORIGEM_LABEL={manual:'Lançamento manual',nfse:'Gerado pela NFS-e',nfe:'Gerado pela nota (NF-e) integrada',ofx:'Gerado pela conciliação do extrato'};
+  const ORIGEM_LABEL={manual:'Lançamento manual',nfse:'Gerado pela NFS-e',nfe:'Gerado pela nota (NF-e) integrada',ofx:'Gerado pela conciliação do extrato',honorario:'Honorário mensal do cliente'};
   box.innerHTML = `
     <div class="row" style="gap:10px; flex-wrap:wrap; margin-bottom:12px;">
       <div class="kpi" style="min-width:170px; flex:1;">
@@ -18837,7 +18855,7 @@ async function finRenderReceber(basePath, containerId, filtro, podePostar, podeE
                 ${podeEditar&&(i.status==='pendente'||i.status==='atrasado')?`<button class="btn small" data-id="${i.id}" data-act="usar-adiant">Usar adiantamento</button>`:''}
                 ${podeEditar&&(i.status==='pendente'||i.status==='atrasado')?`<button class="btn small" data-id="${i.id}" data-act="renegociar">Renegociar</button>`:''}
                 ${podeEditar&&i.status!=='renegociado'?`<button class="btn small" data-id="${i.id}" data-act="editar">Editar</button>`:''}
-                ${podeEditar&&i.status!=='renegociado'&&i.origem!=='nfse'&&i.origem!=='nfe'?`<button class="btn small" data-id="${i.id}" data-act="excluir">Excluir</button>`:''}
+                ${podeEditar&&i.status!=='renegociado'&&i.origem!=='nfse'&&i.origem!=='nfe'&&!(i.origem==='honorario'&&i.status!=='cancelado')?`<button class="btn small" data-id="${i.id}" data-act="excluir">Excluir</button>`:''}
               </td>
               <td>${esc(finDescricaoCurta(i))}</td>
             </tr>
@@ -20168,6 +20186,7 @@ async function renderHonorarios(){
       <button class="btn" id="honAnoPainel" style="margin-bottom:2px;">📅 Acompanhar pagamentos</button>
       ${can('financeiro','postar')?`<button class="btn primary" id="honAnoGerar" style="margin-bottom:2px;">🏦 Gerar boletos do ano</button>`:''}
     </div>
+    <div style="font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;">Empresa com cobrança <b>Ativa</b> e valor entra sozinha, todo mês, em <b>A Receber</b> do escritório (Movimentação Financeira). Ao importar o extrato, o que for encontrado é conciliado e baixado, e o honorário do mês fica como recebido.</div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
         <thead>
@@ -20257,7 +20276,7 @@ function honorarioModal(empresaId, h){
     ${h&&h.vinculoNfse?'<div style="font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;">🔗 Este valor é o mesmo do serviço de honorários contábeis da emissão automática da NFS-e: ao salvar, a próxima nota automática já sai com o valor novo.</div>':''}
     <div class="field"><label>Dia de vencimento</label><input id="hnDia" type="number" min="1" max="28" value="${h?h.dia_vencimento:10}"></div>
     <div class="field"><label>Observação</label><input id="hnObs" value="${h&&h.observacao?esc(h.observacao):''}"></div>
-    <label class="checkbox-row"><input type="checkbox" id="hnAtivo" ${h&&h.ativo?'checked':''}> Cobrança ativa (entra na geração mensal)</label>
+    <label class="checkbox-row"><input type="checkbox" id="hnAtivo" ${h&&h.ativo?'checked':''}> Cobrança ativa (entra todo mês em A Receber do escritório)</label>
     <div class="modal-actions">
       <button class="btn" id="hnCancel">Cancelar</button>
       <button class="btn primary" id="hnSalvar" disabled>Salvar</button>
