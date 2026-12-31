@@ -19200,21 +19200,43 @@ app.post("/api/cnd/:esfera/empresa/:id/consultar", blockCliente, requirePermissa
     return res.status(400).json({ error: "Consulta automática indisponível para esta esfera." });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
-// Agendador Infosimples (pago — estadual, FGTS e federal): 2x/dia, consulta SÓ as certidões vencidas/ausentes —
-// não reconsulta uma negativa ainda válida. Começa no primeiro tick (+12h), nunca no boot.
+// Agendador Infosimples (pago — estadual, FGTS e federal): UMA VEZ POR MÊS (pedido do usuário 2026-12-30), no
+// dia configurado (infosimples_config.dia_mes, padrão 1) a partir das 08h de Brasília. "dia >= dia_mes" + trava por
+// mês (mes_ultima_auto) = sobrevive a deploy/reinício sem pular nem repetir. Consulta só vencidas/ausentes
+// (negativa válida não é reconsultada; pendência é rechecada). Fora disso, só pelo "Buscar agora" (aba Buscas).
+try { sqlite.exec(`ALTER TABLE infosimples_config ADD COLUMN dia_mes INTEGER NOT NULL DEFAULT 1`); } catch {}
+try { sqlite.exec(`ALTER TABLE infosimples_config ADD COLUMN mes_ultima_auto TEXT`); } catch {}
+// Na troca pro mensal, o mês em que o agendador antigo (12 h) já rodou conta como feito — não dispara de novo agora.
+sqlite.exec(`UPDATE infosimples_config SET mes_ultima_auto = substr(ultima_execucao_em, 1, 7) WHERE mes_ultima_auto IS NULL AND ultima_execucao_em IS NOT NULL`);
+sqlite.exec(`CREATE TABLE IF NOT EXISTS rotinas_execucao (chave TEXT NOT NULL, escritorio_id INTEGER NOT NULL DEFAULT 0, ultima_em TEXT, resultado TEXT, PRIMARY KEY (chave, escritorio_id))`);
+function rotinaMarcar(chave: string, escritorioId: number, resultado: string) {
+  sqlite.prepare(`INSERT INTO rotinas_execucao (chave, escritorio_id, ultima_em, resultado) VALUES (?, ?, datetime('now'), ?)
+    ON CONFLICT(chave, escritorio_id) DO UPDATE SET ultima_em = excluded.ultima_em, resultado = excluded.resultado`).run(chave, escritorioId, String(resultado || "").slice(0, 300));
+}
+const rotinaRodando = new Set<string>();
+async function infosimplesRodarEsfera(escritorioId: number, esfera: CndEsfera, origem: string) {
+  const k = `cnd_${esfera}:${escritorioId}`;
+  if (rotinaRodando.has(k)) return;
+  rotinaRodando.add(k);
+  try {
+    const r = await infosimplesConsultarCertidoes(escritorioId, esfera, { somenteDevidas: true });
+    const txt = `${origem}: ${r.ok}/${r.consultadas} consultada(s), ${r.puladas} já válida(s)${r.erros.length ? `, ${r.erros.length} erro(s)` : ""}`;
+    rotinaMarcar(`cnd_${esfera}`, escritorioId, txt);
+    if (r.consultadas) console.log(`[cnd ${esfera}] ${txt}`);
+  } catch (e: any) { rotinaMarcar(`cnd_${esfera}`, escritorioId, `${origem}: erro — ${e.message}`); console.error(`[cnd ${esfera}]`, e.message); }
+  finally { rotinaRodando.delete(k); }
+}
 setInterval(() => {
-  const cfgs = sqlite.prepare(`SELECT escritorio_id, token_cifrado FROM infosimples_config WHERE ativo = 1`).all() as any[];
+  const a = agoraBrasilia();
+  if (a.hora < 8) return;
+  const mes = `${a.ano}-${String(a.mes).padStart(2, "0")}`;
+  const cfgs = sqlite.prepare(`SELECT escritorio_id, token_cifrado, dia_mes, mes_ultima_auto FROM infosimples_config WHERE ativo = 1`).all() as any[];
   for (const c of cfgs) {
-    if (!c.token_cifrado) continue;
-    sqlite.prepare(`UPDATE infosimples_config SET ultima_execucao_em = datetime('now') WHERE escritorio_id = ?`).run(c.escritorio_id);
-    (async () => {
-      for (const esfera of Object.keys(INFOSIMPLES_ENDPOINTS) as CndEsfera[]) {
-        try { const r = await infosimplesConsultarCertidoes(c.escritorio_id, esfera, { somenteDevidas: true }); if (r.consultadas) console.log(`[cnd ${esfera}] ${r.ok}/${r.consultadas} (${r.puladas} válidas)`); }
-        catch (e: any) { console.error(`[cnd ${esfera}]`, e.message); }
-      }
-    })();
+    if (!c.token_cifrado || c.mes_ultima_auto === mes || a.dia < Math.min(28, Math.max(1, c.dia_mes || 1))) continue;
+    sqlite.prepare(`UPDATE infosimples_config SET ultima_execucao_em = datetime('now'), mes_ultima_auto = ? WHERE escritorio_id = ?`).run(mes, c.escritorio_id);
+    (async () => { for (const esfera of Object.keys(INFOSIMPLES_ENDPOINTS) as CndEsfera[]) await infosimplesRodarEsfera(c.escritorio_id, esfera, "mensal"); })();
   }
-}, 12 * 60 * 60 * 1000);
+}, 30 * 60_000);
 // Agendador municipal (portal de Redenção, gratuito): 1x/hora, todos os escritórios —
 // salta empresas cuja certidão ainda está válida (somenteDevidas=true).
 // Rodada inteira falhando (ex.: desde 12/2026 o portal devolve 403 pro IP do servidor) = pausa 24 h, em vez de abrir
@@ -19226,6 +19248,7 @@ setInterval(() => {
     if ((cndMunicipalPausaAte.get(id) || 0) > Date.now()) continue;
     cndMunicipalConsultarTodas(id, { somenteDevidas: true })
       .then((r) => {
+        rotinaMarcar("cnd_municipal", id, `automática: ${r.ok}/${r.consultadas} consultada(s), ${r.puladas} já válida(s)`);
         if (r.consultadas) console.log(`[cnd municipal] escritório ${id}: ${r.ok}/${r.consultadas} (${r.puladas} válidas)`);
         if (r.consultadas >= 2 && r.ok === 0) {
           cndMunicipalPausaAte.set(id, Date.now() + 24 * 3600_000);
@@ -19236,6 +19259,86 @@ setInterval(() => {
   }
 }, 60 * 60_000);
 
+// ---------- Aba "Buscas" (Configurações): catálogo de TODAS as rotinas automáticas do sistema ----------
+// Fonte única pra tela: o que roda sozinho, de quanto em quanto tempo, pra onde sai e se tem custo.
+// Ao criar/alterar um setInterval, atualize aqui também.
+const ROTINAS_CATALOGO: { chave: string; grupo: string; nome: string; frequencia: string; destino: string; custo?: string; executar?: boolean }[] = [
+  { chave: "cnd_estadual", grupo: "Certidões (Infosimples)", nome: "CND Estadual (SEFA-PA)", frequencia: "1× por mês (dia configurado, a partir das 08h) — só vencidas/sem certidão", destino: "Infosimples", custo: "~R$ 0,20 por consulta", executar: true },
+  { chave: "cnd_federal", grupo: "Certidões (Infosimples)", nome: "CND Federal (Receita/PGFN)", frequencia: "1× por mês (dia configurado, a partir das 08h) — 1 consulta por CNPJ base", destino: "Infosimples", custo: "~R$ 0,30 por consulta", executar: true },
+  { chave: "cnd_fgts", grupo: "Certidões (Infosimples)", nome: "CRF — Certidão FGTS (Caixa)", frequencia: "1× por mês (dia configurado, a partir das 08h)", destino: "Infosimples", custo: "pago por consulta", executar: true },
+  { chave: "cnd_municipal", grupo: "Certidões", nome: "CND Municipal (Redenção-PA)", frequencia: "A cada 1 hora — só vencidas; pausa 24 h se todas falharem", destino: "Portal da Prefeitura de Redenção", custo: "gratuito", executar: true },
+  { chave: "licenca_redencao", grupo: "Certidões", nome: "Alvará / Licença Sanitária (Redenção)", frequencia: "1× por mês, a partir do dia 15", destino: "Portal Empresa Digital (Redenção)", custo: "gratuito" },
+  { chave: "efd_sefa", grupo: "Fiscal", nome: "EFD omissa / débitos na SEFA", frequencia: "1× por dia, de madrugada (a partir de 01h)", destino: "Portal SEFA-PA (certificado)", custo: "gratuito" },
+  { chave: "nfe_busca", grupo: "Fiscal", nome: "Busca automática de XML (NF-e/CT-e)", frequencia: "A cada 65 minutos", destino: "SEFAZ (Distribuição DF-e)", custo: "gratuito", executar: true },
+  { chave: "nfe_cancelamento", grupo: "Fiscal", nome: "Eventos de cancelamento de NF-e", frequencia: "A cada 5 minutos", destino: "SEFAZ", custo: "gratuito" },
+  { chave: "extratonfe", grupo: "Fiscal", nome: "Extrato NFE", frequencia: "A cada 15 minutos (varredura completa de hora em hora)", destino: "extratonfe.com.br", executar: true },
+  { chave: "nfse_agendamento", grupo: "Fiscal", nome: "Emissão automática de NFS-e", frequencia: "1× por mês, no dia/hora configurado por empresa", destino: "Emissor Nacional NFS-e" },
+  { chave: "reforma_tabelas", grupo: "Reforma Tributária", nome: "Tabelas oficiais IBS/CBS", frequencia: "Verifica a cada 6 h; baixa a cada 15 dias", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
+  { chave: "reforma_regras", grupo: "Reforma Tributária", nome: "Robô de regras da Reforma", frequencia: "A cada 6 horas", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
+  { chave: "reforma_notif", grupo: "Reforma Tributária", nome: "Notificação da auditoria ao cliente", frequencia: "A cada 1 hora", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "integra_busca", grupo: "Integra Contador (Serpro)", nome: "Busca automática (DAS, declarações, SITFIS, caixa postal)", frequencia: "1× por dia, às 12h (SITFIS a cada 15 dias)", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
+  { chave: "das_nao_pago", grupo: "Integra Contador (Serpro)", nome: "DAS não pago", frequencia: "1× por mês, a partir do dia 23 às 08h", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
+  { chave: "dctfweb", grupo: "Integra Contador (Serpro)", nome: "DCTFWeb transmitida (e-CAC)", frequencia: "1× por mês, no dia/hora configurado", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
+  { chave: "pesquisa_pagamento", grupo: "Integra Contador (Serpro)", nome: "Pesquisa de pagamento (DAS/DARF)", frequencia: "Envio a cada 5 min; coleta a cada 1 min", destino: "WhatsApp do cliente" },
+  { chave: "assinaturas", grupo: "Financeiro", nome: "Captura de assinaturas por e-mail", frequencia: "A cada 1 hora", destino: "E-mail do escritório" },
+  { chave: "asaas_cobrancas", grupo: "Financeiro", nome: "Conferência de cobranças Asaas", frequencia: "A cada 10 minutos", destino: "Asaas" },
+  { chave: "hon_asaas", grupo: "Financeiro", nome: "Honorários — conferência / extrato / negativações", frequencia: "15 min / 30 min / 1 hora", destino: "Asaas" },
+  { chave: "hon_envios", grupo: "Financeiro", nome: "Envio de boletos de honorários", frequencia: "A cada 10 minutos (geração automática 1× por competência)", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "asaas_pagamentos", grupo: "Financeiro", nome: "Pagamentos Asaas (status e recorrentes)", frequencia: "Status a cada 10 min; recorrentes a cada 1 hora", destino: "Asaas" },
+  { chave: "email_extratos", grupo: "Financeiro", nome: "Importação de extratos por e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
+  { chave: "regularize", grupo: "Financeiro", nome: "Avisos do Regularize (PGFN) no e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
+  { chave: "reajuste_ipca", grupo: "Financeiro", nome: "Reajuste de módulos pelo IPCA", frequencia: "Verifica a cada 6 horas", destino: "IBGE (IPCA)" },
+  { chave: "onedrive_xml", grupo: "Exportação / Importação", nome: "Exportar XML para OneDrive / Google Drive", frequencia: "A cada 5 minutos", destino: "OneDrive / Google Drive" },
+  { chave: "dominio_relatorios", grupo: "Exportação / Importação", nome: "Relatórios do Domínio (OneDrive / Drive)", frequencia: "OneDrive a cada 5 min; Drive a cada 10 s", destino: "OneDrive / Google Drive" },
+  { chave: "central_envio", grupo: "Exportação / Importação", nome: "Central de Envio — leitura da pasta e envios agendados", frequencia: "A cada 10 segundos", destino: "Google Drive / e-mail / WhatsApp" },
+  { chave: "entradas_saidas", grupo: "Relatórios ao cliente", nome: "Envio mensal de Entradas/Saídas", frequencia: "1× por mês, no dia/hora configurado", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "ferias", grupo: "Relatórios ao cliente", nome: "Programação de Férias (envio)", frequencia: "1× por mês, no dia/hora configurado", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "paralegal", grupo: "Relatórios ao cliente", nome: "Para-Legal (prazos e avisos)", frequencia: "A cada 30 minutos", destino: "E-mail / WhatsApp" },
+  { chave: "atendimento", grupo: "Atendimento (deskcomm)", nome: "Lembretes, mensagens agendadas, pesquisas, fila", frequencia: "De 1 a 5 minutos", destino: "WhatsApp (deskcomm)" },
+  { chave: "deskcomm_sync", grupo: "Atendimento (deskcomm)", nome: "Sincronização de empresas / notas de situação", frequencia: "1 min (novos) / 6 h (completa) / 20 min (notas)", destino: "deskcomm" },
+  { chave: "segmento", grupo: "Cadastro", nome: "Segmento / Nicho pelo CNAE", frequencia: "A cada 6 horas — só empresas sem segmento", destino: "BrasilAPI (Receita)", custo: "gratuito", executar: true },
+  { chave: "envio_rollover", grupo: "Cadastro", nome: "Virada de ano do Envio de Documentos", frequencia: "1× por ano, 1º de janeiro após 03h10", destino: "interno" },
+];
+app.get("/api/rotinas", blockCliente, requireAdmin, (req, res) => {
+  const user = (req as any).user;
+  const ult = new Map((sqlite.prepare(`SELECT chave, ultima_em, resultado FROM rotinas_execucao WHERE escritorio_id IN (0, ?)`).all(user.escritorioId) as any[]).map((r) => [r.chave, r]));
+  const info = sqlite.prepare(`SELECT ativo, dia_mes, mes_ultima_auto, ultima_execucao_em, token_cifrado FROM infosimples_config WHERE escritorio_id = ?`).get(user.escritorioId) as any;
+  res.json({
+    infosimples: { ativo: !!info?.ativo, temToken: !!info?.token_cifrado, diaMes: info?.dia_mes || 1, mesUltimaAuto: info?.mes_ultima_auto || null, ultimaExecucao: info?.ultima_execucao_em || null },
+    itens: ROTINAS_CATALOGO.map((r) => ({ ...r, ultimaEm: (ult.get(r.chave) as any)?.ultima_em || null, resultado: (ult.get(r.chave) as any)?.resultado || null, rodando: rotinaRodando.has(`${r.chave}:${user.escritorioId}`) })),
+  });
+});
+app.put("/api/rotinas/infosimples", blockCliente, requireAdmin, (req, res) => {
+  const user = (req as any).user;
+  const dia = Math.min(28, Math.max(1, Number(req.body?.diaMes) || 1));
+  const r = sqlite.prepare(`UPDATE infosimples_config SET dia_mes = ? WHERE escritorio_id = ?`).run(dia, user.escritorioId);
+  if (!r.changes) return res.status(400).json({ error: "Cadastre primeiro o token em Configurações › Certidões (Infosimples)." });
+  res.json({ ok: true, diaMes: dia });
+});
+// "Buscar agora" do card: dispara em 2º plano e responde na hora (a rodada pode levar minutos).
+app.post("/api/rotinas/:chave/executar", blockCliente, requireAdmin, (req, res) => {
+  const user = (req as any).user, esc = user.escritorioId as number, chave = String(req.params.chave);
+  const k = `${chave}:${esc}`;
+  if (rotinaRodando.has(k)) return res.status(409).json({ error: "Essa busca já está rodando." });
+  const rodar = async (fn: () => Promise<string>) => {
+    rotinaRodando.add(k);
+    try { rotinaMarcar(chave, esc, `manual: ${await fn()}`); }
+    catch (e: any) { rotinaMarcar(chave, esc, `manual: erro — ${e.message}`); }
+    finally { rotinaRodando.delete(k); }
+  };
+  const esfera = chave.startsWith("cnd_") ? (chave.slice(4) as CndEsfera) : null;
+  if (esfera && INFOSIMPLES_ENDPOINTS[esfera]) {
+    if (!infosimplesToken(esc)) return res.status(400).json({ error: "Cadastre o token Infosimples em Configurações › Certidões (Infosimples)." });
+    void infosimplesRodarEsfera(esc, esfera, "manual");
+  } else if (chave === "cnd_municipal") void rodar(async () => { const r = await cndMunicipalConsultarTodas(esc, { somenteDevidas: true }); return `${r.ok}/${r.consultadas} consultada(s), ${r.puladas} já válida(s)`; });
+  else if (chave === "segmento") void rodar(async () => { await segmentoRobo(); return "concluído"; });
+  else if (chave === "reforma_tabelas") void rodar(async () => { await reformaAtualizarTabelasOficiais(); return "concluído"; });
+  else if (chave === "reforma_regras") void rodar(async () => { await reformaRoboRegras(); return "concluído"; });
+  else if (chave === "extratonfe") void rodar(async () => { await extratonfeRotina(); return "concluído"; });
+  else if (chave === "nfe_busca") void rodar(async () => { await nfeExecutarBuscaAutomatica(); return "concluído"; });
+  else return res.status(400).json({ error: "Essa rotina não tem disparo manual." });
+  res.json({ ok: true });
+});
 // ---------- Alvará / Licença Sanitária: Prefeitura de Redenção-PA (portal "Empresa Digital") ----------
 // Diferente da CND (consulta pública por CNPJ), aqui o login é com CNPJ+senha DA PRÓPRIA EMPRESA —
 // por isso a senha fica cadastrada por empresa (cifrada, igual certificado digital/outras credenciais

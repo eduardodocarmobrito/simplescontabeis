@@ -20206,8 +20206,12 @@ function honAsaasCelulaHtml(l, urlPdf, podeEditar, umaLinha){
     ${l.asaas_linha_digitavel?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_linha_digitavel)}" title="Copiar a linha digitável">${umaLinha?'Código':'Copiar código'}</button>`:''}
     ${l.asaas_invoice_url?`<button class="btn small" data-asaas-copiar="${esc(l.asaas_invoice_url)}" data-asaas-oque="Link da cobrança" title="Copiar o link da cobrança (página do Asaas com boleto e Pix) para mandar ao cliente">${umaLinha?'Link':'Copiar link'}</button>`:''}
     ${podeEditar && !pago && l.status!=='pago'?`<button class="btn small danger" data-asaas-cancelar="${l.id}" title="Cancela este boleto no Asaas (a cobrança continua aqui)">${umaLinha?'Cancelar':'Cancelar boleto'}</button>`:''}
-    </div>${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}`;
+    ${podeEditar && !pago && l.status!=='pago' && l.boleto_path?`<button class="btn small" data-asaas-enviar="${l.id}" title="Manda agora o boleto ao cliente pelo WhatsApp/e-mail ligados em Configuração envio de boletos">Enviar</button>`:''}
+    ${STATE.user.perfil==='Administrador' && !pago && l.status!=='pago' && !l.asaas_negativacao_id && (l.asaas_vencimento||l.vencimento) < new Date().toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})?`<button class="btn small danger" data-asaas-negativar="${l.id}" title="Negativa no Serasa pelo Asaas (veja a instrução de protesto em Configuração envio de boletos)">Negativar</button>`:''}
+    ${l.asaas_negativacao_id?`<span class="tag bad" title="Negativação no Serasa pelo Asaas — situação: ${esc(l.asaas_negativacao_status||'')}">⚖️ ${esc(HON_NEG_STATUS[l.asaas_negativacao_status]||'Negativação')}</span>${STATE.user.perfil==='Administrador' && !['CANCELLED','AWAITING_CANCELLATION','PAID'].includes(l.asaas_negativacao_status)?`<button class="btn small" data-asaas-negcancelar="${l.id}">Retirar</button>`:''}`:''}
+    </div>${l.asaas_erro?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">${esc(l.asaas_erro)}</div>`:''}${l.asaas_negativacao_erro && !l.asaas_negativacao_id?`<div style="font-size:11px; color:#d64545; white-space:normal; max-width:320px;">Negativação: ${esc(l.asaas_negativacao_erro)}</div>`:''}`;
 }
+const HON_NEG_STATUS = { PENDING:'Negativação pendente', AWAITING_APPROVAL:'Negativação em análise', AWAITING_SEND_TO_PARTNER:'Negativação na fila', SENT_TO_PARTNER:'Enviada ao Serasa', PROCESSED:'Negativado', AWAITING_CANCELLATION:'Retirada pedida', CANCELLED:'Negativação retirada', PAID:'Pago (retirada)', PARTIALLY_PAID:'Pago parcial', DENIED:'Negativação recusada' };
 function honAsaasLigarAcoes(raiz, basePath, recarregar){
   raiz.querySelectorAll('[data-asaas-gerar]').forEach(b=>b.addEventListener('click', async ()=>{
     b.disabled = true; b.textContent = 'Gerando…';
@@ -20218,6 +20222,26 @@ function honAsaasLigarAcoes(raiz, basePath, recarregar){
   raiz.querySelectorAll('[data-asaas-cancelar]').forEach(b=>b.addEventListener('click', async ()=>{
     if(!confirmar('Cancelar este boleto no Asaas? O cliente não consegue mais pagar por ele.')) return;
     try{ await api(`${basePath}/${b.dataset.asaasCancelar}/boleto-asaas`, { method:'DELETE' }); toast('Boleto cancelado.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  const alvo = /avulsa/.test(basePath) ? 'avulsa' : 'lancamento';
+  raiz.querySelectorAll('[data-asaas-enviar]').forEach(b=>b.addEventListener('click', async ()=>{
+    b.disabled = true; b.textContent = 'Enviando…';
+    try{ const r = await api(`/financeiro/honorarios-asaas/enviar/${alvo}/${b.dataset.asaasEnviar}`, { method:'POST' }); toast('Enviado por '+r.enviados.map(x=>x==='whatsapp'?'WhatsApp':'e-mail').join(' e ')+(r.erros.length?' — falhou: '+r.erros.join(' | '):''), r.erros.length?'err':'ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  raiz.querySelectorAll('[data-asaas-negativar]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!confirmar('Negativar esta cobrança no Serasa pelo Asaas?\n\nAntes, confira (instrução de protesto): o cliente foi avisado, não há acordo/renegociação, o valor e o vencimento estão certos e o cadastro tem CEP e endereço. O Asaas cobra taxa.')) return;
+    b.disabled = true; b.textContent = 'Enviando…';
+    try{ const r = await api(`/financeiro/honorarios-asaas/negativar/${alvo}/${b.dataset.asaasNegativar}`, { method:'POST' }); toast('Negativação enviada ao Asaas'+(r.taxa!=null?' (taxa '+fmtMoney(r.taxa)+')':'')+'.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    recarregar();
+  }));
+  raiz.querySelectorAll('[data-asaas-negcancelar]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!confirmar('Pedir ao Asaas a retirada desta negativação?')) return;
+    try{ await api(`/financeiro/honorarios-asaas/negativar/${alvo}/${b.dataset.asaasNegcancelar}/cancelar`, { method:'POST' }); toast('Retirada pedida.','ok'); }
     catch(e){ toast(e.message,'err'); }
     recarregar();
   }));
@@ -29623,6 +29647,7 @@ const CFG_ABAS_TODAS = [
   { id:'envio-docs', label:'Envio de documentos' },
   { id:'atendimento', label:'Atendimento' },
   { id:'certidoes', label:'Certidões (Infosimples)' },
+  { id:'buscas', label:'Buscas', soAdmin:true },
   { id:'assinatura-plataforma', label:'Assinatura da plataforma' },
   { id:'identidade', label:'Identidade Visual', soAdmin:true },
   { id:'senhas', label:'Senhas e acessos', soAdmin:true },
@@ -29868,6 +29893,7 @@ async function renderCfgTab(){
     else if(CFG_TAB==='envio-docs') await renderCfgEnvioDocs(box);
     else if(CFG_TAB==='atendimento') await renderCfgAtendimento(box);
     else if(CFG_TAB==='certidoes') await renderCfgCertidoes(box);
+    else if(CFG_TAB==='buscas') await renderCfgBuscas(box);
     else if(CFG_TAB==='identidade') await renderCfgIdentidade(box);
     else if(CFG_TAB==='senhas') await renderCfgSenhas(box);
     else await renderCfgEmail(box);
@@ -30039,6 +30065,48 @@ async function renderCfgSenhas(box){
   }
 }
 
+// Aba "Buscas": todas as rotinas automáticas do sistema (o que roda, de quanto em quanto tempo, pra onde sai,
+// custo, última execução) + "Buscar agora" nas que têm disparo manual. Infosimples = 1× por mês, dia configurável.
+async function renderCfgBuscas(box){
+  const d = await api('/rotinas');
+  const grupos = [...new Set(d.itens.map(i=>i.grupo))];
+  const inf = d.infosimples;
+  const card = i=>`<div class="card" style="margin:0; padding:14px 16px; display:flex; flex-direction:column; gap:6px;">
+      <div style="display:flex; justify-content:space-between; gap:8px; align-items:flex-start;">
+        <b style="font-size:13.5px;">${esc(i.nome)}</b>
+        ${i.custo?`<span class="tag ${/pago|R\$/.test(i.custo)?'bad':'muted'}" style="font-size:10.5px; white-space:nowrap;">${esc(i.custo)}</span>`:''}
+      </div>
+      <div style="font-size:12.5px;"><span style="color:var(--ink-soft);">Frequência:</span> ${esc(i.frequencia)}</div>
+      <div style="font-size:12.5px;"><span style="color:var(--ink-soft);">Sai para:</span> ${esc(i.destino)}</div>
+      <div style="font-size:12px; color:var(--ink-soft);">${i.ultimaEm?('Última execução: '+fmtDateHora(i.ultimaEm)+(i.resultado?' — '+esc(i.resultado):'')):'Última execução: sem registro nesta tela'}</div>
+      ${i.executar?`<div style="margin-top:4px;"><button class="btn small ${i.rodando?'':'primary'} cfgBuscaRun" data-chave="${esc(i.chave)}" ${i.rodando?'disabled':''}>${i.rodando?'⏳ Rodando…':'▶ Buscar agora'}</button></div>`:''}
+    </div>`;
+  box.innerHTML = `
+    <p class="subtitle" style="margin:0 0 12px;">Tudo o que o sistema faz sozinho: de quanto em quanto tempo roda, para onde sai e se tem custo. <b>Buscar agora</b> dispara na hora, em segundo plano.</p>
+    <div class="card" style="margin:0 0 16px; padding:14px 16px;">
+      <h3 style="margin:0 0 6px;">Agenda da Infosimples (CND Estadual, Federal e CRF FGTS)</h3>
+      <div style="font-size:12.5px; color:var(--ink-soft); margin-bottom:8px;">Roda <b>1× por mês</b>, a partir das 08h do dia escolhido. Consulta só as certidões vencidas ou sem certidão — negativa ainda válida não é reconsultada. ${inf.temToken?'':'<b style="color:var(--debit);">Token não cadastrado (aba Certidões).</b>'} ${inf.ativo?'':'<b style="color:var(--debit);">Consulta automática desligada (aba Certidões).</b>'}</div>
+      <div class="row" style="gap:10px; align-items:flex-end; flex-wrap:wrap;">
+        <div class="field" style="margin:0; width:150px;"><label>Dia do mês (1 a 28)</label><input id="cfgBuscaDia" type="number" min="1" max="28" value="${inf.diaMes}"></div>
+        <button class="btn primary" id="cfgBuscaSalvar" disabled>Salvar</button><button class="btn ghost" id="cfgBuscaCancelar" disabled>Cancelar</button>
+        <span style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;">${inf.mesUltimaAuto?('Última rodada mensal: '+esc(inf.mesUltimaAuto.split('-').reverse().join('/'))+(inf.ultimaExecucao?' ('+fmtDateHora(inf.ultimaExecucao)+')':'')):'Ainda não rodou no modo mensal.'}</span>
+      </div>
+    </div>
+    ${grupos.map(g=>`<h3 style="margin:18px 0 8px; font-size:14px;">${esc(g)}</h3>
+      <div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px;">${d.itens.filter(i=>i.grupo===g).map(card).join('')}</div>`).join('')}`;
+  const dia = document.getElementById('cfgBuscaDia'), sv = document.getElementById('cfgBuscaSalvar'), cc = document.getElementById('cfgBuscaCancelar');
+  const mudou = ()=>{ const m = String(dia.value)!==String(inf.diaMes); sv.disabled = cc.disabled = !m; };
+  dia.addEventListener('input', mudou);
+  cc.addEventListener('click', ()=>{ dia.value = inf.diaMes; mudou(); });
+  sv.addEventListener('click', async ()=>{ try{ await api('/rotinas/infosimples',{ method:'PUT', body:{ diaMes:Number(dia.value) } }); toast('Dia salvo.','ok'); renderCfgTab(); }catch(e){ toast(e.message,'err'); } });
+  box.querySelectorAll('.cfgBuscaRun').forEach(b=>b.addEventListener('click', async ()=>{
+    const ch = b.dataset.chave;
+    if(/^cnd_(estadual|federal|fgts)$/.test(ch) && !confirm('Essa busca é cobrada por consulta pela Infosimples (só as vencidas/sem certidão). Buscar agora?')) return;
+    b.disabled = true; b.textContent = '⏳ Rodando…';
+    try{ await api('/rotinas/'+ch+'/executar',{ method:'POST' }); toast('Busca iniciada em segundo plano. Atualize a aba depois para ver o resultado.','ok'); }
+    catch(e){ toast(e.message,'err'); b.disabled = false; b.textContent = '▶ Buscar agora'; }
+  }));
+}
 async function renderCfgCertidoes(box){
   const podeEditar = STATE.user.perfil==='Administrador';
   const [c, empResp] = await Promise.all([api('/infosimples/config'), podeEditar?api('/empresas'):Promise.resolve({items:[]})]);
@@ -30052,7 +30120,7 @@ async function renderCfgCertidoes(box){
         <input id="infoToken" type="password" placeholder="${c.temToken?'•••••••• (já cadastrado — deixe em branco pra manter)':'cole aqui o token de integração'}" autocomplete="off" ${podeEditar?'':'disabled'}>
         <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">${c.temToken?'Token já cadastrado. Para trocar, cole um novo; para manter, deixe em branco.':'Em api.infosimples.com → ADMINISTRAÇÃO → Tokens.'}</div>
       </div>
-      <label class="checkbox-row" style="margin-top:6px;"><input type="checkbox" id="infoAtivo" ${c.ativo?'checked':''} ${podeEditar?'':'disabled'}> Consultar automaticamente <b>no vencimento de cada certidão</b></label>
+      <label class="checkbox-row" style="margin-top:6px;"><input type="checkbox" id="infoAtivo" ${c.ativo?'checked':''} ${podeEditar?'':'disabled'}> Consultar automaticamente <b>1× por mês</b> (dia escolhido na aba <b>Buscas</b>)</label>
       <div style="font-size:12px; color:var(--ink-soft); margin:2px 0 6px 26px;">Uma certidão negativa válida não é reconsultada até vencer (economiza consultas). As empresas <b>com pendência</b> (sem certidão) são rechecadas a cada
         <input id="infoIntervalo" type="number" min="1" max="60" value="${c.intervaloDias||30}" class="inp" style="width:62px; margin:0 4px; padding:5px 8px;" ${podeEditar?'':'disabled'}> dias.</div>
       <div style="font-size:11.5px; color:var(--ink-soft); margin-top:4px;">${c.ultimaExecucao?('Última verificação automática: '+fmtDateHora(c.ultimaExecucao)):'Ainda não rodou automaticamente.'} · Custo por consulta cobrado pela Infosimples: Federal ~R$ 0,30; Estadual ~R$ 0,20.</div>
