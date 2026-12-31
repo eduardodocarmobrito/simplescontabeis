@@ -2654,6 +2654,9 @@ async function boot(paginaInicial){
     showLogin();
     return;
   }
+  // Financeiro: a cada entrada no sistema (login novo ou página recarregada) o módulo volta a abrir na empresa do
+  // próprio escritório — não fica preso na empresa escolhida por quem usou a tela antes.
+  FIN_MOV_FILTRO.empresa = null; FIN_EMPRESA_SELECIONADA = null; FIN_EMPRESA_PADRAO = null;
   document.getElementById('loginScreen').classList.add('hidden');
   // Conta de Painel de TV: pula direto pro modo tela cheia, sem sidebar nem navegação nenhuma —
   // essa conta não faz mais nada além disso, então nem vale montar o shell normal.
@@ -18416,13 +18419,14 @@ function finSituacaoSelectHtml(id, sit, rotFalta, rotBaixado){
 // Sankhya (Pendentes/Baixados, Receitas/Despesas, A vencer/Vencidos, período de vencimento) e os totais no rodapé.
 async function renderFinMovTodos(){
   const box = document.getElementById('finContent');
-  const empresas = await empresasAtivas();
+  const [empresas] = await Promise.all([empresasAtivas(), finEmpresaPadrao()]);
+  if(FIN_TAB!=='lancamentos' || FIN_MOV_MODO!=='todos' || !box.isConnected) return; // trocou de aba/página enquanto carregava
   const f = FIN_MOV_FILTRO;
+  finCabEmpresaHtml('finMovEmpresaCombo'); // seletor de empresa no cabeçalho, ao lado do título
   f.prazo = ''; // os filtros "A vencer"/"Vencidos" saíram da tela: nada fica preso de uma visita anterior
   const chip = (k,l)=>`<span class="tag movChip" data-movchip="${k}" style="cursor:pointer; user-select:none; padding:6px 12px; border-radius:999px; font-size:13px;"></span>`;
   box.innerHTML = `
     <div class="row" style="margin-bottom:12px; align-items:flex-end; gap:10px; flex-wrap:wrap;">
-      <div class="field" style="min-width:320px; margin-bottom:0;"><label>Empresa</label>${comboSelectHtml('finMovEmpresaCombo','Buscar empresa…')}</div>
       ${dateFieldHtml('movDe','Vencimento de',f.dataDe)}
       ${dateFieldHtml('movAte','Até',f.dataAte)}
       <span title="Título pendente com vencimento antes desta data fica fora da Movimentação (grade e totais). Vale para todos os usuários do escritório. Deixe em branco para ver tudo.">${dateFieldHtml('movCorte','Pendentes a partir de','')}</span>
@@ -18627,20 +18631,18 @@ async function renderFinMovTodos(){
   document.getElementById("movHonorarios")?.addEventListener('click', ()=>{ FIN_MOV_MODO='honorarios'; renderFinTabs(); });
   ['receber','pagar'].forEach(tipo=>{ const b = document.getElementById(tipo==='receber'?'movNovoReceber':'movNovoPagar'); if(!b) return;
     b.addEventListener('click', ()=>{
-      if(f.empresa==='todas'){ toast('Escolha no campo Empresa de qual empresa é o lançamento.','err'); document.querySelector('#finMovEmpresaCombo .combo-input').focus(); return; }
+      if(f.empresa==='todas'){ toast('Escolha a empresa do lançamento no campo ao lado do título Financeiro.','err'); document.querySelector('#finMovEmpresaCombo .combo-input')?.focus(); return; }
       finLancamentoModal('/financeiro/empresas/'+f.empresa, tipo, null, carregar); }); });
-  // Abre já listando TODAS as empresas (não precisa escolher uma pra ver a movimentação).
-  setupComboSelect('finMovEmpresaCombo', [{id:'todas',label:'Todas as empresas'}, ...empresas.map(e=>({id:e.id,label:e.nome}))], (id)=>{
-    if(!id || id==='todas') f.empresa = 'todas'; else { f.empresa = Number(id); FIN_EMPRESA_SELECIONADA = f.empresa; }
-    finTituloEmp(); carregar(); });
-  function finTituloEmp(){ const el=document.getElementById('finTituloEmp'); if(!el) return; const e=f.empresa==='todas'?null:empresas.find(x=>x.id===f.empresa);
-    el.innerHTML = e ? '— '+esc(e.nome)+(typeof matrizFilialHtmlPorId==='function'?' '+matrizFilialHtmlPorId(e.id):'') : '— Todas as empresas'; }
-  // Ao entrar no sistema o Financeiro abre sempre filtrado na empresa do próprio escritório (o usuário pode trocar depois).
-  if(f.empresa==null){ try{ const r = await api('/financeiro/mov-corte'); f.empresa = r.empresaEscritorioId || 'todas'; }catch(_){ f.empresa = 'todas'; } if(f.empresa!=='todas') FIN_EMPRESA_SELECIONADA = f.empresa; }
-  if(!document.getElementById('finMovEmpresaCombo')) return;
+  // Seletor de empresa no cabeçalho (ao lado do título): abre na empresa do próprio escritório; "Todas as empresas" lista tudo.
+  const opcoesEmp = [{id:'todas',label:'Todas as empresas'}, ...empresas.map(e=>({id:e.id,label:empresaComboLabel(e)}))];
   if(f.empresa!=='todas' && !empresas.some(e=>e.id===f.empresa)) f.empresa = 'todas';
-  { const combo = document.getElementById('finMovEmpresaCombo'); combo.querySelector('.combo-input').value = f.empresa==='todas' ? 'Todas as empresas' : (empresas.find(e=>e.id===f.empresa)||{}).nome||''; combo.querySelector('.combo-value').value = f.empresa; }
-  finTituloEmp(); pintarChips(); carregar();
+  const mostrarEmp = ()=>{ const combo = document.getElementById('finMovEmpresaCombo'); if(!combo) return;
+    combo.querySelector('.combo-input').value = (opcoesEmp.find(o=>o.id===f.empresa)||opcoesEmp[0]).label; combo.querySelector('.combo-value').value = f.empresa; };
+  if(document.getElementById('finMovEmpresaCombo')) setupComboSelect('finMovEmpresaCombo', opcoesEmp, (id)=>{
+    if(!id || id==='todas') f.empresa = 'todas'; else { f.empresa = Number(id); FIN_EMPRESA_SELECIONADA = f.empresa; }
+    mostrarEmp(); // campo apagado volta a mostrar "Todas as empresas" (nunca fica em branco)
+    carregar(); });
+  mostrarEmp(); pintarChips(); carregar();
 }
 // Descrição curta na última coluna: nos títulos de nota, só "NF-e nº 109839 - (parcela 1/2)" (sem
 // repetir o nome do fornecedor, que já vem na coluna própria). Lançamento manual mantém a descrição.
@@ -19969,9 +19971,43 @@ async function renderMinhaAssinatura(moduloFiltro){
 let FIN_TAB='lancamentos';
 let FIN_MOV_MODO='todos'; // todos | receber | pagar | honorarios
 let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'', conta:'', empresa:null };  // empresa null = ainda não escolhida nesta sessão → abre na empresa do próprio escritório
+// Seletor de empresa do Financeiro: mora no cabeçalho, ao lado do título "Financeiro" (pedido de 2026-12-31 — antes era um
+// campo na linha de filtros e o nome da empresa aparecia repetido no título). É um seletor só para o módulo: a Movimentação
+// Financeira aceita "Todas as empresas"; as abas que dependem de uma empresa (Adiantamentos, Contas, Conciliação, Naturezas,
+// Relatórios, Cadastro) usam o mesmo lugar, sem essa opção. Quem monta as opções e trata a escolha é a própria aba.
+const FIN_ABAS_COM_EMPRESA = ['receber','pagar','adiantamentos','contas','conciliacao','naturezas','relatorios','cadastro'];
+function finCabEmpresaHtml(comboId){
+  const slot = document.getElementById('finTituloEmp'); if(!slot) return;
+  slot.innerHTML = comboSelectHtml(comboId, 'Buscar empresa…');
+  const inp = slot.querySelector('.combo-input');
+  inp.setAttribute('aria-label', 'Empresa');
+  // Balão com o nome inteiro (se a janela for estreita o campo corta o fim) + como trocar.
+  inp.addEventListener('mouseenter', ()=>{ inp.title = (inp.value ? inp.value+' — ' : '') + 'clique e digite para trocar de empresa'; });
+  // Clicou no campo: o nome fica selecionado, é só digitar por cima pra buscar outra empresa.
+  inp.addEventListener('focus', ()=>setTimeout(()=>{ if(document.activeElement===inp) inp.select(); }, 0));
+}
+// Empresa padrão do Financeiro: ao entrar no sistema o módulo abre na empresa do PRÓPRIO escritório. Resolve uma vez por
+// sessão; depois disso vale o que o usuário escolher no seletor do cabeçalho.
+let FIN_EMPRESA_PADRAO = null;
+function finEmpresaPadrao(){
+  if(!FIN_EMPRESA_PADRAO) FIN_EMPRESA_PADRAO = (async ()=>{
+    let id = null;
+    try{ id = (await api('/financeiro/mov-corte')).empresaEscritorioId || null; }catch(_){}
+    if(FIN_MOV_FILTRO.empresa==null) FIN_MOV_FILTRO.empresa = id || 'todas';
+    if(id && !FIN_EMPRESA_SELECIONADA) FIN_EMPRESA_SELECIONADA = id;
+  })();
+  return FIN_EMPRESA_PADRAO;
+}
 async function pageFinanceiro(){
   main().innerHTML = `
-    <h1>Financeiro<span id="finTituloEmp" style="font-size:.55em; font-weight:600; color:var(--muted); margin-left:12px;"></span></h1>
+    <style>
+      /* Seletor de empresa ao lado do título (um só para o módulo inteiro) */
+      .finCab{display:flex; align-items:center; gap:16px; flex-wrap:wrap; margin:0 0 5px;}
+      .finCab h1{margin:0;}
+      #finTituloEmp{flex:1 1 360px; min-width:260px; max-width:940px;}
+      #finTituloEmp .combo-input{font-size:15px; font-weight:600; text-overflow:ellipsis;}
+    </style>
+    <div class="finCab"><h1>Financeiro</h1><div id="finTituloEmp"></div></div>
     <p class="subtitle">Honorários e recebimentos</p>
     <div class="tabs">
       <div class="tab" data-tab="lancamentos">Movimentação Financeira</div>
@@ -20000,6 +20036,8 @@ async function pageFinanceiro(){
 }
 function renderFinTabs(){
   main().querySelectorAll('.tab[data-tab]').forEach(t=>t.classList.toggle('active', t.dataset.tab===FIN_TAB));
+  // O seletor de empresa fica no cabeçalho: aba que não depende de empresa deixa o lugar vazio (as outras preenchem ao carregar).
+  if(!(FIN_TAB==='lancamentos' ? FIN_MOV_MODO!=='honorarios' : FIN_ABAS_COM_EMPRESA.includes(FIN_TAB))){ const s = document.getElementById('finTituloEmp'); if(s) s.innerHTML = ''; }
   // Movimentação Financeira (pedido de 2026-12-31): A Receber + A Pagar + Lançamentos de honorários numa aba só,
   // com os botões Todos / A Receber / A Pagar / Honorários do mês — no modelo da tela de mesmo nome do Sankhya.
   const movBar = document.getElementById('finMovBar');
@@ -20026,17 +20064,15 @@ function renderFinTabs(){
 let FIN_EMPRESA_SELECIONADA = null;
 async function renderFinEmpresaScoped(tab){
   const box = document.getElementById('finContent');
-  const empresas = await empresasAtivas();
-  box.innerHTML = `
-    <div class="row" style="margin-bottom:12px; align-items:flex-end;">
-      <div class="field" style="min-width:320px; margin-bottom:0;"><label>Empresa</label>${comboSelectHtml('finEmpresaCombo','Buscar empresa…')}</div>
-    </div>
-    <div id="finEmpresaContent"><div class="empty-state">Escolha uma empresa.</div></div>
-  `;
+  const [empresas] = await Promise.all([empresasAtivas(), finEmpresaPadrao()]);
+  if((FIN_TAB==='lancamentos' ? FIN_MOV_MODO : FIN_TAB)!==tab || !box.isConnected) return; // trocou de aba/página enquanto carregava
+  const semEmpresa = '<div class="empty-state">Escolha uma empresa no campo ao lado do título Financeiro.</div>';
+  finCabEmpresaHtml('finEmpresaCombo'); // seletor de empresa no cabeçalho, ao lado do título
+  box.innerHTML = `<div id="finEmpresaContent">${semEmpresa}</div>`;
   function carregar(){
     const empresaId = FIN_EMPRESA_SELECIONADA;
     const content = document.getElementById('finEmpresaContent');
-    if(!empresaId){ content.innerHTML = '<div class="empty-state">Escolha uma empresa.</div>'; return; }
+    if(!empresaId){ content.innerHTML = semEmpresa; return; }
     const basePath = '/financeiro/empresas/'+empresaId;
     const podePostar = can('financeiro','postar'), podeEditar = can('financeiro','editar');
     if(tab==='receber') finRenderReceber(basePath, 'finEmpresaContent', FIN_RECEBER_EMPRESA_FILTRO, podePostar, podeEditar);
@@ -20048,7 +20084,8 @@ async function renderFinEmpresaScoped(tab){
     else if(tab==='cadastro') finRenderCadastros(basePath, 'finEmpresaContent', podeEditar);
     else finRenderContas(basePath, 'finEmpresaContent', podeEditar);
   }
-  setupComboSelect('finEmpresaCombo', empresas.map(e=>({id:e.id,label:e.nome})), (id)=>{ FIN_EMPRESA_SELECIONADA = id; carregar(); });
+  // A empresa escolhida aqui vale também para a Movimentação Financeira (é o mesmo seletor do cabeçalho).
+  setupComboSelect('finEmpresaCombo', empresas.map(e=>({id:e.id,label:empresaComboLabel(e)})), (id)=>{ FIN_EMPRESA_SELECIONADA = id; if(id) FIN_MOV_FILTRO.empresa = id; carregar(); });
   // Só uma empresa pra escolher (comum pra quem só tem acesso a uma, ex.: Colaborador vinculado a
   // uma única empresa) — carrega ela direto, sem obrigar a pessoa a buscar e clicar.
   if(!FIN_EMPRESA_SELECIONADA && empresas.length===1) FIN_EMPRESA_SELECIONADA = empresas[0].id;
@@ -20056,7 +20093,7 @@ async function renderFinEmpresaScoped(tab){
     const emp = empresas.find(e=>e.id===FIN_EMPRESA_SELECIONADA);
     if(emp){
       const combo = document.getElementById('finEmpresaCombo');
-      combo.querySelector('.combo-input').value = emp.nome;
+      combo.querySelector('.combo-input').value = empresaComboLabel(emp);
       combo.querySelector('.combo-value').value = emp.id;
       carregar();
     } else FIN_EMPRESA_SELECIONADA = null;
