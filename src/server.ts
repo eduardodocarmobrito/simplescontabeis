@@ -19958,14 +19958,34 @@ const paralegal = registerParalegal(app, {
   },
 });
 // Módulo E-mail (webmail): reaproveita o e-mail + senha de app de Configurações › E-mail corporativo.
+// Contas de e-mail ADICIONAIS do módulo E-mail (ex.: "Financeiro"), além da principal (Configurações › E-mail corporativo).
+// acesso: 'todos' (quem tem o módulo E-mail) | 'financeiro' (também precisa ver o Financeiro) | 'admin' (só Administrador).
+sqlite.exec(`CREATE TABLE IF NOT EXISTS email_contas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, escritorio_id INTEGER NOT NULL, nome TEXT NOT NULL, email TEXT NOT NULL,
+  senha_cifrada TEXT NOT NULL, acesso TEXT NOT NULL DEFAULT 'financeiro', created_at TEXT NOT NULL DEFAULT (datetime('now')))`);
+function emailContaPermitida(user: any, acesso: string): boolean {
+  if (user?.perfil === "Administrador") return true;
+  if (acesso === "admin") return false;
+  if (acesso === "financeiro") return hasPermissao(user, "financeiro" as any, "visualizar");
+  return true;
+}
 registerWebmail(app, {
   blockCliente,
   requirePermissao,
-  credenciais: (escritorioId) => {
+  credenciais: (escritorioId, contaId = 0, user = null) => {
+    if (contaId) {
+      const r = sqlite.prepare(`SELECT email, senha_cifrada, acesso FROM email_contas WHERE id = ? AND escritorio_id = ?`).get(contaId, escritorioId) as any;
+      if (!r || (user && !emailContaPermitida(user, r.acesso))) return null;
+      try { return { email: r.email, senha: nfse.decifrarTexto(r.senha_cifrada) }; } catch { return null; }
+    }
     const cfg = getEmailExtratosConfig(escritorioId);
     if (!cfg.email || !cfg.senha_app_cifrada) return null;
     try { return { email: cfg.email, senha: nfse.decifrarTexto(cfg.senha_app_cifrada) }; } catch { return null; }
   },
+  contas: (escritorioId, user) => (sqlite.prepare(`SELECT id, nome, email, acesso FROM email_contas WHERE escritorio_id = ? ORDER BY id`).all(escritorioId) as any[]).filter((r) => emailContaPermitida(user, r.acesso)),
+  salvarConta: (escritorioId, c) => Number(sqlite.prepare(`INSERT INTO email_contas (escritorio_id, nome, email, senha_cifrada, acesso) VALUES (?, ?, ?, ?, ?)`).run(escritorioId, c.nome, c.email, nfse.cifrarTexto(c.senha), c.acesso).lastInsertRowid),
+  editarConta: (escritorioId, id, c) => { sqlite.prepare(`UPDATE email_contas SET nome = ?, acesso = ?${c.senha ? ", senha_cifrada = ?" : ""} WHERE id = ? AND escritorio_id = ?`).run(...([c.nome, c.acesso, ...(c.senha ? [nfse.cifrarTexto(c.senha)] : []), id, escritorioId] as any[])); },
+  excluirConta: (escritorioId, id) => { sqlite.prepare(`DELETE FROM email_contas WHERE id = ? AND escritorio_id = ?`).run(id, escritorioId); },
   upload,
   corrigirNomeArquivo,
   sqlite,

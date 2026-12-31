@@ -5253,7 +5253,8 @@ function monitoramentoConfigModal(cfg){
 // ===================== E-mail (webmail do Gmail do escritório) =====================
 // Usa a conta de Configurações › E-mail corporativo. Lê/envia pelo servidor (IMAP/SMTP); o corpo do e-mail recebido
 // é mostrado num iframe SEM scripts (sandbox) e com imagens externas bloqueadas até o usuário permitir.
-const EML = { pasta:'INBOX', pagina:1, busca:'', filtro:'todas', pastas:[], itens:[], total:0, porPagina:50, uid:null, msg:null, timer:null, naoLidasInbox:null, ocupado:false };
+const EML = { conta:0, contas:[], pasta:'INBOX', pagina:1, busca:'', filtro:'todas', pastas:[], itens:[], total:0, porPagina:50, uid:null, msg:null, timer:null, naoLidasInbox:null, ocupado:false };
+function emlC(){ return 'conta='+(EML.conta||0); }
 function emlEsp(chave){ return (EML.pastas.find(p=>p.especial===chave)||{}).caminho || null; }
 function emlIcone(p){ return ({inbox:'📥', estrela:'⭐', enviados:'📤', rascunhos:'📝', spam:'🚫', lixeira:'🗑', todos:'🗂'})[p.especial] || '🏷'; }
 function emlNome(a){ return a ? (a.nome || a.email || '—') : '—'; }
@@ -5270,9 +5271,18 @@ async function pageEmail(){
     return;
   }
   const podeEnviar = can('email','postar');
+  // Contas: principal (id 0, se configurada) + adicionais (ex.: Financeiro). A escolhida fica salva no navegador.
+  EML.contas = [ ...(st.principal?[{ id:0, nome:'Principal', email:st.email }]:[]), ...(st.contas||[]) ];
+  { const salva = Number(localStorage.getItem('emlConta')||0); EML.conta = EML.contas.some(c=>c.id===salva) ? salva : (EML.contas[0]?.id||0); }
+  const contaAtual = EML.contas.find(c=>c.id===EML.conta) || { email:st.email };
+  const ACESSO_TXT = { todos:'todos com acesso ao E-mail', financeiro:'só quem acessa o Financeiro', admin:'só Administrador' };
   main().innerHTML = `
+    <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:8px; align-items:center;">
+      ${EML.contas.map(c=>`<button class="btn ${c.id===EML.conta?'primary':'ghost'} emlContaTab" data-id="${c.id}" style="font-size:12.5px; padding:6px 12px;" title="${esc(c.email)}${c.acesso?' · visível para '+esc(ACESSO_TXT[c.acesso]||c.acesso):''}">✉ ${esc(c.nome)}</button>`).join('')}
+      ${st.podeGerenciar?`<button class="btn ghost" id="emlContaNova" style="font-size:12.5px; padding:6px 12px;">+ Adicionar conta</button>${EML.conta?`<button class="btn ghost" id="emlContaEditar" style="font-size:12.5px; padding:6px 10px;" title="Editar esta conta">⚙</button>`:''}`:''}
+    </div>
     <div class="row" style="justify-content:space-between; align-items:flex-end; gap:10px; margin-bottom:10px;">
-      <div><h1 style="margin:0;">E-mail</h1><p class="subtitle" style="margin:0;">${esc(st.email)}</p></div>
+      <div><h1 style="margin:0;">E-mail</h1><p class="subtitle" style="margin:0;">${esc(contaAtual.email||'')}</p></div>
       <div class="row" style="gap:8px;">${podeEnviar?'<button class="btn primary" id="emlNovo">✉ Escrever</button>':''}<button class="btn" id="emlAtualizar">↻ Atualizar</button></div>
     </div>
     <div class="eml-wrap" id="emlWrap">
@@ -5295,6 +5305,12 @@ async function pageEmail(){
     document.querySelector('#emlFiltroCombo .combo-input').value = atual.label;
   }
   document.getElementById('emlAtualizar').addEventListener('click', ()=>emlAtualizarTudo());
+  main().querySelectorAll('.emlContaTab').forEach(b=>b.addEventListener('click', ()=>{
+    const id = Number(b.dataset.id); if(id===EML.conta) return;
+    localStorage.setItem('emlConta', String(id)); EML.pasta='INBOX'; EML.pagina=1; EML.busca=''; EML.naoLidasInbox=null; pageEmail();
+  }));
+  document.getElementById('emlContaNova')?.addEventListener('click', ()=>emlContaModal(null));
+  document.getElementById('emlContaEditar')?.addEventListener('click', ()=>emlContaModal(EML.contas.find(c=>c.id===EML.conta)));
   if(podeEnviar) document.getElementById('emlNovo').addEventListener('click', ()=>emlEscrever('novo'));
   const busca = document.getElementById('emlBusca');
   busca.addEventListener('keydown', ev=>{ if(ev.key==='Enter'){ EML.busca = busca.value.trim(); EML.pagina = 1; emlCarregarLista(); } });
@@ -5308,6 +5324,35 @@ async function pageEmail(){
     if(!document.getElementById('emlLista')){ clearInterval(EML.timer); EML.timer=null; return; }
     if(EML.pagina===1 && !EML.busca && !EML.ocupado) emlAtualizarTudo(true);
   }, 60000);
+}
+// Cadastro/edição de conta adicional (só Administrador). O servidor testa o login no Gmail antes de salvar.
+function emlContaModal(conta){
+  const nova = !conta;
+  openModal(`<h3>${nova?'Adicionar conta de e-mail':'Editar conta — '+esc(conta.nome)}</h3>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-4px;">Conta Gmail separada (ex.: só para o financeiro do escritório). Use uma <b>senha de app</b> do Google (myaccount.google.com › Segurança › Senhas de app), não a senha normal.</p>
+    <div class="field"><label>Nome da aba</label><input id="ecNome" maxlength="40" value="${esc(conta?.nome||'Financeiro')}"></div>
+    <div class="field"><label>E-mail</label><input id="ecEmail" type="email" value="${esc(conta?.email||'')}" ${nova?'':'disabled'}></div>
+    <div class="field"><label>Senha de app${nova?'':' (deixe em branco para manter)'}</label><input id="ecSenha" type="password" autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx"></div>
+    <div class="field"><label>Quem pode ver esta caixa</label><select id="ecAcesso">
+      <option value="financeiro" ${(conta?.acesso||'financeiro')==='financeiro'?'selected':''}>Só quem tem acesso ao Financeiro</option>
+      <option value="admin" ${conta?.acesso==='admin'?'selected':''}>Só o Administrador</option>
+      <option value="todos" ${conta?.acesso==='todos'?'selected':''}>Todos com acesso ao E-mail</option></select></div>
+    <div class="modal-actions">${nova?'':'<button class="btn danger" id="ecExcluir" style="margin-right:auto;">Remover conta</button>'}<button class="btn" id="ecCancelar">Cancelar</button><button class="btn primary" id="ecSalvar" ${nova?'':'disabled'}>${nova?'Testar e salvar':'Salvar'}</button></div>`, '520px');
+  document.getElementById('ecCancelar').addEventListener('click', closeModal);
+  if(!nova) habilitarSalvarAoMudar('ecSalvar', ['ecNome','ecSenha','ecAcesso']);
+  document.getElementById('ecSalvar').addEventListener('click', async ev=>{
+    const b = ev.currentTarget; const body = { nome:document.getElementById('ecNome').value.trim(), email:document.getElementById('ecEmail').value.trim(), senha:document.getElementById('ecSenha').value, acesso:document.getElementById('ecAcesso').value };
+    b.disabled = true; b.textContent = 'Testando…';
+    try{
+      const r = nova ? await api('/email/contas', { method:'POST', body }) : await api('/email/contas/'+conta.id, { method:'PUT', body });
+      if(nova && r.id) localStorage.setItem('emlConta', String(r.id));
+      toast(nova?'Conta adicionada.':'Conta salva.','ok'); closeModal(); pageEmail();
+    }catch(e){ toast(e.message,'err'); b.disabled = false; b.textContent = nova?'Testar e salvar':'Salvar'; }
+  });
+  document.getElementById('ecExcluir')?.addEventListener('click', async ()=>{
+    if(!confirmar(`Remover a conta "${conta.nome}" do sistema? Os e-mails continuam no Gmail; só deixam de aparecer aqui.`)) return;
+    try{ await api('/email/contas/'+conta.id, { method:'DELETE' }); localStorage.removeItem('emlConta'); toast('Conta removida.','ok'); closeModal(); pageEmail(); }catch(e){ toast(e.message,'err'); }
+  });
 }
 function emlAjustarAltura(){
   const el = document.getElementById('emlWrap'); if(!el) return;
@@ -5330,7 +5375,7 @@ async function emlAtualizarTudo(silencioso){
 async function emlCarregarPastas(){
   const box = document.getElementById('emlPastas'); if(!box) return;
   try{
-    const { itens } = await api('/email/pastas');
+    const { itens } = await api('/email/pastas?'+emlC());
     EML.pastas = itens;
     const inbox = itens.find(p=>p.especial==='inbox');
     EML.naoLidasInbox = inbox ? inbox.naoLidas : null;
@@ -5351,7 +5396,7 @@ async function emlCarregarLista(silencioso){
   const pasta = EML.pasta, pagina = EML.pagina;
   if(!silencioso) box.innerHTML = '<div class="empty-state">Carregando…</div>';
   try{
-    const d = await api(`/email/mensagens?pasta=${encodeURIComponent(pasta)}&pagina=${pagina}&busca=${encodeURIComponent(EML.busca)}&filtro=${EML.filtro==='nao-lidas'?'nao-lidas':''}`);
+    const d = await api(`/email/mensagens?${emlC()}&pasta=${encodeURIComponent(pasta)}&pagina=${pagina}&busca=${encodeURIComponent(EML.busca)}&filtro=${EML.filtro==='nao-lidas'?'nao-lidas':''}`);
     if(!document.getElementById('emlLista') || pasta!==EML.pasta || pagina!==EML.pagina) return;
     EML.itens = d.itens; EML.total = d.total; EML.porPagina = d.porPagina;
     emlDesenharLista();
@@ -5379,7 +5424,7 @@ async function emlAbrir(uid){
   const leitor = document.getElementById('emlLeitor');
   leitor.innerHTML = '<div class="empty-state" style="margin:auto;">Abrindo…</div>';
   let m;
-  try{ m = await api(`/email/mensagem?pasta=${encodeURIComponent(EML.pasta)}&uid=${uid}`); }
+  try{ m = await api(`/email/mensagem?${emlC()}&pasta=${encodeURIComponent(EML.pasta)}&uid=${uid}`); }
   catch(e){ leitor.innerHTML = `<div class="empty-state" style="margin:auto; color:var(--debit)">${esc(e.message)}</div>`; return; }
   if(EML.uid!==uid) return;
   EML.msg = m;
@@ -5410,7 +5455,7 @@ function emlDesenharLeitor(comImagens){
       <div class="eml-assunto">${esc(m.assunto)}</div>
       <div class="eml-meta"><b>${esc(emlNome(m.de))}</b> ${m.de&&m.de.nome?`&lt;${esc(m.de.email)}&gt;`:''} · ${m.data?esc(new Date(m.data).toLocaleString('pt-BR')):''}</div>
       <div class="eml-meta">Para: ${pessoas(m.para)||'—'}${m.cc&&m.cc.length?` · Cc: ${pessoas(m.cc)}`:''}</div>
-      ${m.anexos.length?`<div class="eml-anexos">${m.anexos.map(a=>`<a class="btn small" href="/api/email/anexo?pasta=${encodeURIComponent(EML.pasta)}&uid=${m.uid}&idx=${a.idx}" download>📎 ${esc(a.nome)} <span style="opacity:.6">(${Math.max(1,Math.round(a.tamanho/1024))} KB)</span></a>`).join('')}</div>`:''}
+      ${m.anexos.length?`<div class="eml-anexos">${m.anexos.map(a=>`<a class="btn small" href="/api/email/anexo?${emlC()}&pasta=${encodeURIComponent(EML.pasta)}&uid=${m.uid}&idx=${a.idx}" download>📎 ${esc(a.nome)} <span style="opacity:.6">(${Math.max(1,Math.round(a.tamanho/1024))} KB)</span></a>`).join('')}</div>`:''}
       ${bloqueouImg?'<div class="eml-aviso">Imagens externas bloqueadas por segurança. <button class="btn small" id="emlImgs">Mostrar imagens</button></div>':''}
     </div>
     <iframe class="eml-corpo" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`;
@@ -5419,7 +5464,7 @@ function emlDesenharLeitor(comImagens){
   leitor.querySelectorAll('[data-a]').forEach(b=>b.addEventListener('click', ()=>emlAcaoLeitor(b.dataset.a)));
 }
 async function emlAcao(uids, acao, msgOk){
-  await api('/email/acao', { method:'POST', body:{ pasta:EML.pasta, uids, acao } });
+  await api('/email/acao?'+emlC(), { method:'POST', body:{ pasta:EML.pasta, uids, acao } });
   if(msgOk) toast(msgOk,'ok');
 }
 async function emlAcaoLeitor(a){
@@ -5456,7 +5501,7 @@ function emlAutocompletar(input){
   async function buscar(){
     const t = trecho().texto; const meu = ++seq;
     if(t.length<2){ fechar(); return; }
-    let d; try{ d = await api('/email/contatos?q='+encodeURIComponent(t)); }catch(e){ return; }
+    let d; try{ d = await api('/email/contatos?'+emlC()+'&q='+encodeURIComponent(t)); }catch(e){ return; }
     if(meu!==seq) return;
     itens = d.itens; sel = itens.length ? 0 : -1;
     if(!itens.length){ fechar(); return; }
@@ -5544,7 +5589,7 @@ function emlEscrever(modo, m){
     fd.append('inReplyTo', inReplyTo); fd.append('references', refs);
     [...arq.files].forEach(f=>fd.append('anexos', f));
     b.disabled = true; b.textContent = 'Enviando…';
-    try{ await api('/email/enviar', { method:'POST', body:fd }); toast('E-mail enviado.','ok'); closeModal(); if(EML.pasta && (EML.pastas.find(p=>p.caminho===EML.pasta)||{}).especial==='enviados') emlCarregarLista(true); }
+    try{ await api('/email/enviar?'+emlC(), { method:'POST', body:fd }); toast('E-mail enviado.','ok'); closeModal(); if(EML.pasta && (EML.pastas.find(p=>p.caminho===EML.pasta)||{}).especial==='enviados') emlCarregarLista(true); }
     catch(e){ toast(e.message,'err'); b.disabled=false; b.textContent='Enviar'; }
   });
 }

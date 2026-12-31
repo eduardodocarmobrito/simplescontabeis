@@ -10,7 +10,11 @@ import nodemailer from "nodemailer";
 type Deps = {
   blockCliente: express.RequestHandler;
   requirePermissao: (modulo: any, acao: "visualizar" | "postar" | "editar") => express.RequestHandler;
-  credenciais: (escritorioId: number) => { email: string; senha: string } | null;
+  credenciais: (escritorioId: number, contaId?: number, user?: any) => { email: string; senha: string } | null;
+  contas: (escritorioId: number, user: any) => { id: number; nome: string; email: string; acesso: string }[];
+  salvarConta: (escritorioId: number, c: { nome: string; email: string; senha: string; acesso: string }) => number;
+  editarConta: (escritorioId: number, id: number, c: { nome: string; senha?: string; acesso: string }) => void;
+  excluirConta: (escritorioId: number, id: number) => void;
   upload: any; // multer
   corrigirNomeArquivo: (n: string) => string;
   sqlite: any; // node:sqlite (contatos já usados + cadastro das empresas)
@@ -22,7 +26,7 @@ const conexoes = new Map<string, Conexao>();
 // `canal`: 'principal' (lista/leitura/ações) e 'contatos' (sugestão de destinatário) usam conexões separadas — uma busca
 // pesada de sugestões nunca segura a lista de e-mails. Cada operação tem prazo (`limiteMs`): estourou, a conexão é
 // derrubada e a fila segue com uma conexão nova, em vez de ficar travada pra sempre.
-async function comImap<T>(escritorioId: number, cred: { email: string; senha: string }, fn: (c: ImapFlow) => Promise<T>, canal: "principal" | "contatos" = "principal", limiteMs = 30_000): Promise<T> {
+async function comImap<T>(escritorioId: number | string, cred: { email: string; senha: string }, fn: (c: ImapFlow) => Promise<T>, canal: "principal" | "contatos" = "principal", limiteMs = 30_000): Promise<T> {
   const chave = `${escritorioId}:${canal}`;
   let con = conexoes.get(chave);
   if (!con) {
@@ -111,10 +115,15 @@ function nomeSeguro(n: string): string {
 export function registerWebmail(app: express.Express, d: Deps) {
   const ler = [d.blockCliente, d.requirePermissao("email", "visualizar")];
 
+  // Conta escolhida na tela: 0 = principal; >0 = conta adicional (email_contas). Vem na query ou no corpo.
+  const contaDe = (req: any) => Math.max(0, Number(req.query?.conta ?? req.body?.conta ?? 0) || 0);
+  // Chave da conexão IMAP: escritório + conta (cada caixa tem a própria fila/conexão).
+  const chaveCx = (req: any) => `${req.user.escritorioId}#${contaDe(req)}`;
   function cred(req: any, res: express.Response) {
-    const c = d.credenciais(req.user.escritorioId);
+    const conta = contaDe(req);
+    const c = d.credenciais(req.user.escritorioId, conta, req.user);
     if (!c) {
-      res.status(400).json({ error: "Configure o e-mail e a senha de app em Configurações › E-mail corporativo antes de usar o módulo E-mail." });
+      res.status(conta ? 403 : 400).json({ error: conta ? "Conta de e-mail não encontrada ou sem acesso." : "Configure o e-mail e a senha de app em Configurações › E-mail corporativo antes de usar o módulo E-mail." });
       return null;
     }
     return c;
@@ -126,8 +135,43 @@ export function registerWebmail(app: express.Express, d: Deps) {
   };
 
   app.get("/api/email/status", ...ler, (req, res) => {
-    const c = d.credenciais((req as any).user.escritorioId);
-    res.json({ configurado: !!c, email: c?.email || null });
+    const user = (req as any).user;
+    const c = d.credenciais(user.escritorioId);
+    const extras = d.contas(user.escritorioId, user);
+    res.json({ configurado: !!c || extras.length > 0, email: c?.email || null, principal: !!c, contas: extras, podeGerenciar: user.perfil === "Administrador" });
+  });
+  // Contas adicionais (só Administrador): testa o login no Gmail antes de salvar.
+  const soAdmin: express.RequestHandler = (req: any, res, next) => (req.user?.perfil === "Administrador" ? next() : res.status(403).json({ error: "Só o Administrador gerencia as contas de e-mail." }));
+  const ACESSOS = ["todos", "financeiro", "admin"];
+  const testarLogin = async (email: string, senha: string) => {
+    const cl = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: email, pass: senha }, logger: false });
+    cl.on("error", () => {});
+    try { await cl.connect(); await cl.logout().catch(() => {}); } catch (e: any) { try { cl.close(); } catch {} throw new Error("O Gmail recusou o login — confira o e-mail e a senha de app (16 letras, gerada em myaccount.google.com › Segurança › Senhas de app)."); }
+  };
+  app.post("/api/email/contas", d.blockCliente, soAdmin, async (req, res) => {
+    const user = (req as any).user, b = req.body || {};
+    const nome = String(b.nome || "").trim().slice(0, 40), email = String(b.email || "").trim().toLowerCase(), senha = String(b.senha || "").replace(/\s+/g, "");
+    const acesso = ACESSOS.includes(b.acesso) ? b.acesso : "financeiro";
+    if (!nome || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !senha) return res.status(400).json({ error: "Informe nome, e-mail e senha de app." });
+    try { await testarLogin(email, senha); } catch (e: any) { return res.status(400).json({ error: e.message }); }
+    res.json({ ok: true, id: d.salvarConta(user.escritorioId, { nome, email, senha, acesso }) });
+  });
+  app.put("/api/email/contas/:id", d.blockCliente, soAdmin, async (req, res) => {
+    const user = (req as any).user, b = req.body || {}, id = Number(req.params.id);
+    const atual = d.contas(user.escritorioId, user).find((c) => c.id === id);
+    if (!atual) return res.status(404).json({ error: "Conta não encontrada." });
+    const nome = String(b.nome || atual.nome).trim().slice(0, 40), senha = String(b.senha || "").replace(/\s+/g, "");
+    const acesso = ACESSOS.includes(b.acesso) ? b.acesso : atual.acesso;
+    if (senha) { try { await testarLogin(atual.email, senha); } catch (e: any) { return res.status(400).json({ error: e.message }); } }
+    d.editarConta(user.escritorioId, id, { nome, acesso, senha: senha || undefined });
+    const k = `${user.escritorioId}#${id}`; for (const canal of ["principal", "contatos"]) { const cx = conexoes.get(`${k}:${canal}`); if (cx) { try { cx.client?.close(); } catch {} conexoes.delete(`${k}:${canal}`); } }
+    res.json({ ok: true });
+  });
+  app.delete("/api/email/contas/:id", d.blockCliente, soAdmin, (req, res) => {
+    const user = (req as any).user, id = Number(req.params.id);
+    d.excluirConta(user.escritorioId, id);
+    const k = `${user.escritorioId}#${id}`; for (const canal of ["principal", "contatos"]) { const cx = conexoes.get(`${k}:${canal}`); if (cx) { try { cx.client?.close(); } catch {} conexoes.delete(`${k}:${canal}`); } }
+    res.json({ ok: true });
   });
 
   // Contatos a quem já escrevemos (memória própria, alimentada a cada envio e a cada busca na pasta Enviados do Gmail)
@@ -159,11 +203,11 @@ export function registerWebmail(app: express.Express, d: Deps) {
     for (const r of d.sqlite.prepare(`SELECT email, nome FROM email_contatos WHERE escritorio_id = ? AND (email LIKE ? OR LOWER(COALESCE(nome,'')) LIKE ?) ORDER BY usos DESC, ultimo_uso DESC LIMIT 12`).all(user.escritorioId, like, like) as any[])
       achados.set(r.email, { email: r.email, nome: r.nome || "", origem: "enviado" });
     // Se ainda tem pouco, procura na pasta Enviados do Gmail (cobre o que foi enviado antes deste módulo existir).
-    const c = d.credenciais(user.escritorioId);
+    const c = d.credenciais(user.escritorioId, contaDe(req), user);
     if (c && achados.size < 6) {
       try {
         const encontrados = await Promise.race([
-          comImap(user.escritorioId, c, async (cl) => {
+          comImap(chaveCx(req), c, async (cl) => {
             const pastas = await listarPastas(cl);
             const out: { email: string; nome: string; origem: "enviado" | "recebido" }[] = [];
             // Enviados (para quem já escrevemos) e Caixa de entrada (quem já nos escreveu).
@@ -204,7 +248,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
 
   app.get("/api/email/pastas", ...ler, async (req, res) => {
     const c = cred(req, res); if (!c) return;
-    try { res.json({ itens: await comImap((req as any).user.escritorioId, c, listarPastas) }); } catch (e) { falha(res, e); }
+    try { res.json({ itens: await comImap(chaveCx(req), c, listarPastas) }); } catch (e) { falha(res, e); }
   });
 
   // Lista paginada (50 por vez, mais novas primeiro). `busca` procura no assunto, remetente, destinatário e texto.
@@ -216,7 +260,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
     const soNaoLidas = req.query.filtro === "nao-lidas";
     const POR = 50;
     try {
-      const r = await comImap((req as any).user.escritorioId, c, async (cl) => {
+      const r = await comImap(chaveCx(req), c, async (cl) => {
         const lock = await cl.getMailboxLock(pasta, { readOnly: true });
         try {
           const campos = { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true } as const;
@@ -263,7 +307,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
     const uid = Number(req.query.uid);
     if (!uid) return res.status(400).json({ error: "Mensagem inválida." });
     try {
-      const r = await comImap((req as any).user.escritorioId, c, async (cl) => {
+      const r = await comImap(chaveCx(req), c, async (cl) => {
         const lock = await cl.getMailboxLock(pasta);
         try {
           const m = await cl.fetchOne(String(uid), { source: true, flags: true }, { uid: true });
@@ -298,7 +342,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
     const uid = Number(req.query.uid);
     const idx = Number(req.query.idx);
     try {
-      const src = await comImap((req as any).user.escritorioId, c, async (cl) => {
+      const src = await comImap(chaveCx(req), c, async (cl) => {
         const lock = await cl.getMailboxLock(pasta, { readOnly: true });
         try { return (await cl.fetchOne(String(uid), { source: true }, { uid: true }) as any)?.source as Buffer | undefined; } finally { lock.release(); }
       });
@@ -322,7 +366,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
     const acao = String(req.body?.acao || "");
     if (!uids.length) return res.status(400).json({ error: "Nenhuma mensagem selecionada." });
     try {
-      await comImap((req as any).user.escritorioId, c, async (cl) => {
+      await comImap(chaveCx(req), c, async (cl) => {
         const pastas = await listarPastas(cl);
         const conj = uids.join(",");
         const mover = async (destino: string | null) => {
@@ -355,14 +399,15 @@ export function registerWebmail(app: express.Express, d: Deps) {
   // Achado em auditoria (2026-10-12): sem limite nenhum — a caixa é UMA só por escritório (SMTP do
   // Gmail), compartilhada entre todos os colaboradores; sem freio, dava pra esgotar a cota diária do
   // Gmail ou fazer a conta ser marcada como spam/suspensa com um loop de envio.
-  const emailEnvios = new Map<number, { n: number; ate: number }>();
+  const emailEnvios = new Map<string, { n: number; ate: number }>();
   // Envia (novo, resposta ou encaminhamento). Multipart: campos + arquivos em "anexos".
   app.post("/api/email/enviar", d.blockCliente, d.requirePermissao("email", "postar"), d.upload.array("anexos", 10), async (req, res) => {
     const c = cred(req, res); if (!c) return;
     const escritorioId = (req as any).user.escritorioId;
-    const trava = emailEnvios.get(escritorioId);
+    const chaveEnvio = chaveCx(req) as any;
+    const trava = emailEnvios.get(chaveEnvio);
     if (trava && trava.ate > Date.now() && trava.n >= 30) return res.status(429).json({ error: "Muitos e-mails enviados em pouco tempo por esta caixa — espere um pouco antes de enviar mais." });
-    if (!trava || trava.ate <= Date.now()) emailEnvios.set(escritorioId, { n: 1, ate: Date.now() + 10 * 60_000 });
+    if (!trava || trava.ate <= Date.now()) emailEnvios.set(chaveEnvio, { n: 1, ate: Date.now() + 10 * 60_000 });
     else trava.n++;
     const b = req.body || {};
     const lista = (v: any) => String(v || "").split(/[;,\n]/).map((s) => s.trim()).filter(Boolean);
@@ -379,7 +424,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
       const arquivos = ((req as any).files || []) as { originalname: string; buffer: Buffer; mimetype: string }[];
       const refs = lista(b.references);
       const info = await transporte.sendMail({
-        from: { name: "Simples Contábeis", address: c.email },
+        from: { name: contaDe(req) ? `Simples Contábeis — ${d.contas(escritorioId, (req as any).user).find((x) => x.id === contaDe(req))?.nome || ""}`.replace(/ — $/, "") : "Simples Contábeis", address: c.email },
         to: para, cc, bcc: cco,
         subject: String(b.assunto || "").trim() || "(sem assunto)",
         text: texto, html: html || undefined,
