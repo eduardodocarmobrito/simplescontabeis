@@ -27985,6 +27985,91 @@ app.put("/api/financeiro/mov-corte", blockCliente, requirePermissao("financeiro"
   sqlite.prepare(`UPDATE escritorios SET fin_mov_corte = ? WHERE id = ?`).run(bruto || null, (req as any).user.escritorioId);
   res.json({ ok: true, desde: bruto || null });
 });
+// BAIXA MANUAL EM LOTE (Movimentação Financeira): os títulos marcados na grade são baixados de uma vez, com a data da
+// baixa e a conta de cada empresa. A pagar exige a conta (mesma regra do "Marcar pago"); a receber aceita sem conta.
+// Vale tudo ou nada: se algum título não puder ser baixado, nenhum é. Título de A Pagar com pagamento do Asaas em
+// andamento não é baixado por aqui (sairia duas vezes); se o pagamento ainda é só rascunho, o rascunho sai da lista.
+app.post("/api/financeiro/baixar-titulos", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const user = (req as any).user;
+  const data = String(req.body?.data || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data) || Number.isNaN(Date.parse(data + "T12:00:00Z"))) return res.status(400).json({ error: "Informe a data da baixa." });
+  if (data > honHojeSp()) return res.status(400).json({ error: "A data da baixa não pode ser futura." });
+  const pedidos: { tipo: string; id: number }[] = [];
+  const vistos = new Set<string>();
+  for (const i of Array.isArray(req.body?.itens) ? req.body.itens : []) {
+    const tipo = String(i?.tipo || ""), id = Number(i?.id);
+    if (!["receber", "pagar", "honorario"].includes(tipo) || !Number.isInteger(id) || id <= 0 || vistos.has(tipo + id)) continue;
+    vistos.add(tipo + id);
+    pedidos.push({ tipo, id });
+  }
+  if (!pedidos.length) return res.status(400).json({ error: "Selecione ao menos um título." });
+  if (pedidos.length > 500) return res.status(400).json({ error: "Baixe no máximo 500 títulos por vez." });
+  const contas = req.body?.contas && typeof req.body.contas === "object" ? req.body.contas : {};
+  const contaOk = new Map<string, boolean>();
+  const contaDaEmpresa = (empresaId: number): number | null => {
+    const c = Number(contas[String(empresaId)]);
+    if (!Number.isInteger(c) || c <= 0) return null;
+    const chave = `${empresaId}:${c}`;
+    if (!contaOk.has(chave)) contaOk.set(chave, !!sqlite.prepare(`SELECT 1 FROM financeiro_contas WHERE id = ? AND empresa_id = ?`).get(c, empresaId));
+    return contaOk.get(chave) ? c : -1;
+  };
+  const erros: string[] = [];
+  const baixas: { tipo: string; row: any; contaId: number | null }[] = [];
+  for (const p of pedidos) {
+    if (p.tipo === "honorario") {
+      const l = sqlite.prepare(`SELECT * FROM honorarios_lancamentos WHERE id = ?`).get(p.id) as any;
+      if (!l || !podeAcessarEmpresa(user, l.empresa_id)) { erros.push(`Honorário nº ${p.id}: não encontrado.`); continue; }
+      if (!["pendente", "atrasado"].includes(l.status)) { erros.push(`Honorário nº ${p.id}: já está baixado ou cancelado.`); continue; }
+      baixas.push({ tipo: p.tipo, row: l, contaId: null });
+      continue;
+    }
+    const tabela = p.tipo === "receber" ? "financeiro_receber" : "financeiro_pagar";
+    const rotulo = `Título ${p.tipo === "receber" ? "a receber" : "a pagar"} nº ${p.id}`;
+    const t = sqlite.prepare(`SELECT * FROM ${tabela} WHERE id = ?`).get(p.id) as any;
+    if (!t || !podeAcessarEmpresa(user, t.empresa_id)) { erros.push(`${rotulo}: não encontrado.`); continue; }
+    if (!["pendente", "atrasado"].includes(t.status)) { erros.push(`${rotulo}: já está baixado, cancelado ou renegociado.`); continue; }
+    const contaId = contaDaEmpresa(t.empresa_id);
+    if (contaId === -1) { erros.push(`${rotulo}: a conta escolhida não é desta empresa.`); continue; }
+    if (p.tipo === "pagar") {
+      if (!contaId) { erros.push(`${rotulo}: informe a conta de onde saiu o pagamento.`); continue; }
+      const emAndamento = sqlite.prepare(`SELECT status FROM asaas_pagamentos WHERE pagar_id = ? AND status NOT IN ('rascunho','pago','falhou','cancelado') LIMIT 1`).get(t.id) as any;
+      if (emAndamento) { erros.push(`${rotulo}: está com pagamento em andamento no Asaas (Financeiro › Pagamentos). Aguarde concluir ou cancele por lá.`); continue; }
+    }
+    baixas.push({ tipo: p.tipo, row: t, contaId });
+  }
+  if (erros.length) return res.status(400).json({ error: `Nada foi baixado. ${erros.slice(0, 5).join(" ")}${erros.length > 5 ? ` (e mais ${erros.length - 5})` : ""}` });
+  let n = 0;
+  const honorariosBaixados: any[] = [];
+  sqlite.exec("BEGIN");
+  try {
+    for (const b of baixas) {
+      if (b.tipo === "receber") n += Number(sqlite.prepare(`UPDATE financeiro_receber SET status = 'pago', data_recebimento = ?, conta_id = COALESCE(?, conta_id) WHERE id = ? AND status IN ('pendente','atrasado')`).run(data, b.contaId, b.row.id).changes);
+      else if (b.tipo === "pagar") {
+        const ok = Number(sqlite.prepare(`UPDATE financeiro_pagar SET status = 'pago', data_pagamento = ?, conta_id = ? WHERE id = ? AND status IN ('pendente','atrasado')`).run(data, b.contaId, b.row.id).changes);
+        // Pagamento do Asaas que ainda era rascunho deste título: sai da lista (o título já foi pago por fora).
+        if (ok) sqlite.prepare(`DELETE FROM asaas_pagamentos WHERE pagar_id = ? AND status = 'rascunho'`).run(b.row.id);
+        n += ok;
+      } else {
+        const ok = Number(sqlite.prepare(`UPDATE honorarios_lancamentos SET status = 'pago', data_pagamento = ?, forma_pagamento = COALESCE(forma_pagamento, 'Baixa manual') WHERE id = ? AND status IN ('pendente','atrasado')`).run(data, b.row.id).changes);
+        if (ok) honorariosBaixados.push(b.row);
+        n += ok;
+      }
+    }
+    sqlite.exec("COMMIT");
+  } catch (e: any) {
+    sqlite.exec("ROLLBACK");
+    console.error("[financeiro] baixa em lote:", e?.message || e);
+    return res.status(500).json({ error: "Não consegui baixar os títulos. Nada foi alterado." });
+  }
+  // Honorário baixado à mão: solta a conversa que o robô de cobrança segurava e, se havia boleto em aberto no Asaas,
+  // registra lá o recebimento por fora (mesmo efeito de marcar como pago na tela de Honorários).
+  for (const antes of honorariosBaixados) {
+    if (!honorariosLancamentosEmAberto(antes.empresa_id).some((h) => h.status === "atrasado")) void honorariosRoboLiberarEmpresa(antes.empresa_id).catch((e: any) => console.error("[honorarios-robo] falha ao liberar após a baixa:", e.message));
+    if (!HON_ASAAS_PAGOS.includes(antes.asaas_status)) honAsaasAoEditar("lancamento", antes, user.escritorioId);
+  }
+  console.log(`[financeiro] baixa manual em lote por ${user.nome || user.email || user.id}: ${n} título(s), data ${data}`);
+  res.json({ ok: true, baixados: n });
+});
 app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const ids = (empresasVisiveis((req as any).user) || []).map(Number).filter((n) => Number.isInteger(n));
   if (!ids.length) return res.json({ receber: [], pagar: [] });

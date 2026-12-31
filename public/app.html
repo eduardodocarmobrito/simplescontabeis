@@ -2964,6 +2964,7 @@ const GUIAS = {
     { t:'Veja os títulos', d:'A lista mostra honorários por cliente com vencimento e situação.' },
     { t:'Gere cobranças', d:'Emita boleto/Pix pelo Asaas, individual ou em lote.' },
     { t:'Registre pagamentos', d:'Baixas chegam automaticamente pelo Asaas; ajuste manualmente se preciso.' },
+    { t:'Baixa manual de um ou vários títulos', d:'Na Movimentação Financeira, clique no título (Ctrl+clique marca vários): aparece o somatório e o botão Baixar. Informe a data da baixa e a conta de cada empresa (a pagar exige a conta).' },
     { t:'Pagamentos a fornecedores', d:'Pagamentos feitos por outro usuário passam pela aprovação no WhatsApp.' },
   ], dicas:['Título de nota cancelada sai do Financeiro automaticamente.'] },
   certificados: { resumo:'Cofre dos certificados digitais das empresas: entrega controlada aos computadores dos colaboradores, rastro de todo uso e assinatura de PDFs.', passos:[
@@ -18453,6 +18454,9 @@ async function renderFinMovTodos(){
         /* Linha clicada fica marcada (como no Sankhya) para acompanhar os dados na horizontal. */
         .movGrade tbody tr:nth-child(n).movSel td, .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#bfe9d6; color:#0c2b20;}
         body.theme-glass .movGrade tbody tr:nth-child(n).movSel td, body.theme-glass .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#1f6b54; color:#fff;}
+        /* Tema escuro: na linha marcada o valor (verde/vermelho) clareia para continuar legível sobre o fundo verde. */
+        body.theme-glass .movGrade tbody tr.movSel td[style*="#059669"]{color:#a5f7d3 !important;}
+        body.theme-glass .movGrade tbody tr.movSel td[style*="--debit"]{color:#ffc4c4 !important;}
         .movGrade tbody tr{cursor:default; user-select:none;}
         .movGrade th, .movGrade td{border:1px solid var(--rule); padding:3px 8px; height:24px; line-height:17px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
         .movGrade thead th{user-select:none; text-transform:none; letter-spacing:0; font-family:inherit; font-size:12.5px; font-weight:600; height:28px;}
@@ -18508,7 +18512,7 @@ async function renderFinMovTodos(){
     const sel = itens.filter(i=>movLinhaSel.has(movChave(i)));
     if(!sel.length){ el.style.display = 'none'; el.innerHTML = ''; return; }
     const v = i=>{ const ab = Math.max(0,(i.valor||0)-finBaixado(i)); return ab>0.004 ? ab : (i.valor||0); };
-    const rc = sel.filter(i=>i._tipo==='receber'), pg = sel.filter(i=>i._tipo==='pagar');
+    const rc = sel.filter(i=>i._tipo==='receber'), pg = sel.filter(i=>i._tipo==='pagar'), abertos = sel.filter(i=>finFalta(i));
     const tR = rc.reduce((t,i)=>t+v(i),0), tP = pg.reduce((t,i)=>t+v(i),0), liq = tR - tP, nb = 'style="white-space:nowrap;"';
     el.style.display = '';
     el.innerHTML = `<b>${sel.length} título(s) selecionado(s)</b> &nbsp;·&nbsp; `
@@ -18516,8 +18520,50 @@ async function renderFinMovTodos(){
       + (rc.length && pg.length ? ' &nbsp;−&nbsp; ' : '')
       + (pg.length ? `<span ${nb}>a pagar (${pg.length}): <b style="color:var(--debit);">${fmtMoney(tP)}</b></span>` : '')
       + (rc.length && pg.length ? ` &nbsp;=&nbsp; <span ${nb}>saldo: <b style="${liq<0?'color:var(--debit);':''}">${fmtMoney(liq)}</b></span>` : '')
-      + ` &nbsp; <a href="#" id="movSelLimpar" style="font-size:12px;">limpar seleção</a>`;
+      + ` &nbsp; <a href="#" id="movSelLimpar" style="font-size:12px;">limpar seleção</a>`
+      + (abertos.length && can('financeiro','editar') ? ` &nbsp; <button class="btn small primary" id="movSelBaixar" style="margin-left:6px;" title="Baixa manual dos títulos selecionados que ainda estão em aberto">Baixar (${abertos.length})</button>` : '');
     document.getElementById('movSelLimpar').addEventListener('click', e=>{ e.preventDefault(); movLinhaSel.clear(); document.querySelectorAll('#movTbody tr.movSel').forEach(x=>x.classList.remove('movSel')); movSomaPintar(); });
+    const bBx = document.getElementById('movSelBaixar'); if(bBx) bBx.addEventListener('click', ()=>movBaixarModal(abertos, sel.length-abertos.length));
+  }
+  // Baixa manual dos títulos marcados (um ou vários): data da baixa e conta de cada empresa. A pagar exige a conta.
+  async function movBaixarModal(lista, jaBaixados){
+    const porEmp = new Map();
+    lista.filter(i=>!i._hon).forEach(i=>{ const g = porEmp.get(i.empresaId) || { id:i.empresaId, nome:i.empresaNome||'', pagar:0 }; if(i._tipo==='pagar') g.pagar++; porEmp.set(i.empresaId, g); });
+    const grupos = [...porEmp.values()];
+    try{ await Promise.all(grupos.map(async g=>{ g.contas = (await finContasCache('/financeiro/empresas/'+g.id)).filter(c=>c.ativo!==0 && c.ativo!==false); })); }
+    catch(e){ toast(e.message,'err'); return; }
+    const ab = i=>Math.max(0,(i.valor||0)-finBaixado(i));
+    const rc = lista.filter(i=>i._tipo==='receber'), pg = lista.filter(i=>i._tipo==='pagar');
+    const d = iso => iso ? String(iso).slice(0,10).split('-').reverse().join('/') : '—';
+    openModal(`
+      <h3>Baixar ${lista.length} título(s)</h3>
+      <p class="hint" style="margin:-4px 0 12px;">Baixa manual: cada título passa a <b>Baixado</b> pelo saldo em aberto, na data informada.${rc.length?` A receber (${rc.length}): <b style="white-space:nowrap; color:#059669;">${fmtMoney(rc.reduce((t,i)=>t+ab(i),0))}</b>.`:''}${pg.length?` A pagar (${pg.length}): <b style="white-space:nowrap; color:var(--debit);">${fmtMoney(pg.reduce((t,i)=>t+ab(i),0))}</b>.`:''}${jaBaixados?` ${jaBaixados} selecionado(s) já baixado(s) ficam de fora.`:''}</p>
+      <div class="field" style="width:190px;">${dateFieldHtml('mbxData','Data da baixa', finHojeIso())}</div>
+      ${grupos.map(g=>`<div class="field"><label>Conta — ${esc(g.nome)} ${matrizFilialHtmlPorId(g.id)}${g.pagar?' <span style="color:var(--debit)">*</span>':' (opcional)'}</label>
+        <select data-mbxconta="${g.id}"><option value="">${g.pagar?'— Escolha a conta —':'— Não informar —'}</option>${g.contas.map(c=>`<option value="${c.id}" ${g.contas.length===1&&g.pagar?'selected':''}>${esc(c.nome)}</option>`).join('')}</select></div>`).join('')}
+      <div style="max-height:260px; overflow:auto; border:1px solid var(--rule); border-radius:8px; margin-bottom:4px;">
+        <table style="width:100%; font-size:12.5px;"><thead><tr><th></th><th style="text-align:left;">Nº</th><th style="text-align:left;">Cliente / Fornecedor</th><th style="text-align:left;">Vencimento</th><th style="text-align:right;">Saldo</th></tr></thead><tbody>
+        ${lista.map(i=>{ const r = i._tipo==='receber'; return `<tr><td><span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${r?'#059669':'#d64545'};"></span></td><td>${i._hon?'H':''}${i.id}</td><td>${esc(r?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="text-align:right; white-space:nowrap; color:${r?'#059669':'var(--debit)'};">${fmtMoney(ab(i))}</td></tr>`; }).join('')}
+        </tbody></table></div>
+      <div class="modal-actions"><button class="btn" id="mbxCancel">Cancelar</button><button class="btn primary" id="mbxOk">Baixar ${lista.length} título(s)</button></div>`, '640px');
+    setupDatePicker('mbxData','mbxData_text');
+    document.getElementById('mbxCancel').addEventListener('click', closeModal);
+    const bOk = document.getElementById('mbxOk');
+    bOk.addEventListener('click', async ()=>{
+      const data = document.getElementById('mbxData').value;
+      if(!data){ toast('Informe a data da baixa.','err'); document.getElementById('mbxData_text').focus(); return; }
+      if(data > finHojeIso()){ toast('A data da baixa não pode ser futura.','err'); document.getElementById('mbxData_text').focus(); return; }
+      const contas = {};
+      for(const g of grupos){ const s = document.querySelector(`[data-mbxconta="${g.id}"]`);
+        if(g.pagar && !s.value){ toast('Escolha a conta de onde saiu o pagamento — '+g.nome+'.','err'); s.style.borderColor = 'var(--debit)'; s.focus(); return; }
+        if(s.value) contas[g.id] = Number(s.value); }
+      bOk.disabled = true; bOk.textContent = 'Baixando…';
+      try{
+        const r = await api('/financeiro/baixar-titulos', { method:'POST', body:{ data, contas, itens: lista.map(i=>({ tipo: i._hon ? 'honorario' : i._tipo, id: i.id })) } });
+        closeModal(); toast(`${r.baixados} título(s) baixado(s).`,'ok');
+        movLinhaSel.clear(); carregar();
+      }catch(e){ toast(e.message,'err'); bOk.disabled = false; bOk.textContent = `Baixar ${lista.length} título(s)`; }
+    });
   }
   function pintar(){
     pintarChips();
