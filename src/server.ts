@@ -26493,6 +26493,7 @@ function financeiroRenegociarTitulo(
   const titulo = sqlite.prepare(`SELECT * FROM ${tabela} WHERE id = ? AND empresa_id = ?`).get(tituloId, empresaId) as any;
   if (!titulo) return { ok: false, erro: "Título não encontrado." };
   if (titulo.status !== "pendente" && titulo.status !== "atrasado") return { ok: false, erro: "Só é possível renegociar um título pendente/atrasado." };
+  if (tabela === "financeiro_pagar") { const andamento = asaasPgTituloEmAndamento(tituloId); if (andamento) return { ok: false, erro: andamento }; }
   if (!Array.isArray(parcelas) || !parcelas.length) return { ok: false, erro: "Informe ao menos uma parcela do novo acordo." };
   for (const p of parcelas) {
     if (!(Number(p.valor) > 0) || !p.vencimento) return { ok: false, erro: "Cada parcela precisa de valor e vencimento." };
@@ -26512,6 +26513,7 @@ function financeiroRenegociarTitulo(
     const info = insert.run(empresaId, desc, terceiro, Number(p.valor), String(p.vencimento), tituloId, userId);
     novosIds.push(Number(info.lastInsertRowid));
   });
+  if (tabela === "financeiro_pagar") asaasPgTitulosAoMudar(empresaId);
   return { ok: true, novosIds };
 }
 function financeiroRenegociacoesListar(empresaId: number): any[] {
@@ -26620,6 +26622,7 @@ function financeiroAdiantamentoUsar(
   const titulo = sqlite.prepare(`SELECT * FROM ${tabela} WHERE id = ? AND empresa_id = ?`).get(tituloId, empresaId) as any;
   if (!titulo) return { ok: false, erro: "Título não encontrado." };
   if (titulo.status !== "pendente" && titulo.status !== "atrasado") return { ok: false, erro: "Só é possível usar adiantamento num título pendente/atrasado." };
+  if (tabela === "financeiro_pagar") { const andamento = asaasPgTituloEmAndamento(tituloId); if (andamento) return { ok: false, erro: andamento }; }
   const adiant = sqlite.prepare(`SELECT * FROM financeiro_adiantamentos WHERE id = ? AND empresa_id = ?`).get(adiantamentoId, empresaId) as any;
   if (!adiant) return { ok: false, erro: "Adiantamento não encontrado." };
   const tipoEsperado = tabela === "financeiro_pagar" ? "fornecedor" : "cliente";
@@ -26642,6 +26645,7 @@ function financeiroAdiantamentoUsar(
   sqlite
     .prepare(`INSERT INTO financeiro_adiantamento_usos (adiantamento_id, vinculo_tabela, vinculo_id, valor_usado) VALUES (?, ?, ?, ?)`)
     .run(adiant.id, tabela, tituloId, aplicar);
+  if (tabela === "financeiro_pagar") asaasPgTitulosAoMudar(empresaId);
   return { ok: true, aplicado: aplicar, quitado };
 }
 // Excluir um título que foi baixado usando adiantamento(s) devolve o valor pro saldo disponível de
@@ -27730,6 +27734,7 @@ app.post("/api/financeiro/minha-empresa/pagar", requireCliente, requireModuloAti
   const info = sqlite
     .prepare(`INSERT INTO financeiro_pagar (empresa_id, descricao, fornecedor, valor, vencimento, observacao, conta_id, tipo_documento_id, criado_por, natureza_id, forma_pagamento_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(user.empresaId, String(descricao).trim(), fornecedor || null, Number(valor), String(vencimento), observacao || null, contaId ? Number(contaId) : null, td.id, user.id, naturezaId, formaPagamentoId);
+  asaasPgTitulosAoMudar(user.empresaId); // já vencido ou vence hoje: sobe para Pagamentos (Asaas)
   res.json({ id: Number(info.lastInsertRowid) });
 });
 app.put("/api/financeiro/minha-empresa/pagar/:id", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
@@ -27748,6 +27753,11 @@ app.put("/api/financeiro/minha-empresa/pagar/:id", requireCliente, requireModulo
   // — mesma proteção que o recebível gerado por NFS-e já tinha, só vencimento/status/conta/observação
   // editáveis, pra não desalinhar do valor real da nota.
   const travadoPelaNfe = existente.origem === "nfe" || existente.origem === "ofx";
+  // Pagamento deste título em andamento no Asaas (Financeiro › Pagamentos): situação e valor não mudam por fora.
+  if (statusValido !== existente.status || (!travadoPelaNfe && valor != null && Math.abs(Number(valor) - Number(existente.valor)) >= 0.005)) {
+    const andamento = asaasPgTituloEmAndamento(existente.id);
+    if (andamento) return res.status(409).json({ error: andamento });
+  }
   // Tipo de documento: obrigatório em lançamento manual (pedido do usuário). Nos gerados por nota/
   // extrato o tipo vem do documento, então mantém o que estiver (geralmente null).
   let tipoDocFinal = existente.tipo_documento_id;
@@ -27782,6 +27792,9 @@ app.put("/api/financeiro/minha-empresa/pagar/:id", requireCliente, requireModulo
       formaPagamentoFinal,
       existente.id
     );
+  // Vencimento mudou: o título volta a poder subir para Pagamentos (Asaas) no novo dia, mesmo se tinha sido tirado de lá.
+  if (vencimento && String(vencimento) !== String(existente.vencimento)) sqlite.prepare(`UPDATE financeiro_pagar SET asaas_ignorar = 0 WHERE id = ?`).run(existente.id);
+  asaasPgTitulosAoMudar(existente.empresa_id);
   res.json({ ok: true });
 });
 app.delete("/api/financeiro/minha-empresa/pagar/:id", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
@@ -27789,9 +27802,12 @@ app.delete("/api/financeiro/minha-empresa/pagar/:id", requireCliente, requireMod
   const existente = sqlite.prepare(`SELECT origem FROM financeiro_pagar WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), user.empresaId) as any;
   if (!existente) return res.status(404).json({ error: "Lançamento não encontrado." });
   if (existente.origem === "nfe") return res.status(409).json({ error: "Este título veio de uma nota integrada — desmarque a integração na nota (Notas de Entradas/Saídas) em vez de excluir aqui." });
+  const andamento = asaasPgTituloEmAndamento(Number(req.params.id));
+  if (andamento) return res.status(409).json({ error: andamento });
   financeiroReverterUsoAdiantamento("financeiro_pagar", Number(req.params.id));
   financeiroSoltarVinculoOfx("financeiro_pagar", Number(req.params.id));
   sqlite.prepare(`DELETE FROM financeiro_pagar WHERE id = ?`).run(Number(req.params.id));
+  asaasPgTitulosAoMudar(user.empresaId);
   res.json({ ok: true });
 });
 app.get("/api/financeiro/minha-empresa/receber", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
@@ -28151,6 +28167,7 @@ app.post("/api/financeiro/empresas/:empresaId/pagar", blockCliente, requirePermi
   const info = sqlite
     .prepare(`INSERT INTO financeiro_pagar (empresa_id, descricao, fornecedor, valor, vencimento, observacao, conta_id, tipo_documento_id, criado_por, natureza_id, forma_pagamento_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(empresaId, String(descricao).trim(), fornecedor || null, Number(valor), String(vencimento), observacao || null, contaId ? Number(contaId) : null, td.id, user.id, naturezaId, formaPagamentoId);
+  asaasPgTitulosAoMudar(empresaId); // já vencido ou vence hoje: sobe para Pagamentos (Asaas)
   res.json({ id: Number(info.lastInsertRowid) });
 });
 app.put("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
@@ -28165,6 +28182,11 @@ app.put("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requirePe
   if (statusValido === "pago" && !contaFinal) return res.status(400).json({ error: "Informe a conta de onde saiu o pagamento para marcar como pago." });
   if (contaFinal && !sqlite.prepare(`SELECT 1 FROM financeiro_contas WHERE id = ? AND empresa_id = ?`).get(contaFinal, empresaId)) return res.status(400).json({ error: "Conta de pagamento inválida." });
   const travadoPelaNfe = existente.origem === "nfe" || existente.origem === "ofx";
+  // Pagamento deste título em andamento no Asaas (Financeiro › Pagamentos): situação e valor não mudam por fora.
+  if (statusValido !== existente.status || (!travadoPelaNfe && valor != null && Math.abs(Number(valor) - Number(existente.valor)) >= 0.005)) {
+    const andamento = asaasPgTituloEmAndamento(existente.id);
+    if (andamento) return res.status(409).json({ error: andamento });
+  }
   let tipoDocFinal = existente.tipo_documento_id;
   if (existente.origem === "manual") {
     const td = validarTipoDocManual(empresaId, { tipoDocumentoId: req.body?.tipoDocumentoId !== undefined ? req.body.tipoDocumentoId : existente.tipo_documento_id });
@@ -28192,6 +28214,9 @@ app.put("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requirePe
       formaPagamentoFinal,
       existente.id
     );
+  // Vencimento mudou: o título volta a poder subir para Pagamentos (Asaas) no novo dia, mesmo se tinha sido tirado de lá.
+  if (vencimento && String(vencimento) !== String(existente.vencimento)) sqlite.prepare(`UPDATE financeiro_pagar SET asaas_ignorar = 0 WHERE id = ?`).run(existente.id);
+  asaasPgTitulosAoMudar(existente.empresa_id);
   res.json({ ok: true });
 });
 app.delete("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
@@ -28200,9 +28225,12 @@ app.delete("/api/financeiro/empresas/:empresaId/pagar/:id", blockCliente, requir
   const existente = sqlite.prepare(`SELECT origem FROM financeiro_pagar WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), empresaId) as any;
   if (!existente) return res.status(404).json({ error: "Lançamento não encontrado." });
   if (existente.origem === "nfe") return res.status(409).json({ error: "Este título veio de uma nota integrada — desmarque a integração na nota (Busca de XML) em vez de excluir aqui." });
+  const andamento = asaasPgTituloEmAndamento(Number(req.params.id));
+  if (andamento) return res.status(409).json({ error: andamento });
   financeiroReverterUsoAdiantamento("financeiro_pagar", Number(req.params.id));
   financeiroSoltarVinculoOfx("financeiro_pagar", Number(req.params.id));
   sqlite.prepare(`DELETE FROM financeiro_pagar WHERE id = ?`).run(Number(req.params.id));
+  asaasPgTitulosAoMudar(empresaId);
   res.json({ ok: true });
 });
 app.get("/api/financeiro/empresas/:empresaId/receber", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
@@ -30591,6 +30619,13 @@ for (const ddl of [
   `ALTER TABLE asaas_favorecidos ADD COLUMN ultima_competencia TEXT`,
   // Data em que o pagamento sai, agendado no Asaas (escolha "agendar para o vencimento" na hora de mandar pagar).
   `ALTER TABLE asaas_pagamentos ADD COLUMN agendar_para TEXT`,
+  // origem_titulo = 1: o pagamento nasceu de um título que JÁ existia em A Pagar (lançado na Movimentação). O título é
+  // de quem lançou: o módulo de pagamentos não o apaga nem reescreve; só dá a baixa quando o dinheiro sai.
+  // forma 'pendente' (pix_tipo 'PENDENTE', chave vazia) = ainda falta informar chave Pix, conta ou código.
+  `ALTER TABLE asaas_pagamentos ADD COLUMN origem_titulo INTEGER NOT NULL DEFAULT 0`,
+  // asaas_ignorar = 1: o usuário tirou o título da lista de Pagamentos (Asaas); não volta sozinho.
+  `ALTER TABLE financeiro_pagar ADD COLUMN asaas_ignorar INTEGER NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_asaas_pagamentos_pagar ON asaas_pagamentos(pagar_id)`,
 ]) { try { sqlite.exec(ddl); } catch { /* já existe */ } }
 // Data de hoje no horário de Brasília (o servidor roda em UTC: à noite já seria "amanhã").
 const asaasPgHoje = (): string => new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
@@ -30624,6 +30659,14 @@ function asaasPgTituloSincronizar(pgId: number): number | null {
   const v = honAsaasContaVinculada(pg.escritorio_id);
   if (!v) return null; // sem conta do Financeiro ligada ao Asaas não dá pra saber em qual empresa lançar
   const empresaId = v.conta.empresa_id;
+  // Pagamento que nasceu de um título lançado em A Pagar: o título é de quem lançou — não é reescrito por aqui.
+  if (pg.origem_titulo === 1 && pg.pagar_id) {
+    const doTitulo = sqlite.prepare(`SELECT id FROM financeiro_pagar WHERE id = ? AND empresa_id = ?`).get(pg.pagar_id, empresaId) as any;
+    if (doTitulo) return doTitulo.id;
+    // O título sumiu com o pagamento já em andamento: segue como provisão do próprio pagamento (regra de sempre).
+    sqlite.prepare(`UPDATE asaas_pagamentos SET origem_titulo = 0, pagar_id = NULL WHERE id = ?`).run(pgId);
+    pg.pagar_id = null;
+  }
   const naturezaId = naturezaCriar(empresaId, { nome: HON_ASAAS_NATUREZA_PAGAMENTO[pg.tipo] || "Outros" }).id || null;
   const descricao = pg.descricao || `Pagamento — ${pg.nome}`;
   const vencimento = pg.vencimento || asaasPgHoje();
@@ -30639,11 +30682,15 @@ function asaasPgTituloSincronizar(pgId: number): number | null {
 }
 // Baixa do título quando o Pix sai: pago, na conta do Asaas, na data em que o Asaas efetivou.
 function asaasPgBaixar(pgId: number, data: string | null): number | null {
+  // Pago: a forma de pagamento usada fica salva como a do favorecido (o próximo título dele já vem preenchido).
+  try { asaasPgLembrarFavorecido(pgId); } catch (e: any) { console.error(`[asaas-pagamentos] guardar a forma de pagamento (pagamento ${pgId}): ${e?.message || e}`); }
   const pagarId = asaasPgTituloSincronizar(pgId);
   if (!pagarId) return null;
-  const pg = sqlite.prepare(`SELECT escritorio_id FROM asaas_pagamentos WHERE id = ?`).get(pgId) as any;
+  const pg = sqlite.prepare(`SELECT escritorio_id, valor, nome, origem_titulo FROM asaas_pagamentos WHERE id = ?`).get(pgId) as any;
   const v = honAsaasContaVinculada(pg.escritorio_id);
-  sqlite.prepare(`UPDATE financeiro_pagar SET status = 'pago', data_pagamento = ?, conta_id = ?, valor_pago = valor WHERE id = ? AND status <> 'pago'`).run(data || asaasPgHoje(), v ? v.conta.id : null, pagarId);
+  const dataBaixa = data || asaasPgHoje(), contaId = v ? v.conta.id : null;
+  if (pg.origem_titulo === 1) asaasPgAjustarTituloPago(pagarId, pg, dataBaixa, contaId);
+  sqlite.prepare(`UPDATE financeiro_pagar SET status = 'pago', data_pagamento = ?, conta_id = ?, valor_pago = valor WHERE id = ? AND status <> 'pago'`).run(dataBaixa, contaId, pagarId);
   return pagarId;
 }
 // Rascunho excluído: o título da provisão sai junto (só se ainda não teve baixa nenhuma).
@@ -30673,10 +30720,15 @@ setTimeout(() => {
     // Rascunhos de antes da provisão existir ganham o título agora.
     for (const r of sqlite.prepare(`SELECT id FROM asaas_pagamentos WHERE pagar_id IS NULL AND status IN ('rascunho','aprovacao','enviado','processando','agendado','verificar')`).all() as any[]) asaasPgTituloSincronizar(r.id);
     asaasPgGerarRecorrentes();
+    // Quem já foi pago por chave Pix ou conta e ficou sem favorecido ganha o cadastro (a forma de pagamento fica salva).
+    for (const r of sqlite.prepare(`SELECT id FROM asaas_pagamentos WHERE status = 'pago' AND favorecido_id IS NULL AND forma IN ('pix_chave','conta')`).all() as any[]) asaasPgLembrarFavorecido(r.id);
+    asaasPgTitulosConferir();
   } catch (e: any) { console.error(`[asaas-pagamentos] recorrência: ${e?.message || e}`); }
 }, 2 * 60_000);
-setInterval(() => { try { asaasPgGerarRecorrentes(); } catch (e: any) { console.error(`[asaas-pagamentos] recorrência: ${e?.message || e}`); } }, 60 * 60_000);
+setInterval(() => { try { asaasPgGerarRecorrentes(); asaasPgTitulosConferir(); } catch (e: any) { console.error(`[asaas-pagamentos] recorrência: ${e?.message || e}`); } }, 60 * 60_000);
 const ASAAS_PG_TIPOS = ["funcionario", "fornecedor", "socio"];
+// Formas que saem pelo Asaas. Qualquer outra (ex.: 'pendente' = falta informar) NUNCA é enviada.
+const ASAAS_PG_FORMAS_ENVIO = ["pix_chave", "conta", "pix_qr", "boleto", "recarga"];
 const ASAAS_PIX_TIPOS = ["CPF", "CNPJ", "EMAIL", "PHONE", "EVP"];
 // Código de pagamento colado: "000201…" é Pix copia e cola; 44 a 48 dígitos é linha digitável/código de barras.
 function asaasCodigoDetectar(codigo: string): { forma: "pix_qr" | "boleto"; codigo: string } | null {
@@ -30750,8 +30802,10 @@ function asaasPgAplicar(id: number, t: asaas.TransferenciaAsaas, ref2?: string |
   if (status === "pago") asaasPgBaixar(id, t.efetivadaEm);
   // Transferência que não vai mais acontecer: a provisão sai de A Pagar (um novo pagamento cria outra).
   if (status === "falhou" || status === "cancelado") {
-    const l = sqlite.prepare(`SELECT pagar_id FROM asaas_pagamentos WHERE id = ?`).get(id) as any;
-    if (l?.pagar_id) { asaasPgTituloRemover(l.pagar_id); sqlite.prepare(`UPDATE asaas_pagamentos SET pagar_id = NULL WHERE id = ?`).run(id); }
+    const l = sqlite.prepare(`SELECT pagar_id, origem_titulo FROM asaas_pagamentos WHERE id = ?`).get(id) as any;
+    // Título lançado em A Pagar (origem_titulo) continua lá, em aberto: só solta o vínculo, e ele volta para a lista
+    // como um novo "A enviar" (nada é reenviado sozinho).
+    if (l?.pagar_id) { if (l.origem_titulo !== 1) asaasPgTituloRemover(l.pagar_id); sqlite.prepare(`UPDATE asaas_pagamentos SET pagar_id = NULL WHERE id = ?`).run(id); }
   }
 }
 // Consulta no Asaas conforme a forma: transferência (chave/conta), Pix de QR Code, pagamento de conta ou recarga.
@@ -30773,6 +30827,8 @@ setInterval(() => {
 app.get("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("financeiro", "visualizar"), async (req, res) => {
   const user = (req as any).user;
   const cfg = honAsaasCfg(user.escritorioId);
+  // Títulos de A Pagar que venceram sobem para cá; o que foi baixado/cancelado por fora sai (nunca lança).
+  asaasPgTitulosConferir(user.escritorioId);
   let saldo: number | null = null;
   if (cfg.api_key_cifrada) { try { saldo = await asaas.consultarSaldo(honAsaasCred(user.escritorioId)); } catch { /* segue sem saldo */ } }
   const aprov = asaasPgAprovEstado(user.escritorioId);
@@ -30797,7 +30853,11 @@ app.get("/api/financeiro/asaas-pagamentos", blockCliente, requirePermissao("fina
     })(),
     protecao: { preparada: !!cfg.saque_token, ultima: sqlite.prepare(`SELECT em, decisao, valor, motivo FROM asaas_saque_validacoes WHERE escritorio_id = ? ORDER BY id DESC LIMIT 1`).get(user.escritorioId) || null },
     favorecidos: sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1 ORDER BY tipo, nome COLLATE NOCASE`).all(user.escritorioId),
-    pagamentos: sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE escritorio_id = ? ORDER BY CASE status WHEN 'aprovacao' THEN 0 WHEN 'rascunho' THEN 1 ELSE 2 END, id DESC LIMIT 500`).all(user.escritorioId),
+    // titulo_*: só nos pagamentos que vieram de um título lançado em A Pagar (origem_titulo = 1).
+    pagamentos: sqlite.prepare(`SELECT p.*, t.origem AS titulo_origem, ROUND(t.valor - COALESCE(t.valor_pago, 0), 2) AS titulo_saldo, (t.fornecedor IS NOT NULL AND TRIM(t.fornecedor) <> '') AS titulo_tem_fornecedor
+      FROM asaas_pagamentos p LEFT JOIN financeiro_pagar t ON t.id = p.pagar_id AND p.origem_titulo = 1
+      WHERE p.escritorio_id = ? ORDER BY CASE p.status WHEN 'aprovacao' THEN 0 WHEN 'rascunho' THEN 1 ELSE 2 END, p.id DESC LIMIT 500`).all(user.escritorioId),
+    titulosRetirados: asaasPgTitulosRetirados(user.escritorioId),
   });
 });
 function asaasFavorecidoLer(b: any): { dados?: any; error?: string } {
@@ -30844,6 +30904,253 @@ function asaasPgCriarRascunho(escritorioId: number, f: any, valor: number, descr
     .run(escritorioId, f.id ?? null, f.tipo, f.nome, f.pix_tipo, f.pix_chave, valor, descricao, competencia, por, vencimento || asaasPgHoje(), f.forma || (f.pix_tipo === "CONTA" ? "conta" : "pix_chave"), f.dados_json || (f.pix_tipo === "CONTA" ? f.conta_json : null) || null).lastInsertRowid);
   asaasPgTituloSincronizar(id);
   return id;
+}
+// ---- Títulos de A Pagar → Pagamentos (Asaas) (pedido 2026-12-31) ----
+// Todo título em aberto de A Pagar da empresa do escritório (a da conta ligada ao Asaas) sobe sozinho para a lista de
+// pagamentos NO DIA DO VENCIMENTO (ou já vencido), como "A enviar". Se o fornecedor já tem forma de pagamento salva
+// (favorecido), vem preenchido e só falta conferir; senão vem com a forma 'pendente' ("falta a forma de pagamento") até
+// alguém informar a chave Pix, a conta ou o código do boleto. NADA sai sozinho: o envio continua passando pela seleção,
+// pela conferência do total e pela confirmação (ou pela aprovação por WhatsApp). Cuidados:
+//  - o título é de quem lançou (origem_titulo = 1): o pagamento não o apaga nem reescreve; só dá a baixa quando sai;
+//  - a conferência é por ESTADO (ao abrir a lista, antes de enviar, a cada mudança do título e de hora em hora): título
+//    baixado, cancelado, renegociado ou excluído por fora tira o rascunho da lista — nunca paga duas vezes;
+//  - o que o usuário tirou da lista (asaas_ignorar) não volta sozinho;
+//  - título de antes desta rotina (ou de antes do "considerar a partir de" da Movimentação) não sobe.
+const ASAAS_PG_TITULOS_DESDE = "2026-12-31";
+const asaasPgDig = (v: any): string => String(v ?? "").replace(/\D/g, "");
+// Nome comparável: sem acento, pontuação nem espaço, em maiúsculas ("Cemig Distribuição S.A." = "CEMIG DISTRIBUICAO SA").
+const asaasPgNorm = (v: any): string => String(v ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+// Empresa do escritório dona da conta do Financeiro ligada ao Asaas (só leitura). null = Asaas não conectado ou sem conta ligada.
+function asaasPgEmpresaAsaas(escritorioId: number): number | null {
+  const r = sqlite.prepare(`SELECT c.empresa_id FROM honorarios_asaas_config g JOIN financeiro_contas c ON c.id = g.conta_financeiro_id JOIN empresas e ON e.id = c.empresa_id
+    WHERE g.escritorio_id = ? AND g.api_key_cifrada IS NOT NULL AND g.api_key_cifrada <> '' AND e.escritorio_id = g.escritorio_id`).get(escritorioId) as any;
+  return r ? Number(r.empresa_id) : null;
+}
+// CPF/CNPJ pelos quais um favorecido é reconhecido: o do cadastro, a chave Pix (quando é CPF/CNPJ) e o titular da conta.
+function asaasPgFavorecidoDocs(f: any): string[] {
+  const docs = new Set<string>();
+  const add = (v: any) => { const d = asaasPgDig(v); if (d.length === 11 || d.length === 14) docs.add(d); };
+  add(f.cpf_cnpj);
+  if (f.pix_tipo === "CPF" || f.pix_tipo === "CNPJ") add(f.pix_chave);
+  if (f.pix_tipo === "CONTA") { try { add(JSON.parse(f.conta_json || "{}").cpfCnpj); } catch { /* conta ilegível */ } }
+  return [...docs];
+}
+type AsaasPgCtx = { escritorioId: number; empresaId: number; favs?: any[]; cads?: any[]; hist?: any[] };
+// Favorecidos ativos do escritório (lidos uma vez por conferência). Conta bancária sem os dados não serve para pagar.
+function asaasPgCtxFavs(ctx: AsaasPgCtx): any[] {
+  if (!ctx.favs) ctx.favs = (sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1`).all(ctx.escritorioId) as any[]).filter((f) => f.pix_tipo !== "CONTA" || !!f.conta_json);
+  return ctx.favs;
+}
+// Forma de pagamento já salva para o fornecedor de um título. Nesta ordem: pelo CPF/CNPJ (o do cadastro de
+// fornecedores da empresa, achado pelo nome), pelo nome igual e, por último, pelo favorecido usado da última vez que
+// esse mesmo nome foi pago. Mais de um candidato = não escolhe sozinho (fica para a pessoa informar).
+function asaasPgFavorecidoDoTitulo(ctx: AsaasPgCtx, fornecedor: string | null): any | null {
+  const nome = asaasPgNorm(fornecedor);
+  if (!nome) return null;
+  const ativos = asaasPgCtxFavs(ctx);
+  if (!ativos.length) return null;
+  const mesmoNome = (lista: any[]) => lista.filter((f) => asaasPgNorm(f.nome) === nome);
+  if (!ctx.cads) ctx.cads = sqlite.prepare(`SELECT nome, documento FROM financeiro_cadastros WHERE empresa_id = ? AND ativo = 1 AND documento IS NOT NULL AND documento <> ''`).all(ctx.empresaId) as any[];
+  const docs = new Set<string>();
+  for (const c of ctx.cads) {
+    if (asaasPgNorm(c.nome) !== nome) continue;
+    const d = asaasPgDig(c.documento);
+    if (d.length === 11 || d.length === 14) docs.add(d);
+  }
+  if (docs.size === 1) {
+    const doc = [...docs][0];
+    const porDoc = ativos.filter((f) => asaasPgFavorecidoDocs(f).includes(doc));
+    if (porDoc.length === 1) return porDoc[0];
+    if (porDoc.length > 1) { const n = mesmoNome(porDoc); return n.length === 1 ? n[0] : null; }
+  }
+  const porNome = mesmoNome(ativos);
+  if (porNome.length === 1) return porNome[0];
+  if (porNome.length > 1) return null;
+  if (!ctx.hist) ctx.hist = sqlite.prepare(`SELECT nome, favorecido_id FROM asaas_pagamentos WHERE escritorio_id = ? AND favorecido_id IS NOT NULL AND forma IN ('pix_chave','conta')
+    AND status NOT IN ('falhou','cancelado','verificar') ORDER BY id DESC LIMIT 3000`).all(ctx.escritorioId) as any[];
+  const ultimo = ctx.hist.find((h) => asaasPgNorm(h.nome) === nome);
+  return ultimo ? ativos.find((f) => f.id === ultimo.favorecido_id) || null : null;
+}
+// Tipo do favorecido pelo que o título diz: natureza de salário → funcionário, de retirada → sócio; o resto é fornecedor.
+function asaasPgTipoDoTitulo(naturezaId: number | null): string {
+  if (!naturezaId) return "fornecedor";
+  const alvo = asaasPgNorm((sqlite.prepare(`SELECT nome FROM financeiro_naturezas WHERE id = ?`).get(naturezaId) as any)?.nome);
+  for (const tipo of ASAAS_PG_TIPOS) if (alvo && asaasPgNorm(HON_ASAAS_NATUREZA_PAGAMENTO[tipo]) === alvo) return tipo;
+  return "fornecedor";
+}
+function asaasPgTitulosDesde(escritorioId: number): string {
+  const corte = String((sqlite.prepare(`SELECT fin_mov_corte FROM escritorios WHERE id = ?`).get(escritorioId) as any)?.fin_mov_corte || "");
+  return /^\d{4}-\d{2}-\d{2}$/.test(corte) && corte > ASAAS_PG_TITULOS_DESDE ? corte : ASAAS_PG_TITULOS_DESDE;
+}
+function asaasPgTitulosConferirEscritorio(escritorioId: number): { criados: number; removidos: number; preenchidos: number } {
+  const r = { criados: 0, removidos: 0, preenchidos: 0 };
+  const empresaId = asaasPgEmpresaAsaas(escritorioId);
+  if (!empresaId) return r;
+  const hoje = asaasPgHoje();
+  const ctx: AsaasPgCtx = { escritorioId, empresaId };
+  const remover = (id: number) => { r.removidos += Number(sqlite.prepare(`DELETE FROM asaas_pagamentos WHERE id = ? AND status = 'rascunho'`).run(id).changes); };
+  const aplicarFavorecido = sqlite.prepare(`UPDATE asaas_pagamentos SET favorecido_id = ?, tipo = ?, pix_tipo = ?, pix_chave = ?, forma = ?, dados_json = ? WHERE id = ? AND status = 'rascunho'`);
+  // 1) Rascunhos já ligados a um título: o que mudou em A Pagar vale aqui.
+  const ligados = sqlite.prepare(`SELECT p.id, p.origem_titulo, p.forma, p.dados_json, p.valor, p.descricao, p.vencimento, p.nome, p.favorecido_id, p.pix_tipo, p.pix_chave,
+      t.id AS t_id, t.empresa_id AS t_empresa, t.status AS t_status, t.valor AS t_valor, COALESCE(t.valor_pago, 0) AS t_pago, t.vencimento AS t_venc, t.descricao AS t_desc, t.fornecedor AS t_forn,
+      COALESCE(t.asaas_ignorar, 0) AS t_ignorar
+    FROM asaas_pagamentos p LEFT JOIN financeiro_pagar t ON t.id = p.pagar_id
+    WHERE p.escritorio_id = ? AND p.status = 'rascunho' AND p.pagar_id IS NOT NULL`).all(escritorioId) as any[];
+  for (const p of ligados) {
+    const aberto = p.t_id != null && (p.t_status === "pendente" || p.t_status === "atrasado");
+    const saldo = aberto ? Math.round((Number(p.t_valor) - Number(p.t_pago)) * 100) / 100 : 0;
+    // Título baixado, cancelado, renegociado ou excluído por fora (vale também para a provisão de um pagamento
+    // preparado aqui): o rascunho sai da lista — o que já foi resolvido em A Pagar não é pago de novo.
+    if (!aberto || saldo <= 0) { remover(p.id); continue; }
+    if (p.origem_titulo !== 1) continue; // provisão do próprio pagamento: quem manda é o rascunho
+    const temCodigo = p.forma === "boleto" || p.forma === "pix_qr";
+    const venc = String(p.t_venc || "").slice(0, 10);
+    // Tirado da lista, de outra empresa ou com o vencimento empurrado para frente (só volta no dia). Com código de
+    // boleto/Pix já colado o rascunho fica: o código foi informado por alguém e dá para agendar.
+    if (Number(p.t_empresa) !== empresaId || Number(p.t_ignorar) === 1 || (venc > hoje && !temCodigo)) { remover(p.id); continue; }
+    // Fornecedor do título trocado: a chave/conta era do nome antigo — o rascunho é refeito (o passo 2 recria já com
+    // a forma de pagamento do nome novo). Com código colado, só o nome acompanha.
+    const fornecedor = String(p.t_forn || "").trim();
+    if (fornecedor && asaasPgNorm(fornecedor) !== asaasPgNorm(p.nome)) {
+      if (!temCodigo) { remover(p.id); continue; }
+      sqlite.prepare(`UPDATE asaas_pagamentos SET nome = ? WHERE id = ?`).run(fornecedor.slice(0, 120), p.id);
+    }
+    // Sem forma de pagamento ainda: se o fornecedor passou a ter uma salva, já preenche.
+    if (p.forma === "pendente") {
+      const f = asaasPgFavorecidoDoTitulo(ctx, p.t_forn);
+      if (f) r.preenchidos += Number(aplicarFavorecido.run(f.id, f.tipo, f.pix_tipo, f.pix_chave, f.pix_tipo === "CONTA" ? "conta" : "pix_chave", f.pix_tipo === "CONTA" ? f.conta_json : null, p.id).changes);
+    } else if (p.favorecido_id && !temCodigo) {
+      // Preenchido pelo favorecido: acompanha a chave/conta que estiver salva nele agora.
+      const f = asaasPgCtxFavs(ctx).find((x) => x.id === p.favorecido_id);
+      const dados = f && f.pix_tipo === "CONTA" ? f.conta_json : null;
+      if (f && (f.pix_tipo !== p.pix_tipo || f.pix_chave !== p.pix_chave || (dados || null) !== (p.dados_json || null)))
+        aplicarFavorecido.run(f.id, f.tipo, f.pix_tipo, f.pix_chave, f.pix_tipo === "CONTA" ? "conta" : "pix_chave", dados, p.id);
+    }
+    let fixo = false;
+    if (temCodigo) { try { fixo = !JSON.parse(p.dados_json || "{}").podeAlterarValor; } catch { fixo = true; } }
+    const valor = fixo ? Number(p.valor) : saldo;
+    const descricao = String(p.t_desc || "").trim() || null;
+    if (Math.abs(valor - Number(p.valor)) >= 0.005 || (p.descricao || null) !== descricao || String(p.vencimento || "") !== venc)
+      sqlite.prepare(`UPDATE asaas_pagamentos SET valor = ?, descricao = ?, vencimento = ? WHERE id = ?`).run(valor, descricao, venc || p.vencimento, p.id);
+  }
+  // 2) Títulos em aberto que venceram (hoje ou antes) e ainda não têm pagamento nenhum ligado: sobem como "A enviar".
+  const novos = sqlite.prepare(`SELECT t.id, t.descricao, t.fornecedor, t.valor, COALESCE(t.valor_pago, 0) AS pago, t.vencimento, t.natureza_id FROM financeiro_pagar t
+    WHERE t.empresa_id = ? AND t.status IN ('pendente','atrasado') AND COALESCE(t.asaas_ignorar, 0) = 0
+      AND date(t.vencimento) IS NOT NULL AND date(t.vencimento) <= date(?) AND date(t.vencimento) >= date(?)
+      AND t.valor - COALESCE(t.valor_pago, 0) > 0.004
+      AND NOT EXISTS (SELECT 1 FROM asaas_pagamentos p WHERE p.pagar_id = t.id)
+    ORDER BY date(t.vencimento), t.id LIMIT 300`).all(empresaId, hoje, asaasPgTitulosDesde(escritorioId)) as any[];
+  const inserir = sqlite.prepare(`INSERT INTO asaas_pagamentos (escritorio_id, favorecido_id, tipo, nome, pix_tipo, pix_chave, valor, descricao, criado_por, vencimento, forma, dados_json, pagar_id, origem_titulo)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Título de A Pagar', ?, ?, ?, ?, 1)`);
+  for (const t of novos) {
+    const f = asaasPgFavorecidoDoTitulo(ctx, t.fornecedor);
+    const nome = (String(t.fornecedor || "").trim() || "Fornecedor a informar").slice(0, 120);
+    const saldo = Math.round((Number(t.valor) - Number(t.pago)) * 100) / 100;
+    const descricao = String(t.descricao || "").trim() || null, venc = String(t.vencimento || "").slice(0, 10);
+    if (f) inserir.run(escritorioId, f.id, f.tipo, nome, f.pix_tipo, f.pix_chave, saldo, descricao, venc, f.pix_tipo === "CONTA" ? "conta" : "pix_chave", f.pix_tipo === "CONTA" ? f.conta_json : null, t.id);
+    else inserir.run(escritorioId, null, asaasPgTipoDoTitulo(t.natureza_id), nome, "PENDENTE", "", saldo, descricao, venc, "pendente", null, t.id);
+    r.criados++;
+  }
+  if (r.criados) console.log(`[asaas-pagamentos] ${r.criados} título(s) de A Pagar vencido(s) subiram para "A enviar" (escritório ${escritorioId})`);
+  return r;
+}
+// Nunca lança: a conferência roda dentro de telas e rotinas que não podem cair por causa dela.
+function asaasPgTitulosConferir(escritorioId?: number): { criados: number; removidos: number; preenchidos: number } {
+  const r = { criados: 0, removidos: 0, preenchidos: 0 };
+  let ids: number[] = [];
+  try { ids = escritorioId ? [escritorioId] : (sqlite.prepare(`SELECT escritorio_id FROM honorarios_asaas_config WHERE conta_financeiro_id IS NOT NULL`).all() as any[]).map((x) => Number(x.escritorio_id)); } catch { /* sem configuração */ }
+  for (const id of ids) {
+    try { const x = asaasPgTitulosConferirEscritorio(id); r.criados += x.criados; r.removidos += x.removidos; r.preenchidos += x.preenchidos; }
+    catch (e: any) { console.error(`[asaas-pagamentos] conferência dos títulos de A Pagar (escritório ${id}): ${e?.message || e}`); }
+  }
+  return r;
+}
+// Título de A Pagar criado, alterado, baixado ou excluído: se é da empresa da conta Asaas, a lista de pagamentos acompanha na hora.
+function asaasPgTitulosAoMudar(empresaId: number): void {
+  try {
+    const e = sqlite.prepare(`SELECT escritorio_id FROM empresas WHERE id = ?`).get(empresaId) as any;
+    if (e && asaasPgEmpresaAsaas(e.escritorio_id) === Number(empresaId)) asaasPgTitulosConferirEscritorio(e.escritorio_id);
+  } catch (e: any) { console.error(`[asaas-pagamentos] conferência dos títulos de A Pagar: ${e?.message || e}`); }
+}
+// Títulos vencidos que o usuário tirou da lista de pagamentos (para o aviso "trazer de volta").
+function asaasPgTitulosRetirados(escritorioId: number): number {
+  try {
+    const empresaId = asaasPgEmpresaAsaas(escritorioId);
+    if (!empresaId) return 0;
+    return Number((sqlite.prepare(`SELECT COUNT(*) n FROM financeiro_pagar t WHERE t.empresa_id = ? AND t.asaas_ignorar = 1 AND t.status IN ('pendente','atrasado')
+      AND date(t.vencimento) <= date(?) AND date(t.vencimento) >= date(?) AND t.valor - COALESCE(t.valor_pago, 0) > 0.004`).get(empresaId, asaasPgHoje(), asaasPgTitulosDesde(escritorioId)) as any).n) || 0;
+  } catch { return 0; }
+}
+// Pagamento deste título em andamento no Asaas (pedido de aprovação, enviado, agendado, no banco ou a conferir):
+// devolve o motivo para NÃO deixar baixar, cancelar, renegociar, excluir nem mudar o valor por fora.
+function asaasPgTituloEmAndamento(pagarId: number): string | null {
+  const p = sqlite.prepare(`SELECT status FROM asaas_pagamentos WHERE pagar_id = ? AND status NOT IN ('rascunho','pago','falhou','cancelado') LIMIT 1`).get(pagarId) as any;
+  if (!p) return null;
+  if (p.status === "aprovacao") return "Este título está num pedido de aprovação de pagamento pelo Asaas (Financeiro › Pagamentos). Aguarde a resposta ou cancele o pedido por lá.";
+  if (p.status === "verificar") return "O pagamento deste título pelo Asaas ficou sem resposta (Financeiro › Pagamentos › Conferir no Asaas). Resolva por lá antes de mexer no título.";
+  return "Este título está com pagamento em andamento no Asaas (Financeiro › Pagamentos). Aguarde concluir ou cancele por lá.";
+}
+// Última conferência antes de mandar um pagamento ao Asaas. Devolve o motivo para NÃO enviar.
+function asaasPgImpedimentoEnvio(l: any): string | null {
+  if (!ASAAS_PG_FORMAS_ENVIO.includes(l.forma)) return "Falta informar a forma de pagamento (chave Pix, conta ou código do boleto). Nada foi enviado.";
+  if (!l.pagar_id) return null;
+  const t = sqlite.prepare(`SELECT status FROM financeiro_pagar WHERE id = ?`).get(l.pagar_id) as any;
+  if (!t) return l.origem_titulo === 1 ? "O título deste pagamento não existe mais em A Pagar. Nada foi enviado." : null;
+  if (t.status === "pendente" || t.status === "atrasado") return null;
+  return `O título deste pagamento já está ${t.status === "pago" ? "baixado" : t.status} em A Pagar. Nada foi enviado.`;
+}
+// Título lançado em A Pagar e pago por aqui com valor diferente do saldo (boleto com juros/multa ou com desconto):
+// o lançado à mão passa a valer o que saiu; o de nota fiscal mantém o valor da nota e a diferença vira um lançamento
+// próprio, já baixado na conta do Asaas, na mesma data — assim o saldo da conta fecha com o extrato.
+function asaasPgAjustarTituloPago(pagarId: number, pg: any, data: string, contaId: number | null): void {
+  const t = sqlite.prepare(`SELECT * FROM financeiro_pagar WHERE id = ?`).get(pagarId) as any;
+  if (!t || t.status === "pago") return;
+  const jaPago = Number(t.valor_pago) || 0;
+  const diferenca = Math.round((Number(pg.valor) - (Number(t.valor) - jaPago)) * 100) / 100;
+  if (Math.abs(diferenca) < 0.01) return;
+  if (t.origem !== "nfe") { sqlite.prepare(`UPDATE financeiro_pagar SET valor = ? WHERE id = ?`).run(Math.round((jaPago + Number(pg.valor)) * 100) / 100, pagarId); return; }
+  const dia = String(data).slice(0, 10), rotulo = t.descricao || `Pagamento — ${pg.nome}`;
+  if (diferenca > 0)
+    sqlite.prepare(`INSERT INTO financeiro_pagar (empresa_id, descricao, fornecedor, valor, vencimento, status, data_pagamento, conta_id, origem, natureza_id) VALUES (?, ?, ?, ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+      .run(t.empresa_id, `Juros e multa — ${rotulo}`, t.fornecedor || pg.nome, diferenca, dia, dia, contaId, naturezaCriar(t.empresa_id, { nome: "Juros e Multas Pagos" }).id || null);
+  else
+    sqlite.prepare(`INSERT INTO financeiro_receber (empresa_id, descricao, cliente_nome, valor, vencimento, status, data_recebimento, conta_id, origem, natureza_id) VALUES (?, ?, ?, ?, ?, 'pago', ?, ?, 'ofx', ?)`)
+      .run(t.empresa_id, `Desconto obtido — ${rotulo}`, t.fornecedor || pg.nome, -diferenca, dia, dia, contaId, naturezaCriar(t.empresa_id, { nome: "Descontos Obtidos" }).id || null);
+}
+// Guarda a forma de pagamento informada como a do fornecedor: atualiza o favorecido dele (o já ligado ao pagamento ou
+// o único com o mesmo nome) ou cadastra um novo. Com mais de um favorecido de mesmo nome não escolhe: só liga se algum
+// já tem exatamente essa chave.
+function asaasPgFavorecidoSalvar(escritorioId: number, d: { atualId: number | null; tipo: string; nome: string; pixTipo: string; pixChave: string; contaJson: string | null }): number | null {
+  const ativos = sqlite.prepare(`SELECT id, nome, pix_tipo, pix_chave FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1`).all(escritorioId) as any[];
+  let f = d.atualId ? ativos.find((x) => x.id === d.atualId) : undefined;
+  if (!f) {
+    const mesmos = ativos.filter((x) => asaasPgNorm(x.nome) === asaasPgNorm(d.nome));
+    if (mesmos.length > 1) return mesmos.find((x) => x.pix_tipo === d.pixTipo && x.pix_chave === d.pixChave)?.id ?? null;
+    f = mesmos[0];
+  }
+  if (f) {
+    sqlite.prepare(`UPDATE asaas_favorecidos SET pix_tipo = ?, pix_chave = ?, conta_json = ? WHERE id = ?`).run(d.pixTipo, d.pixChave, d.contaJson, f.id);
+    return f.id;
+  }
+  return Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave, conta_json) VALUES (?, ?, ?, ?, ?, ?)`).run(escritorioId, d.tipo, d.nome, d.pixTipo, d.pixChave, d.contaJson).lastInsertRowid);
+}
+// Todo fornecedor (ou funcionário/sócio) que já foi pago por chave Pix ou conta fica com a forma de pagamento salva
+// como favorecido — o próximo título dele já sobe preenchido. Pagamento avulso (chave digitada na hora, sem salvar):
+// liga ao favorecido que já tem essa chave ou cadastra um novo; se já existe favorecido com o mesmo nome e OUTRA chave,
+// não mexe (não troca a chave de ninguém sozinho). Código de boleto/Pix copia e cola não se guarda: vale uma vez só.
+function asaasPgLembrarFavorecido(pgId: number): void {
+  const pg = sqlite.prepare(`SELECT id, escritorio_id, favorecido_id, tipo, nome, pix_tipo, pix_chave, forma, dados_json FROM asaas_pagamentos WHERE id = ?`).get(pgId) as any;
+  if (!pg || pg.favorecido_id || (pg.forma !== "pix_chave" && pg.forma !== "conta") || !pg.pix_chave) return;
+  if (pg.forma === "conta" && !pg.dados_json) return;
+  const ativos = sqlite.prepare(`SELECT id, nome, pix_tipo, pix_chave FROM asaas_favorecidos WHERE escritorio_id = ? AND ativo = 1`).all(pg.escritorio_id) as any[];
+  let favId: number | null = ativos.find((f) => f.pix_tipo === pg.pix_tipo && f.pix_chave === pg.pix_chave)?.id ?? null;
+  if (!favId) {
+    if (ativos.some((f) => asaasPgNorm(f.nome) === asaasPgNorm(pg.nome))) return;
+    favId = Number(sqlite.prepare(`INSERT INTO asaas_favorecidos (escritorio_id, tipo, nome, pix_tipo, pix_chave, conta_json) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(pg.escritorio_id, ASAAS_PG_TIPOS.includes(pg.tipo) ? pg.tipo : "fornecedor", pg.nome, pg.pix_tipo, pg.pix_chave, pg.forma === "conta" ? pg.dados_json : null).lastInsertRowid);
+    console.log(`[asaas-pagamentos] forma de pagamento salva como favorecido ${favId} (pagamento ${pg.id})`);
+  }
+  sqlite.prepare(`UPDATE asaas_pagamentos SET favorecido_id = ? WHERE id = ?`).run(favId, pg.id);
 }
 // Rotas de nome fixo ANTES das de :id.
 app.post("/api/financeiro/asaas-pagamentos/folha", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
@@ -31213,6 +31520,14 @@ function asaasPgAprovacaoEncerrar(id: number, status: "recusado" | "cancelado" |
 async function asaasPgEnviarLinhas(escritorioId: number, linhas: any[], por: string, statusOrigem: "rascunho" | "aprovacao", cred: asaas.CredAsaas) {
   const resultado = { enviados: 0, recusados: 0, verificar: 0, aguardandoAutorizacao: 0, agendados: 0 };
   for (const l of linhas) {
+    // Última conferência antes de tomar o título: sem forma de pagamento não sai; título já baixado ou cancelado em
+    // A Pagar não sai (nunca paga duas vezes). Volta para "A enviar" com o motivo.
+    const impedimento = asaasPgImpedimentoEnvio(l);
+    if (impedimento) {
+      sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'rascunho', erro = ?, agendar_para = NULL WHERE id = ? AND escritorio_id = ? AND status = ?`).run(impedimento.slice(0, 300), l.id, escritorioId, statusOrigem);
+      resultado.recusados++;
+      continue;
+    }
     if (!sqlite.prepare(`UPDATE asaas_pagamentos SET status = 'enviando', enviado_por = ?, enviado_em = datetime('now'), erro = NULL WHERE id = ? AND escritorio_id = ? AND status = ?`).run(por, l.id, escritorioId, statusOrigem).changes) continue;
     try {
       const descricao = l.descricao || `Pagamento ${l.nome}`, referencia = `sc-pg-${l.id}`;
@@ -31695,8 +32010,13 @@ app.post("/api/financeiro/asaas-pagamentos/enviar", blockCliente, requirePermiss
   const ids: number[] = Array.isArray(req.body?.ids) ? [...new Set<number>(req.body.ids.map((x: any) => Number(x)).filter((x: number) => Number.isInteger(x) && x > 0))] : [];
   if (!ids.length) return res.status(400).json({ error: "Selecione ao menos um pagamento." });
   if (ids.length > 100) return res.status(400).json({ error: "Envie no máximo 100 pagamentos por vez." });
+  // Antes de qualquer coisa: o que foi baixado, cancelado ou alterado em A Pagar desde que a tela abriu vale agora
+  // (o rascunho sai da lista ou muda de valor — e aí o total não confere e nada é enviado).
+  asaasPgTitulosConferir(user.escritorioId);
   const linhas = ids.map((id) => sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).get(id, user.escritorioId) as any);
   if (linhas.some((l) => !l)) return res.status(409).json({ error: "Algum pagamento selecionado não está mais como rascunho. Recarregue a tela." });
+  const semForma = linhas.filter((l) => !ASAAS_PG_FORMAS_ENVIO.includes(l.forma));
+  if (semForma.length) return res.status(400).json({ error: `Falta informar a forma de pagamento (chave Pix, conta ou código do boleto) de ${semForma.length === 1 ? semForma[0].nome : `${semForma.length} pagamentos`}. Nada foi enviado.` });
   const total = Math.round(linhas.reduce((s, l) => s + l.valor, 0) * 100) / 100;
   // A tela manda o total que mostrou na confirmação: se alguém mudou um valor no meio, não sai nada.
   if (Math.abs(total - asaasValor(req.body?.totalConfirmado)) >= 0.005) return res.status(409).json({ error: "O total mudou desde a confirmação. Recarregue a tela e confira de novo." });
@@ -31832,18 +32152,107 @@ app.put("/api/financeiro/asaas-pagamentos/:id", blockCliente, requirePermissao("
   let valor = asaasValor(req.body?.valor);
   if (!(valor > 0)) return res.status(400).json({ error: "Informe o valor." });
   // Código de valor fixo (Pix copia e cola ou boleto): o valor é o do código, não o digitado.
-  if (l.forma === "pix_qr" || l.forma === "boleto") { let dd: any = {}; try { dd = JSON.parse(l.dados_json || "{}"); } catch { /* segue */ } if (!dd.podeAlterarValor) valor = l.valor; }
+  let valorFixo = false;
+  if (l.forma === "pix_qr" || l.forma === "boleto") { let dd: any = {}; try { dd = JSON.parse(l.dados_json || "{}"); } catch { /* segue */ } if (!dd.podeAlterarValor) { valor = l.valor; valorFixo = true; } }
   const venc = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.vencimento || "")) ? String(req.body.vencimento) : l.vencimento;
-  sqlite.prepare(`UPDATE asaas_pagamentos SET valor = ?, descricao = ?, vencimento = ?, erro = NULL WHERE id = ?`).run(valor, String(req.body?.descricao || "").trim() || null, venc, id);
+  const descricao = String(req.body?.descricao || "").trim() || null;
+  // Pagamento que veio de um título lançado em A Pagar: é o MESMO título — o que muda aqui muda lá, e a conferência
+  // devolve para cá o que ficou valendo. Título de nota fiscal mantém valor e descrição da nota: só o vencimento muda.
+  if (l.origem_titulo === 1) {
+    const t = l.pagar_id ? (sqlite.prepare(`SELECT * FROM financeiro_pagar WHERE id = ?`).get(l.pagar_id) as any) : null;
+    if (!t || (t.status !== "pendente" && t.status !== "atrasado")) { asaasPgTitulosConferir(user.escritorioId); return res.status(409).json({ error: "O título deste pagamento não está mais em aberto em A Pagar. Recarregue a tela." }); }
+    const jaPago = Number(t.valor_pago) || 0, saldo = Math.round((Number(t.valor) - jaPago) * 100) / 100;
+    if (t.origem === "nfe" || t.origem === "ofx") {
+      if (!valorFixo && Math.abs(valor - saldo) >= 0.005) return res.status(400).json({ error: "O valor deste título vem da nota fiscal e não pode ser alterado por aqui." });
+      sqlite.prepare(`UPDATE financeiro_pagar SET vencimento = ? WHERE id = ?`).run(venc, t.id);
+    } else sqlite.prepare(`UPDATE financeiro_pagar SET descricao = ?, valor = ?, vencimento = ? WHERE id = ?`).run(descricao || t.descricao, valorFixo ? t.valor : Math.round((jaPago + valor) * 100) / 100, venc, t.id);
+    sqlite.prepare(`UPDATE asaas_pagamentos SET erro = NULL WHERE id = ?`).run(id);
+    asaasPgTitulosConferir(user.escritorioId);
+    const ficou = !!sqlite.prepare(`SELECT 1 FROM asaas_pagamentos WHERE id = ?`).get(id);
+    return res.json({ ok: true, aviso: ficou ? null : `O vencimento ficou para ${String(venc || "").split("-").reverse().join("/")}: o título sai desta lista e volta sozinho nesse dia.` });
+  }
+  sqlite.prepare(`UPDATE asaas_pagamentos SET valor = ?, descricao = ?, vencimento = ?, erro = NULL WHERE id = ?`).run(valor, descricao, venc, id);
   asaasPgTituloSincronizar(id);
   res.json({ ok: true });
 });
+// Informa (ou troca) a forma de pagamento de um título que subiu de A Pagar: chave Pix, agência e conta, um favorecido
+// já cadastrado ou um código (Pix copia e cola / boleto). Chave e conta ficam salvas como a forma de pagamento do
+// fornecedor (favorecido): nos próximos títulos dele o pagamento já vem preenchido, só para conferir. Não envia nada.
+app.put("/api/financeiro/asaas-pagamentos/:id/forma", blockCliente, requirePermissao("financeiro", "editar"), async (req, res) => {
+  const user = (req as any).user, id = Number(req.params.id), b = req.body || {};
+  const l = sqlite.prepare(`SELECT * FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ?`).get(id, user.escritorioId) as any;
+  if (!l) return res.status(404).json({ error: "Pagamento não encontrado." });
+  if (l.status !== "rascunho") return res.status(409).json({ error: "Só dá pra alterar pagamento que ainda é rascunho." });
+  if (l.origem_titulo !== 1) return res.status(409).json({ error: "Aqui só se informa a forma de pagamento de título que veio de A Pagar." });
+  const t = l.pagar_id ? (sqlite.prepare(`SELECT * FROM financeiro_pagar WHERE id = ?`).get(l.pagar_id) as any) : null;
+  if (!t || (t.status !== "pendente" && t.status !== "atrasado")) { asaasPgTitulosConferir(user.escritorioId); return res.status(409).json({ error: "O título deste pagamento não está mais em aberto em A Pagar. Recarregue a tela." }); }
+  const fornecedor = String(t.fornecedor || "").trim();
+  const nome = (fornecedor || String(b.nome || "").trim()).slice(0, 120);
+  if (!nome) return res.status(400).json({ error: "Informe o nome de quem vai receber." });
+  const tipo = ASAAS_PG_TIPOS.includes(b.tipo) ? String(b.tipo) : l.tipo;
+  const saldo = Math.round((Number(t.valor) - (Number(t.valor_pago) || 0)) * 100) / 100;
+  let novo: { favorecidoId: number | null; tipo: string; pixTipo: string; pixChave: string; forma: string; dadosJson: string | null; valor: number };
+  let aviso: string | null = null;
+  if (String(b.codigo || "").trim()) {
+    let lido: Awaited<ReturnType<typeof asaasCodigoLer>>;
+    try { lido = await asaasCodigoLer(user.escritorioId, String(b.codigo)); } catch (e: any) { return res.status(400).json({ error: String(e?.message || e) }); }
+    if (!lido.podePagar) return res.status(400).json({ error: `Este código não pode ser pago${lido.motivo ? ": " + lido.motivo : "."}` });
+    // Mesmo código já preparado ou em andamento em outro pagamento: não deixa pagar duas vezes.
+    const dup = (sqlite.prepare(`SELECT id, dados_json FROM asaas_pagamentos WHERE escritorio_id = ? AND forma = ? AND id <> ? AND status IN ('rascunho','aprovacao','enviando','enviado','agendado','processando','verificar')`).all(user.escritorioId, lido.forma, id) as any[])
+      .find((p) => { try { const d = JSON.parse(p.dados_json || "{}"); return (d.codigo || d.linha) === lido.codigo; } catch { return false; } });
+    if (dup) return res.status(409).json({ error: "Este código já está na lista de pagamentos. Confira antes de usar de novo." });
+    // Código sem valor fixo paga o saldo do título; com valor fixo, vale o do código (o título é ajustado na baixa).
+    const valor = lido.podeAlterarValor ? saldo : lido.valor;
+    if (!(valor > 0)) return res.status(400).json({ error: "O código não traz valor e o título está sem saldo a pagar." });
+    const dados = lido.forma === "pix_qr" ? { codigo: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor, vencimento: lido.vencimento } : { linha: lido.codigo, cpfCnpj: lido.cpfCnpj, banco: lido.banco, podeAlterarValor: lido.podeAlterarValor, taxa: lido.taxa, vencimento: lido.vencimento };
+    novo = { favorecidoId: null, tipo, pixTipo: lido.forma === "pix_qr" ? "QR" : "BOLETO", pixChave: lido.forma === "pix_qr" ? `${lido.codigo.slice(0, 28)}…` : lido.codigo, forma: lido.forma, dadosJson: JSON.stringify(dados), valor };
+    if (Math.abs(valor - saldo) >= 0.005) aviso = `O código é de ${asaasPgBRL(valor)} e o título em A Pagar está com ${asaasPgBRL(saldo)}. O pagamento sai pelo valor do código${t.origem === "nfe" ? "; a diferença entra como juros e multa (ou desconto) na baixa." : " e o título passa a valer esse valor na baixa."}`;
+  } else if (b.favorecidoId) {
+    const f = sqlite.prepare(`SELECT * FROM asaas_favorecidos WHERE id = ? AND escritorio_id = ? AND ativo = 1`).get(Number(b.favorecidoId), user.escritorioId) as any;
+    if (!f || (f.pix_tipo === "CONTA" && !f.conta_json)) return res.status(400).json({ error: "Escolha o favorecido." });
+    novo = { favorecidoId: f.id, tipo: f.tipo, pixTipo: f.pix_tipo, pixChave: f.pix_chave, forma: f.pix_tipo === "CONTA" ? "conta" : "pix_chave", dadosJson: f.pix_tipo === "CONTA" ? f.conta_json : null, valor: saldo };
+  } else {
+    let pixTipo: string, pixChave: string, contaJson: string | null = null;
+    if (String(b.pixTipo) === "CONTA") {
+      const c = asaasContaLer(b.conta, nome);
+      if (!c.conta) return res.status(400).json({ error: c.error });
+      pixTipo = "CONTA"; pixChave = asaasContaTexto(c.conta); contaJson = JSON.stringify(c.conta);
+    } else {
+      const pix = asaasPixNormalizar(String(b.pixTipo || ""), String(b.pixChave || ""));
+      if (pix.error || !pix.chave) return res.status(400).json({ error: pix.error || "Informe a chave Pix." });
+      pixTipo = String(b.pixTipo); pixChave = pix.chave;
+    }
+    // Fica salva como a forma de pagamento do fornecedor, a não ser que a pessoa desmarque (aí vale só para este título).
+    const favorecidoId = b.salvar === false ? null : asaasPgFavorecidoSalvar(user.escritorioId, { atualId: l.favorecido_id || null, tipo, nome, pixTipo, pixChave, contaJson });
+    novo = { favorecidoId, tipo, pixTipo, pixChave, forma: pixTipo === "CONTA" ? "conta" : "pix_chave", dadosJson: contaJson, valor: saldo };
+  }
+  const info = sqlite.prepare(`UPDATE asaas_pagamentos SET favorecido_id = ?, tipo = ?, nome = ?, pix_tipo = ?, pix_chave = ?, forma = ?, dados_json = ?, valor = ?, erro = NULL WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`)
+    .run(novo.favorecidoId, novo.tipo, nome, novo.pixTipo, novo.pixChave, novo.forma, novo.dadosJson, novo.valor, id, user.escritorioId);
+  if (!info.changes) return res.status(409).json({ error: "Este pagamento não está mais como rascunho. Recarregue a tela." });
+  // Título lançado sem fornecedor: o nome informado aqui passa a ser o fornecedor dele.
+  if (!fornecedor && t.origem !== "nfe" && t.origem !== "ofx") sqlite.prepare(`UPDATE financeiro_pagar SET fornecedor = ? WHERE id = ? AND (fornecedor IS NULL OR TRIM(fornecedor) = '')`).run(nome, t.id);
+  // Os outros títulos do mesmo fornecedor que estavam sem forma de pagamento já recebem a que ficou salva.
+  const conf = asaasPgTitulosConferir(user.escritorioId);
+  console.log(`[asaas-pagamentos] ${user.nome || user.email || user.id} informou a forma de pagamento (${novo.forma}) do pagamento ${id}`);
+  res.json({ ok: true, aviso, outros: conf.preenchidos });
+});
+// Títulos vencidos que alguém tirou desta lista voltam a aparecer (continuam em A Pagar o tempo todo).
+app.post("/api/financeiro/asaas-pagamentos/titulos-voltar", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
+  const user = (req as any).user;
+  const empresaId = asaasPgEmpresaAsaas(user.escritorioId);
+  if (!empresaId) return res.json({ ok: true, voltaram: 0 });
+  sqlite.prepare(`UPDATE financeiro_pagar SET asaas_ignorar = 0 WHERE empresa_id = ? AND asaas_ignorar = 1 AND status IN ('pendente','atrasado')`).run(empresaId);
+  res.json({ ok: true, voltaram: asaasPgTitulosConferir(user.escritorioId).criados });
+});
 app.delete("/api/financeiro/asaas-pagamentos/:id", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
-  const l = sqlite.prepare(`SELECT pagar_id FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).get(Number(req.params.id), (req as any).user.escritorioId) as any;
+  const l = sqlite.prepare(`SELECT pagar_id, origem_titulo FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).get(Number(req.params.id), (req as any).user.escritorioId) as any;
   const info = sqlite.prepare(`DELETE FROM asaas_pagamentos WHERE id = ? AND escritorio_id = ? AND status = 'rascunho'`).run(Number(req.params.id), (req as any).user.escritorioId);
   if (!info.changes) return res.status(409).json({ error: "Só dá pra excluir pagamento que ainda é rascunho." });
-  asaasPgTituloRemover(l?.pagar_id || null);
-  res.json({ ok: true });
+  // Título lançado em A Pagar continua lá, em aberto; só deixa de subir sozinho para esta lista (até mudarem o
+  // vencimento dele ou pedirem "trazer de volta"). Provisão criada pelo próprio pagamento sai junto, como sempre.
+  if (l?.origem_titulo === 1) { if (l.pagar_id) sqlite.prepare(`UPDATE financeiro_pagar SET asaas_ignorar = 1 WHERE id = ?`).run(l.pagar_id); }
+  else asaasPgTituloRemover(l?.pagar_id || null);
+  res.json({ ok: true, tituloMantido: l?.origem_titulo === 1 });
 });
 function honAsaasCfgPublica(cfg: any) {
   return { conectada: !!cfg.api_key_cifrada, contaNome: cfg.conta_nome || "", contaCnpj: cfg.conta_cnpj || "", contaEmail: cfg.conta_email || "", avisoPagamentoOk: !!cfg.webhook_id, avisoPagamentoErro: cfg.webhook_erro || "",
