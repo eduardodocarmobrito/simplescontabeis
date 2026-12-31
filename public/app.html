@@ -18446,10 +18446,12 @@ async function renderFinMovTodos(){
   // Abre já listando TODAS as empresas (não precisa escolher uma pra ver a movimentação).
   setupComboSelect('finMovEmpresaCombo', [{id:'todas',label:'Todas as empresas'}, ...empresas.map(e=>({id:e.id,label:e.nome}))], (id)=>{
     if(!id || id==='todas') f.empresa = 'todas'; else { f.empresa = Number(id); FIN_EMPRESA_SELECIONADA = f.empresa; }
-    carregar(); });
+    finTituloEmp(); carregar(); });
+  function finTituloEmp(){ const el=document.getElementById('finTituloEmp'); if(!el) return; const e=f.empresa==='todas'?null:empresas.find(x=>x.id===f.empresa);
+    el.innerHTML = e ? '— '+esc(e.nome)+(typeof matrizFilialHtmlPorId==='function'?' '+matrizFilialHtmlPorId(e.id):'') : '— Todas as empresas'; }
   if(f.empresa!=='todas' && !empresas.some(e=>e.id===f.empresa)) f.empresa = 'todas';
   { const combo = document.getElementById('finMovEmpresaCombo'); combo.querySelector('.combo-input').value = f.empresa==='todas' ? 'Todas as empresas' : (empresas.find(e=>e.id===f.empresa)||{}).nome||''; combo.querySelector('.combo-value').value = f.empresa; }
-  pintarChips(); carregar();
+  finTituloEmp(); pintarChips(); carregar();
 }
 // Descrição curta na última coluna: nos títulos de nota, só "NF-e nº 109839 - (parcela 1/2)" (sem
 // repetir o nome do fornecedor, que já vem na coluna própria). Lançamento manual mantém a descrição.
@@ -19780,7 +19782,7 @@ let FIN_MOV_MODO='todos'; // todos | receber | pagar | honorarios
 let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'', conta:'', empresa:'todas' };
 async function pageFinanceiro(){
   main().innerHTML = `
-    <h1>Financeiro</h1>
+    <h1>Financeiro<span id="finTituloEmp" style="font-size:.55em; font-weight:600; color:var(--muted); margin-left:12px;"></span></h1>
     <p class="subtitle">Honorários e recebimentos</p>
     <div class="tabs">
       <div class="tab" data-tab="lancamentos">Movimentação Financeira</div>
