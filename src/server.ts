@@ -27892,6 +27892,36 @@ app.get("/api/financeiro/empresas/:empresaId/relatorios/csv", blockCliente, requ
   res.setHeader("Content-Disposition", `attachment; filename="Relatorio Financeiro - ${empresaNome.replace(/[\\/:*?"<>|]/g, "_")}.csv"`);
   res.send(csv);
 });
+// Movimentação Financeira › Todos: receitas e despesas de TODAS as empresas que o usuário enxerga, numa chamada só.
+app.get("/api/financeiro/movimentacao", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
+  const ids = (empresasVisiveis((req as any).user) || []).map(Number).filter((n) => Number.isInteger(n));
+  if (!ids.length) return res.json({ receber: [], pagar: [] });
+  const lista = ids.join(",");
+  const receber = sqlite.prepare(
+    `SELECT r.id, r.empresa_id as empresaId, e.nome as empresaNome, r.descricao, r.cliente_nome as clienteNome, r.valor, r.vencimento, r.status, r.valor_pago as valorPago,
+            r.data_recebimento as dataRecebimento, r.conta_id as contaId, c.nome as contaNome, n.nome as naturezaNome, td.nome as tipoDocumentoNome,
+            COALESCE(nd.data_emissao, ne.criado_em) as dataEmissaoNota
+     FROM financeiro_receber r JOIN empresas e ON e.id = r.empresa_id
+     LEFT JOIN financeiro_contas c ON c.id = r.conta_id
+     LEFT JOIN financeiro_tipos_documento td ON td.id = r.tipo_documento_id
+     LEFT JOIN nfe_documentos nd ON nd.id = r.nfe_documento_id
+     LEFT JOIN nfse_emissoes ne ON ne.id = r.nfse_emissao_id
+     LEFT JOIN financeiro_naturezas n ON n.id = r.natureza_id
+     WHERE r.empresa_id IN (${lista})`
+  ).all();
+  const pagar = sqlite.prepare(
+    `SELECT p.id, p.empresa_id as empresaId, e.nome as empresaNome, p.descricao, p.fornecedor, p.valor, p.vencimento, p.status, p.valor_pago as valorPago,
+            p.data_pagamento as dataPagamento, p.conta_id as contaId, c.nome as contaNome, n.nome as naturezaNome, td.nome as tipoDocumentoNome,
+            nd.data_emissao as dataEmissaoNota
+     FROM financeiro_pagar p JOIN empresas e ON e.id = p.empresa_id
+     LEFT JOIN financeiro_contas c ON c.id = p.conta_id
+     LEFT JOIN financeiro_tipos_documento td ON td.id = p.tipo_documento_id
+     LEFT JOIN nfe_documentos nd ON nd.id = p.nfe_documento_id
+     LEFT JOIN financeiro_naturezas n ON n.id = p.natureza_id
+     WHERE p.empresa_id IN (${lista})`
+  ).all();
+  res.json({ receber, pagar });
+});
 app.get("/api/financeiro/empresas/:empresaId/pagar", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
   const empresaId = Number(req.params.empresaId);
   if (!podeAcessarEmpresa((req as any).user, empresaId)) return res.status(404).json({ error: "Empresa não encontrada." });

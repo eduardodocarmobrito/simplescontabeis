@@ -18350,14 +18350,15 @@ async function renderFinMovTodos(){
       <div class="field" style="min-width:320px; margin-bottom:0;"><label>Empresa</label>${comboSelectHtml('finMovEmpresaCombo','Buscar empresa…')}</div>
       ${dateFieldHtml('movDe','Vencimento de',f.dataDe)}
       ${dateFieldHtml('movAte','Até',f.dataAte)}
+      <div class="field" style="min-width:200px; margin-bottom:0;"><label>Banco / Conta</label><select id="movConta"><option value="">Todos</option></select></div>
       <div class="field" style="min-width:240px; margin-bottom:0;"><label>Buscar</label><input id="movBusca" placeholder="Cliente, fornecedor, Nº NF, valor…" value="${esc(f.busca||'')}"></div>
     </div>
     <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
       ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}<span style="width:10px;"></span>${chip('avencer')}${chip('vencidos')}
     </div>
     <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 380px);">
-      <table class="data-table"><thead><tr><th></th><th>Nº</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
-        <tbody id="movTbody"><tr><td colspan="15"><div class="empty-state">Escolha uma empresa.</div></td></tr></tbody></table>
+      <table class="data-table"><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
+        <tbody id="movTbody"><tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr></tbody></table>
     </div>
     <div class="card" id="movRodape" style="margin-top:12px; display:flex; gap:24px; flex-wrap:wrap; justify-content:space-between; padding:14px 20px;"></div>`;
   setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text');
@@ -18371,6 +18372,7 @@ async function renderFinMovTodos(){
     const vis = finFiltrarBusca(itens, f.busca).filter(i=>{
       if(i.status==='cancelado' || i.status==='renegociado') return false;
       if(i._tipo==='receber' ? !f.receitas : !f.despesas) return false;
+      if(f.conta && (f.conta==='__sem' ? !!i.contaNome : i.contaNome!==f.conta)) return false;
       const falta = finFalta(i), venc = String(i.vencimento||'').slice(0,10);
       if(falta ? !f.pendentes : !f.baixados) return false;
       if(f.prazo==='avencer' && !(falta && (!venc || venc>=hoje))) return false;
@@ -18384,26 +18386,34 @@ async function renderFinMovTodos(){
     tb.innerHTML = vis.length ? vis.map(i=>{ const rec = i._tipo==='receber', bx = finBaixado(i), saldo = (i.valor||0)-bx, falta = finFalta(i), venc = String(i.vencimento||'').slice(0,10);
       const sit = !falta ? ['Baixado','ok'] : (venc && venc<hoje) ? ['Vencido','bad'] : ['A vencer','warn'];
       return `<tr><td title="${rec?'Receita (a receber)':'Despesa (a pagar)'}"><span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${rec?'#059669':'#d64545'};"></span></td>
-        <td>${i.id}</td><td>${esc(finNumeroNf(i))}</td><td>${esc(rec?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td>${esc(i.naturezaNome||'—')}</td>
+        <td>${i.id}</td><td style="max-width:220px;">${esc(i.empresaNome||'')}</td><td>${esc(finNumeroNf(i))}</td><td>${esc(rec?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td>${esc(i.naturezaNome||'—')}</td>
         <td style="white-space:nowrap;">${d(i.dataEmissaoNota)}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="white-space:nowrap;">${d(rec?i.dataRecebimento:i.dataPagamento)}</td>
         <td style="text-align:right; white-space:nowrap; color:${rec?'#059669':'var(--debit)'};">${fmtMoney(i.valor||0)}</td><td style="text-align:right; white-space:nowrap;">${bx?fmtMoney(bx):'—'}</td><td style="text-align:right; white-space:nowrap; font-weight:600;">${saldo>0.004?fmtMoney(saldo):'—'}</td>
         <td>${esc(i.contaNome||'—')}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td><td style="max-width:320px;">${esc(i.descricao||'')}</td>
         <td><button class="btn small" data-movabrir="${i._tipo}" data-movid="${i.id}" title="Abrir em ${rec?'A Receber':'A Pagar'} para baixar, editar ou renegociar">Abrir</button></td></tr>`; }).join('')
-      : `<tr><td colspan="15"><div class="empty-state">${FIN_EMPRESA_SELECIONADA?'Nenhum título com esses filtros.':'Escolha uma empresa.'}</div></td></tr>`;
-    tb.querySelectorAll('[data-movabrir]').forEach(b=>b.addEventListener('click', ()=>{ const alvo = b.dataset.movabrir==='receber' ? FIN_RECEBER_EMPRESA_FILTRO : FIN_PAGAR_EMPRESA_FILTRO; const it = itens.find(x=>x._tipo===b.dataset.movabrir && String(x.id)===b.dataset.movid); alvo.busca = it ? (finNumeroNf(it)!=='—' ? finNumeroNf(it) : (it.clienteNome||it.fornecedor||'')) : ''; alvo.situacao=''; FIN_MOV_MODO = b.dataset.movabrir; renderFinTabs(); }));
+      : `<tr><td colspan="16"><div class="empty-state">Nenhum título com esses filtros.</div></td></tr>`;
+    tb.querySelectorAll('[data-movabrir]').forEach(b=>b.addEventListener('click', ()=>{ const alvo = b.dataset.movabrir==='receber' ? FIN_RECEBER_EMPRESA_FILTRO : FIN_PAGAR_EMPRESA_FILTRO; const it = itens.find(x=>x._tipo===b.dataset.movabrir && String(x.id)===b.dataset.movid); alvo.busca = it ? (finNumeroNf(it)!=='—' ? finNumeroNf(it) : (it.clienteNome||it.fornecedor||'')) : ''; alvo.situacao=''; if(it && it.empresaId) FIN_EMPRESA_SELECIONADA = it.empresaId; FIN_MOV_MODO = b.dataset.movabrir; renderFinTabs(); }));
     const soma = (arr,fn)=>arr.reduce((s,i)=>s+fn(i),0);
     const rec = vis.filter(i=>i._tipo==='receber'), desp = vis.filter(i=>i._tipo==='pagar');
     const tRec = soma(rec,i=>i.valor||0), tDesp = soma(desp,i=>i.valor||0), tBx = soma(vis,finBaixado), tAberto = soma(vis,i=>Math.max(0,(i.valor||0)-finBaixado(i)));
     const bloco = (l,v,cor)=>`<div><div style="font-size:11px; color:var(--ink-soft);">${l}</div><div style="font-size:17px; font-weight:700; white-space:nowrap; ${cor?'color:'+cor+';':''}">${fmtMoney(v)}</div></div>`;
     document.getElementById('movRodape').innerHTML = bloco('↘ Receita', tRec, '#059669') + bloco('↖ Despesa', tDesp, 'var(--debit)') + bloco('Saldo', tRec-tDesp, (tRec-tDesp)<0?'var(--debit)':'') + bloco('Total baixado', tBx) + bloco('Total em aberto', tAberto) + `<div><div style="font-size:11px; color:var(--ink-soft);">Títulos</div><div style="font-size:17px; font-weight:700;">${vis.length}</div></div>`;
   }
+  function pintarContas(){
+    const sel = document.getElementById('movConta'); if(!sel) return;
+    const nomes = [...new Set(itens.map(i=>i.contaNome).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'pt-BR'));
+    if(f.conta && f.conta!=='__sem' && !nomes.includes(f.conta)) f.conta = '';
+    sel.innerHTML = `<option value="">Todos</option>` + nomes.map(n=>`<option value="${esc(n)}" ${f.conta===n?'selected':''}>${esc(n)}</option>`).join('') + `<option value="__sem" ${f.conta==='__sem'?'selected':''}>Sem banco informado</option>`;
+  }
   async function carregar(){
-    if(!FIN_EMPRESA_SELECIONADA){ itens = []; pintar(); return; }
-    const base = '/financeiro/empresas/'+FIN_EMPRESA_SELECIONADA;
-    document.getElementById('movTbody').innerHTML = '<tr><td colspan="15"><div class="empty-state">Carregando…</div></td></tr>';
-    try{ const [r, p] = await Promise.all([ api(base+'/receber'), api(base+'/pagar') ]); itens = [...r.items.map(i=>({...i,_tipo:'receber'})), ...p.items.map(i=>({...i,_tipo:'pagar'}))]; }
-    catch(e){ toast(e.message,'err'); itens = []; }
-    if(document.getElementById('movTbody')) pintar();
+    document.getElementById('movTbody').innerHTML = '<tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr>';
+    try{
+      if(f.empresa==='todas'){ const r = await api('/financeiro/movimentacao'); itens = [...r.receber.map(i=>({...i,_tipo:'receber'})), ...r.pagar.map(i=>({...i,_tipo:'pagar'}))]; }
+      else { const base = '/financeiro/empresas/'+f.empresa, nome = (empresas.find(e=>e.id===f.empresa)||{}).nome||'';
+        const [r, p] = await Promise.all([ api(base+'/receber'), api(base+'/pagar') ]);
+        itens = [...r.items.map(i=>({...i,_tipo:'receber',empresaId:f.empresa,empresaNome:nome})), ...p.items.map(i=>({...i,_tipo:'pagar',empresaId:f.empresa,empresaNome:nome}))]; }
+    }catch(e){ toast(e.message,'err'); itens = []; }
+    if(document.getElementById('movTbody')){ pintarContas(); pintar(); }
   }
   box.querySelectorAll('[data-movchip]').forEach(c=>c.addEventListener('click', ()=>{ const k = c.dataset.movchip;
     if(k==='avencer'||k==='vencidos'){ f.prazo = f.prazo===k ? '' : k; if(f.prazo) f.pendentes = true; }
@@ -18412,10 +18422,13 @@ async function renderFinMovTodos(){
   document.getElementById('movDe').addEventListener('change', e=>{ f.dataDe = e.target.value; pintar(); });
   document.getElementById('movAte').addEventListener('change', e=>{ f.dataAte = e.target.value; pintar(); });
   document.getElementById('movBusca').addEventListener('input', e=>{ f.busca = e.target.value; pintar(); });
-  setupComboSelect('finMovEmpresaCombo', empresas.map(e=>({id:e.id,label:e.nome})), (id)=>{ FIN_EMPRESA_SELECIONADA = id; carregar(); });
-  if(!FIN_EMPRESA_SELECIONADA && empresas.length===1) FIN_EMPRESA_SELECIONADA = empresas[0].id;
-  const emp = empresas.find(e=>e.id===FIN_EMPRESA_SELECIONADA);
-  if(emp){ const combo = document.getElementById('finMovEmpresaCombo'); combo.querySelector('.combo-input').value = emp.nome; combo.querySelector('.combo-value').value = emp.id; } else FIN_EMPRESA_SELECIONADA = null;
+  document.getElementById('movConta').addEventListener('change', e=>{ f.conta = e.target.value; pintar(); });
+  // Abre já listando TODAS as empresas (não precisa escolher uma pra ver a movimentação).
+  setupComboSelect('finMovEmpresaCombo', [{id:'todas',label:'Todas as empresas'}, ...empresas.map(e=>({id:e.id,label:e.nome}))], (id)=>{
+    if(!id || id==='todas') f.empresa = 'todas'; else { f.empresa = Number(id); FIN_EMPRESA_SELECIONADA = f.empresa; }
+    carregar(); });
+  if(f.empresa!=='todas' && !empresas.some(e=>e.id===f.empresa)) f.empresa = 'todas';
+  { const combo = document.getElementById('finMovEmpresaCombo'); combo.querySelector('.combo-input').value = f.empresa==='todas' ? 'Todas as empresas' : (empresas.find(e=>e.id===f.empresa)||{}).nome||''; combo.querySelector('.combo-value').value = f.empresa; }
   pintarChips(); carregar();
 }
 // Descrição curta na última coluna: nos títulos de nota, só "NF-e nº 109839 - (parcela 1/2)" (sem
@@ -18466,7 +18479,7 @@ function finFiltrarBusca(items, busca){
   const bq = (busca||'').trim().toLowerCase();
   if(!bq) return items;
   // Padrão de busca do sistema: nome, descrição, nº da nota, natureza, VALOR (30 · 30,00 · 1.530,00) e DATA.
-  return items.filter(i=>buscaTxt(bq, i.clienteNome, i.fornecedor, i.descricao, finNumeroNf(i), i.tipoDocumentoNome, i.naturezaNome, i.status,
+  return items.filter(i=>buscaTxt(bq, i.empresaNome, i.clienteNome, i.fornecedor, i.descricao, finNumeroNf(i), i.tipoDocumentoNome, i.naturezaNome, i.status,
     i.vencimento ? String(i.vencimento).slice(0,10) : '', ...[i.valor, i.valorPago, i.saldo].filter(v=>v!=null).map(Number)));
 }
 async function finRenderReceber(basePath, containerId, filtro, podePostar, podeEditar){
@@ -18570,7 +18583,7 @@ async function finRenderReceber(basePath, containerId, filtro, podePostar, podeE
               <td>${esc(finDescricaoCurta(i))}</td>
             </tr>
           `;
-    }).join('') : `<tr><td colspan="15"><div class="empty-state">Nenhum lançamento${filtro.busca?' pra essa busca':''} neste período.</div></td></tr>`;
+    }).join('') : `<tr><td colspan="16"><div class="empty-state">Nenhum lançamento${filtro.busca?' pra essa busca':''} neste período.</div></td></tr>`;
     if(!podeEditar) return;
     tbody.querySelectorAll('[data-act="editar"]').forEach(b=>b.addEventListener('click', ()=>{
       finLancamentoModal(basePath, 'receber', items.find(i=>i.id===Number(b.dataset.id)), recarregar);
@@ -18756,7 +18769,7 @@ async function finRenderPagar(basePath, containerId, filtro, podePostar, podeEdi
               <td>${esc(finDescricaoCurta(i))}</td>
             </tr>
           `;
-    }).join('') : `<tr><td colspan="15"><div class="empty-state">Nenhum lançamento${filtro.busca?' pra essa busca':''} neste período.</div></td></tr>`;
+    }).join('') : `<tr><td colspan="16"><div class="empty-state">Nenhum lançamento${filtro.busca?' pra essa busca':''} neste período.</div></td></tr>`;
     if(!podeEditar) return;
     tbody.querySelectorAll('[data-act="editar"]').forEach(b=>b.addEventListener('click', ()=>{
       finLancamentoModal(basePath, 'pagar', items.find(i=>i.id===Number(b.dataset.id)), recarregar);
@@ -19744,7 +19757,7 @@ async function renderMinhaAssinatura(moduloFiltro){
 // ===================== Financeiro =====================
 let FIN_TAB='lancamentos';
 let FIN_MOV_MODO='todos'; // todos | receber | pagar | honorarios
-let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'' };
+let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'', conta:'', empresa:'todas' };
 async function pageFinanceiro(){
   main().innerHTML = `
     <h1>Financeiro</h1>
