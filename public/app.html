@@ -19818,7 +19818,6 @@ async function renderLancamentos(){
     <div class="row" style="margin-bottom:14px;">
       <div class="field" style="margin-bottom:0;"><label>Competência</label>${monthInputHtml('finComp', compDefault, 'max-width:200px;')}</div>
       ${podePostar?`<button class="btn primary" id="btnGerarLanc">Gerar lançamentos do mês</button>`:''}
-      ${podePostar?`<button class="btn" id="btnGerarBoletosAsaas" style="display:none;" title="Gera no Asaas do escritório o boleto de todo lançamento em aberto deste mês que ainda não tem boleto">🏦 Gerar boletos do mês (Asaas)</button>`:''}
     </div>
     <div id="finAsaasAviso"></div>
     <div class="kpi-grid" id="finResumo"></div>
