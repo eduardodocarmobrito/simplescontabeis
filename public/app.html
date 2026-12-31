@@ -18435,6 +18435,7 @@ async function renderFinMovTodos(){
       ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}
     </div>
     <div class="kpi-grid" id="movRodape" style="margin-bottom:14px;"></div>
+    <div id="movSelSoma" style="display:none; margin:-4px 0 12px; padding:8px 14px; border-radius:10px; border:1px solid rgba(46,204,143,.6); background:rgba(46,204,143,.14); font-size:13px;"></div>
     <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 300px); min-height:320px;">
       <style>
         /* Grade no estilo Sankhya: linhas e colunas riscadas, linha baixa, texto longo cortado com reticências (inteiro no balão). */
@@ -18448,7 +18449,7 @@ async function renderFinMovTodos(){
         /* Linha clicada fica marcada (como no Sankhya) para acompanhar os dados na horizontal. */
         .movGrade tbody tr:nth-child(n).movSel td, .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#bfe9d6; color:#0c2b20;}
         body.theme-glass .movGrade tbody tr:nth-child(n).movSel td, body.theme-glass .movGrade tbody tr:nth-child(n).movSel td:last-child{background:#1f6b54; color:#fff;}
-        .movGrade tbody tr{cursor:default;}
+        .movGrade tbody tr{cursor:default; user-select:none;}
         .movGrade th, .movGrade td{border:1px solid var(--rule); padding:3px 8px; height:24px; line-height:17px; font-size:12.5px; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
         .movGrade thead th{user-select:none; text-transform:none; letter-spacing:0; font-family:inherit; font-size:12.5px; font-weight:600; height:28px;}
         .movGrade thead th[data-movord]{cursor:pointer;}
@@ -18496,7 +18497,24 @@ async function renderFinMovTodos(){
   const ROT = { pendentes:'Pendentes', baixados:'Baixados', receitas:'Receitas', despesas:'Despesas', avencer:'A vencer', vencidos:'Vencidos' };
   const ligado = k => k==='avencer' ? f.prazo==='avencer' : k==='vencidos' ? f.prazo==='vencidos' : !!f[k];
   const pintarChips = ()=>box.querySelectorAll('[data-movchip]').forEach(c=>{ const on = ligado(c.dataset.movchip); c.textContent = (on?'✓ ':'')+ROT[c.dataset.movchip]; c.style.background = on?'rgba(46,204,143,.18)':'transparent'; c.style.border = '1px solid '+(on?'rgba(46,204,143,.6)':'var(--rule)'); c.style.color = on?'var(--ink)':'var(--ink-soft)'; c.style.fontWeight = on?'600':'400'; });
-  let itens = [], movLinhaSel = '';
+  let itens = []; const movLinhaSel = new Set();
+  // Somatório das linhas marcadas (Ctrl+clique marca várias): a receber soma, a pagar diminui.
+  const movChave = i=>`${i._tipo}${i._hon?'H':''}${i.id}`;
+  function movSomaPintar(){ const el = document.getElementById('movSelSoma'); if(!el) return;
+    const sel = itens.filter(i=>movLinhaSel.has(movChave(i)));
+    if(!sel.length){ el.style.display = 'none'; el.innerHTML = ''; return; }
+    const v = i=>{ const ab = Math.max(0,(i.valor||0)-finBaixado(i)); return ab>0.004 ? ab : (i.valor||0); };
+    const rc = sel.filter(i=>i._tipo==='receber'), pg = sel.filter(i=>i._tipo==='pagar');
+    const tR = rc.reduce((t,i)=>t+v(i),0), tP = pg.reduce((t,i)=>t+v(i),0), liq = tR - tP, nb = 'style="white-space:nowrap;"';
+    el.style.display = '';
+    el.innerHTML = `<b>${sel.length} título(s) selecionado(s)</b> &nbsp;·&nbsp; `
+      + (rc.length ? `<span ${nb}>a receber (${rc.length}): <b style="color:#059669;">${fmtMoney(tR)}</b></span>` : '')
+      + (rc.length && pg.length ? ' &nbsp;−&nbsp; ' : '')
+      + (pg.length ? `<span ${nb}>a pagar (${pg.length}): <b style="color:var(--debit);">${fmtMoney(tP)}</b></span>` : '')
+      + (rc.length && pg.length ? ` &nbsp;=&nbsp; <span ${nb}>saldo: <b style="${liq<0?'color:var(--debit);':''}">${fmtMoney(liq)}</b></span>` : '')
+      + ` &nbsp; <a href="#" id="movSelLimpar" style="font-size:12px;">limpar seleção</a>`;
+    document.getElementById('movSelLimpar').addEventListener('click', e=>{ e.preventDefault(); movLinhaSel.clear(); document.querySelectorAll('#movTbody tr.movSel').forEach(x=>x.classList.remove('movSel')); movSomaPintar(); });
+  }
   function pintar(){
     pintarChips();
     const hoje = finHojeIso();
@@ -18532,9 +18550,13 @@ async function renderFinMovTodos(){
         <td><button class="btn small" data-moveditar="${i._hon?'hon':i._tipo}" data-movid="${i.id}" title="Editar o título: valor, vencimento, situação, renegociar${i._hon?', boleto':''}">Editar</button></td></tr>`; }).join('')
       : `<tr><td colspan="16"><div class="empty-state">Nenhum título com esses filtros.</div></td></tr>`;
     // Clique na linha marca/desmarca; a marca continua depois de filtrar ou reordenar.
-    tb.querySelectorAll('tr[data-movlinha]').forEach(tr=>{ if(tr.dataset.movlinha===movLinhaSel) tr.classList.add('movSel');
+    tb.querySelectorAll('tr[data-movlinha]').forEach(tr=>{ if(movLinhaSel.has(tr.dataset.movlinha)) tr.classList.add('movSel');
       tr.addEventListener('click', ev=>{ if(ev.target.closest('button')) return; const era = tr.classList.contains('movSel');
-        tb.querySelectorAll('tr.movSel').forEach(x=>x.classList.remove('movSel')); movLinhaSel = era ? '' : tr.dataset.movlinha; if(!era) tr.classList.add('movSel'); }); });
+        const k = tr.dataset.movlinha;
+        if(ev.ctrlKey || ev.metaKey){ if(era){ movLinhaSel.delete(k); tr.classList.remove('movSel'); } else { movLinhaSel.add(k); tr.classList.add('movSel'); } }
+        else { const unica = era && movLinhaSel.size===1; movLinhaSel.clear(); tb.querySelectorAll('tr.movSel').forEach(x=>x.classList.remove('movSel')); if(!unica){ movLinhaSel.add(k); tr.classList.add('movSel'); } }
+        movSomaPintar(); }); });
+    movSomaPintar();
     tb.querySelectorAll('[data-moveditar]').forEach(b=>b.addEventListener('click', ()=>{ const k = b.dataset.moveditar;
       const it = itens.find(x=>String(x.id)===b.dataset.movid && (k==='hon' ? x._hon : (!x._hon && x._tipo===k))); if(!it) return;
       if(k==='hon') finHonorarioTituloModal(it._raw, carregar);
