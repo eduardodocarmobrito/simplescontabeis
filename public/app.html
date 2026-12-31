@@ -17860,8 +17860,8 @@ async function finOfxVincularDocumentoModal(ofxId, onDone, basePath){
     <h3>Vincular a um documento</h3>
     <p style="font-size:12px; color:var(--ink-soft); margin-top:-4px;">Associa essa movimentação a uma nota recebida, só pra referência — não muda nada no Financeiro.</p>
     <style>
-      /* Lista alta e compacta: cabem 30+ notas sem rolar (pedido do usuário). Fica no fluxo do modal (não flutua). */
-      #ofxVincDocCombo .combo-list{position:static; max-height:calc(100vh - 260px); margin-top:4px;}
+      /* Lista alta e compacta: cabem 25 notas sem rolar (pedido do usuário). Fica no fluxo do modal (não flutua). */
+      #ofxVincDocCombo .combo-list{position:static; max-height:min(565px, calc(100vh - 260px)); margin-top:4px;} /* ~25 linhas de 22,5px */
       #ofxVincDocCombo .combo-item{padding:4px 10px; font-size:12.5px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
     </style>
     <div class="field"><label>Nota</label>${comboSelectHtml('ofxVincDocCombo','Digite para buscar a nota…')}</div>
