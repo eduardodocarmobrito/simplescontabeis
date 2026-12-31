@@ -19584,6 +19584,14 @@ async function licencaRedencaoConsultarTodas(escritorioId: number): Promise<{ to
   }
   return { total: configs.length, ok, novos, erros };
 }
+// Lista de quem tem acesso ao Portal Empresa Digital cadastrado (aba Configurações › Portal Prefeitura Redenção).
+app.get("/api/licenca-redencao/configs", blockCliente, requirePermissao("empresas", "visualizar"), (req, res) => {
+  const user = (req as any).user;
+  const visiveis = empresasVisiveis(user);
+  const rows = (sqlite.prepare(`SELECT c.empresa_id empresaId, e.nome, e.cnpj, c.cnpj_login cnpjLogin, c.ativo, c.ultima_consulta_em ultimaConsultaEm, c.ultimo_erro ultimoErro FROM empresa_licenca_redencao_config c JOIN empresas e ON e.id = c.empresa_id WHERE e.escritorio_id = ? ORDER BY e.nome`).all(user.escritorioId) as any[])
+    .filter((r) => visiveis === null || visiveis.includes(r.empresaId));
+  res.json({ items: rows });
+});
 app.get("/api/empresas/:id/licenca-redencao", blockCliente, requirePermissao("empresas", "visualizar"), (req, res) => {
   const user = (req as any).user;
   const empresaId = Number(req.params.id);

@@ -29702,6 +29702,7 @@ const CFG_ABAS_TODAS = [
   { id:'envio-docs', label:'Envio de documentos' },
   { id:'atendimento', label:'Atendimento' },
   { id:'certidoes', label:'Certidões (Infosimples)' },
+  { id:'prefeitura-redencao', label:'Portal Prefeitura (Redenção)' },
   { id:'buscas', label:'Buscas', soAdmin:true },
   { id:'assinatura-plataforma', label:'Assinatura da plataforma' },
   { id:'identidade', label:'Identidade Visual', soAdmin:true },
@@ -29948,6 +29949,7 @@ async function renderCfgTab(){
     else if(CFG_TAB==='envio-docs') await renderCfgEnvioDocs(box);
     else if(CFG_TAB==='atendimento') await renderCfgAtendimento(box);
     else if(CFG_TAB==='certidoes') await renderCfgCertidoes(box);
+    else if(CFG_TAB==='prefeitura-redencao') await renderCfgPrefeituraRedencao(box);
     else if(CFG_TAB==='buscas') await renderCfgBuscas(box);
     else if(CFG_TAB==='identidade') await renderCfgIdentidade(box);
     else if(CFG_TAB==='senhas') await renderCfgSenhas(box);
@@ -30175,6 +30177,61 @@ async function renderCfgBuscas(box){
     b.disabled = true; b.textContent = '⏳ Rodando…';
     try{ await api('/rotinas/'+ch+'/executar',{ method:'POST' }); toast('Busca iniciada em segundo plano. Atualize a aba depois para ver o resultado.','ok'); }
     catch(e){ toast(e.message,'err'); b.disabled = false; b.textContent = '▶ Buscar agora'; }
+  }));
+}
+// Acesso ao Portal Empresa Digital (Prefeitura de Redenção-PA) por empresa: CNPJ + senha da PRÓPRIA empresa,
+// guardada cifrada (nunca volta pra tela). Mesma credencial da aba Licenças da empresa — aqui fica tudo num lugar só.
+async function renderCfgPrefeituraRedencao(box){
+  const podeEditar = can('empresas','editar');
+  const [{ items: configs }, { items: empresas }] = await Promise.all([ api('/licenca-redencao/configs'), api('/empresas') ]);
+  const ativas = empresas.filter(e=>e.ativo!==0 && e.ativo!==false);
+  box.innerHTML = `
+    <div class="card" style="max-width:980px;">
+      <h3 style="margin-top:0;">🏛️ Portal Empresa Digital — Prefeitura de Redenção</h3>
+      <p class="subtitle" style="margin-bottom:12px;">CNPJ e senha de acesso de cada empresa ao portal da prefeitura. O robô usa para consultar e baixar Alvará, Licença Sanitária e os boletos de renovação. A senha fica cifrada e não aparece de novo na tela.</p>
+      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end;">
+        <div class="field" style="flex:2; min-width:280px;"><label>Empresa</label>
+          <input id="prBusca" placeholder="Buscar empresa (nome ou CNPJ)…" autocomplete="off" ${podeEditar?'':'disabled'}>
+          <select id="prEmpresa" size="5" style="margin-top:6px; width:100%;" ${podeEditar?'':'disabled'}>${ativas.map(e=>`<option value="${e.id}" data-cnpj="${esc(String(e.cnpj||'').replace(/\D/g,''))}" data-busca="${esc(normalizaTxt(e.nome+' '+(e.cnpj||'')+' '+String(e.cnpj||'').replace(/\D/g,'')))}">${esc(empresaComboLabel?empresaComboLabel(e):e.nome)}</option>`).join('')}</select></div>
+        <div class="field" style="width:200px;"><label>CNPJ de acesso</label><input id="prCnpj" inputmode="numeric" autocomplete="off" ${podeEditar?'':'disabled'}></div>
+        <div class="field" style="width:200px;"><label>Senha do portal</label><input id="prSenha" type="password" autocomplete="new-password" ${podeEditar?'':'disabled'}></div>
+      </div>
+      ${podeEditar?`<div class="row" style="gap:8px;"><button class="btn primary" id="prSalvar" disabled>Salvar</button><button class="btn" id="prCancelar" disabled>Cancelar</button></div>`:''}
+      <h4 style="margin:18px 0 6px;">Empresas com acesso cadastrado (${configs.length})</h4>
+      <div id="prLista">${configs.length ? `<table class="table"><thead><tr><th>Empresa</th><th>CNPJ de acesso</th><th>Última consulta</th><th>Situação</th><th></th></tr></thead><tbody>${configs.map(c=>`<tr>
+        <td>${esc(c.nome)}</td><td>${esc(fmtCnpjCpf(c.cnpjLogin))}</td><td>${c.ultimaConsultaEm?esc(fmtDateHora(c.ultimaConsultaEm)):'—'}</td>
+        <td>${c.ultimoErro?`<span style="color:var(--debit)">${esc(c.ultimoErro)}</span>`:(c.ultimaConsultaEm?'✅ ok':'aguardando 1ª consulta')}</td>
+        <td style="white-space:nowrap;">${podeEditar?`<button class="btn small" data-pr-consultar="${c.empresaId}">Consultar agora</button> <button class="btn small danger" data-pr-remover="${c.empresaId}">Remover</button>`:''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty-state">Nenhuma empresa com acesso cadastrado ainda.</div>'}</div>
+    </div>`;
+  if(!podeEditar) return;
+  const g = id=>document.getElementById(id);
+  const fmtC = v=>{ const d=String(v||'').replace(/\D/g,'').slice(0,14); return d.replace(/^(\d{2})(\d)/,'$1.$2').replace(/^(\d{2})\.(\d{3})(\d)/,'$1.$2.$3').replace(/\.(\d{3})(\d)/,'.$1/$2').replace(/(\d{4})(\d)/,'$1-$2'); };
+  const sync = ()=>{ const mud = !!(g('prEmpresa').value && (g('prSenha').value || g('prCnpj').value)); g('prSalvar').disabled = !mud; g('prCancelar').disabled = !mud; };
+  g('prBusca').addEventListener('input', ()=>{ const q = normalizaTxt(g('prBusca').value), qd = g('prBusca').value.replace(/\D/g,''); [...g('prEmpresa').options].forEach(o=>{ o.hidden = !!q && !o.dataset.busca.includes(q) && !(qd && o.dataset.busca.includes(qd)); }); });
+  g('prEmpresa').addEventListener('change', ()=>{ const o = g('prEmpresa').selectedOptions[0]; const c = configs.find(x=>String(x.empresaId)===g('prEmpresa').value); g('prCnpj').value = fmtC(c ? c.cnpjLogin : (o?.dataset.cnpj||'')); g('prSenha').value=''; g('prSenha').placeholder = c ? '•••• já cadastrada — digite para trocar' : ''; sync(); });
+  g('prCnpj').addEventListener('input', ()=>{ g('prCnpj').value = fmtC(g('prCnpj').value); sync(); });
+  g('prSenha').addEventListener('input', sync);
+  g('prCancelar').addEventListener('click', ()=>renderCfgPrefeituraRedencao(box));
+  g('prSalvar').addEventListener('click', async ()=>{
+    const empresaId = g('prEmpresa').value, cnpjLogin = g('prCnpj').value.replace(/\D/g,''), senha = g('prSenha').value;
+    if(!empresaId){ toast('Escolha a empresa.','err'); return; }
+    if(cnpjLogin.length!==14){ toast('CNPJ de acesso inválido.','err'); g('prCnpj').focus(); return; }
+    if(!senha){ toast('Digite a senha do portal.','err'); g('prSenha').focus(); return; }
+    g('prSalvar').disabled = true;
+    try{ await api('/empresas/'+empresaId+'/licenca-redencao', { method:'POST', body:{ cnpjLogin, senha } }); toast('Acesso salvo.','ok'); renderCfgPrefeituraRedencao(box); }
+    catch(e){ toast(e.message,'err'); sync(); }
+  });
+  box.querySelectorAll('[data-pr-consultar]').forEach(b=>b.addEventListener('click', async ()=>{
+    b.disabled = true; b.textContent = 'Consultando… (até 1 min)';
+    try{ const r = await api('/empresas/'+b.dataset.prConsultar+'/licenca-redencao/consultar', { method:'POST' }); toast(r.novos ? r.novos+' licença(s) nova(s) anexada(s).' : 'Acesso ok — nenhuma licença nova.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    renderCfgPrefeituraRedencao(box);
+  }));
+  box.querySelectorAll('[data-pr-remover]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!confirmar('Remover o acesso salvo desta empresa? A consulta automática para de rodar para ela.')) return;
+    try{ await api('/empresas/'+b.dataset.prRemover+'/licenca-redencao', { method:'DELETE' }); toast('Removido.','ok'); }
+    catch(e){ toast(e.message,'err'); }
+    renderCfgPrefeituraRedencao(box);
   }));
 }
 async function renderCfgCertidoes(box){
