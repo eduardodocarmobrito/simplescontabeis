@@ -142,7 +142,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
   });
   // Contas adicionais (só Administrador): testa o login no Gmail antes de salvar.
   const soAdmin: express.RequestHandler = (req: any, res, next) => (req.user?.perfil === "Administrador" ? next() : res.status(403).json({ error: "Só o Administrador gerencia as contas de e-mail." }));
-  const ACESSOS = ["todos", "financeiro", "admin"];
+  const ACESSOS = ["usuarios", "todos", "financeiro", "admin"]; // legado: quem vê agora é definido por usuário (Usuários › editar)
   const testarLogin = async (email: string, senha: string) => {
     const cl = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: email, pass: senha }, logger: false });
     cl.on("error", () => {});
@@ -151,7 +151,7 @@ export function registerWebmail(app: express.Express, d: Deps) {
   app.post("/api/email/contas", d.blockCliente, soAdmin, async (req, res) => {
     const user = (req as any).user, b = req.body || {};
     const nome = String(b.nome || "").trim().slice(0, 40), email = String(b.email || "").trim().toLowerCase(), senha = String(b.senha || "").replace(/\s+/g, "");
-    const acesso = ACESSOS.includes(b.acesso) ? b.acesso : "financeiro";
+    const acesso = ACESSOS.includes(b.acesso) ? b.acesso : "usuarios";
     if (!nome || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !senha) return res.status(400).json({ error: "Informe nome, e-mail e senha de app." });
     try { await testarLogin(email, senha); } catch (e: any) { return res.status(400).json({ error: e.message }); }
     res.json({ ok: true, id: d.salvarConta(user.escritorioId, { nome, email, senha, acesso }) });

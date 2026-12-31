@@ -5523,7 +5523,42 @@ app.get("/api/minha-empresa/agendamento/log", requireCliente, requireModuloAtivo
 });
 
 // ---------- Usuários (Administrador cadastra Colaboradores e Clientes) ----------
-app.get("/api/users", requireAdmin, (req, res) => {
+// Gestão de usuários: Administrador, ou Colaborador com a permissão "Usuários" (visualizar = ver a lista, postar = criar,
+// editar = alterar/ativar/inativar/excluir/permissões). Colaborador NUNCA mexe na própria conta nem em conta de
+// Administrador, não cria/promove Administrador e só concede permissões que ele mesmo tem (sem escalada).
+function requireGestorUsuarios(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const u = (req as any).user;
+  if (!u) return res.status(401).json({ error: "Sessão expirada. Faça login novamente." });
+  if (u.perfil === "Administrador") return next();
+  if (u.perfil !== "Colaborador" || u.painelTv) return res.status(403).json({ error: "Só administradores podem fazer isso." });
+  const acao = req.method === "GET" ? "visualizar" : req.method === "POST" && !req.params.id ? "postar" : "editar";
+  if (!hasPermissao(u, "usuarios", acao)) return res.status(403).json({ error: "Sem permissão no módulo Usuários para esta ação." });
+  const id = Number(req.params.id);
+  if (id) {
+    if (id === u.id && req.method !== "GET") return res.status(403).json({ error: "Você não pode alterar o seu próprio acesso — só o Administrador." });
+    const alvo = sqlite.prepare(`SELECT perfil FROM app_users WHERE id = ?`).get(id) as any;
+    if (alvo?.perfil === "Administrador" && req.method !== "GET") return res.status(403).json({ error: "Conta de Administrador só pode ser alterada por um Administrador." });
+  }
+  next();
+}
+// Caixas de e-mail adicionais que o usuário pode ver (módulo E-mail). Gestor não-admin só concede as que ele mesmo vê.
+app.get("/api/users/:id/email-contas", requireGestorUsuarios, (req, res) => {
+  const eu = (req as any).user, id = Number(req.params.id);
+  if (!pertenceAoEscritorio(req, id)) return res.status(404).json({ error: "Usuário não encontrado." });
+  const contas = (sqlite.prepare(`SELECT id, nome, email FROM email_contas WHERE escritorio_id = ? ORDER BY id`).all(eu.escritorioId) as any[]).filter((c) => emailContaPermitida(eu, c.id));
+  const marcadas = (sqlite.prepare(`SELECT conta_id FROM email_conta_usuarios WHERE user_id = ?`).all(id) as any[]).map((r) => r.conta_id);
+  res.json({ contas, marcadas });
+});
+app.put("/api/users/:id/email-contas", requireGestorUsuarios, (req, res) => {
+  const eu = (req as any).user, id = Number(req.params.id);
+  if (!pertenceAoEscritorio(req, id)) return res.status(404).json({ error: "Usuário não encontrado." });
+  const pode = (sqlite.prepare(`SELECT id FROM email_contas WHERE escritorio_id = ?`).all(eu.escritorioId) as any[]).map((c) => c.id).filter((cid: number) => emailContaPermitida(eu, cid));
+  const ids = new Set<number>((Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number));
+  const del = sqlite.prepare(`DELETE FROM email_conta_usuarios WHERE conta_id = ? AND user_id = ?`), ins = sqlite.prepare(`INSERT OR IGNORE INTO email_conta_usuarios (conta_id, user_id) VALUES (?, ?)`);
+  for (const cid of pode) { if (ids.has(cid)) ins.run(cid, id); else del.run(cid, id); }
+  res.json({ ok: true });
+});
+app.get("/api/users", requireGestorUsuarios, (req, res) => {
   const user = (req as any).user;
   const rows = sqlite
     .prepare(
@@ -5549,7 +5584,7 @@ app.get("/api/users", requireAdmin, (req, res) => {
 // Administrador encerra todas as sessões de um usuário (logado e esquecido aberto em algum lugar).
 // Na próxima chamada à API (o heartbeat de presença roda sozinho a cada poucos segundos) a tela dele
 // recebe 401 e volta pro login. Não desativa o usuário: ele pode entrar de novo com a senha.
-app.post("/api/users/:id/deslogar", requireAdmin, (req, res) => {
+app.post("/api/users/:id/deslogar", requireGestorUsuarios, (req, res) => {
   const user = (req as any).user;
   const id = Number(req.params.id);
   const alvo = sqlite.prepare(`SELECT id, nome, escritorio_id FROM app_users WHERE id = ?`).get(id) as any;
@@ -5560,11 +5595,12 @@ app.post("/api/users/:id/deslogar", requireAdmin, (req, res) => {
   console.log(`[usuarios] ${user.nome} deslogou ${alvo.nome} (#${id}) — ${r.changes} sessão(ões) encerrada(s).`);
   res.json({ ok: true, sessoesEncerradas: Number(r.changes) });
 });
-app.post("/api/users", requireAdmin, (req, res) => {
+app.post("/api/users", requireGestorUsuarios, (req, res) => {
   const user = (req as any).user;
   const { nome, email, perfil, password, acessoTodasEmpresas, painelTv, painelTvPaginas, telefone } = req.body || {};
   if (!nome || !email || !perfil || !password) return res.status(400).json({ error: "Preencha nome, e-mail, perfil e senha." });
   if (!["Administrador", "Colaborador", "Cliente"].includes(perfil)) return res.status(400).json({ error: "Perfil inválido." });
+  if (perfil === "Administrador" && user.perfil !== "Administrador") return res.status(403).json({ error: "Só um Administrador cria outro Administrador." });
   const pwError = passwordPolicyError(password);
   if (pwError) return res.status(400).json({ error: pwError });
   try {
@@ -5604,7 +5640,7 @@ function ehUltimoAdminAtivo(escritorioId: number, userId: number): boolean {
   const outros = (sqlite.prepare(`SELECT COUNT(*) n FROM app_users WHERE escritorio_id = ? AND perfil = 'Administrador' AND ativo = 1 AND id != ?`).get(escritorioId, userId) as any).n;
   return outros === 0;
 }
-app.put("/api/users/:id", requireAdmin, (req, res) => {
+app.put("/api/users/:id", requireGestorUsuarios, (req, res) => {
   const id = Number(req.params.id);
   const existing = sqlite.prepare(`SELECT * FROM app_users WHERE id = ?`).get(id) as any;
   if (!existing || existing.escritorio_id !== (req as any).user.escritorioId) return res.status(404).json({ error: "Usuário não encontrado." });
@@ -5622,6 +5658,7 @@ app.put("/api/users/:id", requireAdmin, (req, res) => {
       return res.status(400).json({ error: "O perfil só pode ser trocado entre Administrador e Colaborador." });
     }
     if (id === (req as any).user.id) return res.status(409).json({ error: "Você não pode mudar o seu próprio perfil — peça a outro Administrador." });
+    if ((req as any).user.perfil !== "Administrador") return res.status(403).json({ error: "Só um Administrador troca o perfil de um usuário." });
     if (existing.perfil === "Administrador" && ehUltimoAdminAtivo(existing.escritorio_id, id)) {
       return res.status(409).json({ error: "Este é o único Administrador ativo do escritório — não dá pra virar Colaborador. Promova outro usuário a Administrador antes." });
     }
@@ -5650,7 +5687,7 @@ app.put("/api/users/:id", requireAdmin, (req, res) => {
         newHash,
         ativo === undefined ? existing.ativo : ativo ? 1 : 0,
         novoPerfil === "Administrador" ? 1 : acessoTodasEmpresas !== undefined ? (acessoTodasEmpresas ? 1 : 0) : existing.acesso_todas_empresas,
-        isentoAssinatura !== undefined ? (isentoAssinatura ? 1 : 0) : existing.isento_assinatura,
+        isentoAssinatura !== undefined && (req as any).user.perfil === "Administrador" ? (isentoAssinatura ? 1 : 0) : existing.isento_assinatura,
         novoPainelTv,
         telefone !== undefined ? (telefone ? String(telefone).trim() : null) : existing.telefone,
         painelTvPaginas !== undefined ? paginasTvParaTexto(painelTvPaginas) : existing.painel_tv_paginas,
@@ -5667,7 +5704,7 @@ app.put("/api/users/:id", requireAdmin, (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-app.delete("/api/users/:id", requireAdmin, (req, res) => {
+app.delete("/api/users/:id", requireGestorUsuarios, (req, res) => {
   const id = Number(req.params.id);
   const existing = sqlite.prepare(`SELECT escritorio_id, nome FROM app_users WHERE id = ?`).get(id) as any;
   if (!existing || existing.escritorio_id !== (req as any).user.escritorioId) return res.status(404).json({ error: "Usuário não encontrado." });
@@ -5686,12 +5723,12 @@ function pertenceAoEscritorio(req: express.Request, userId: number): boolean {
   const row = sqlite.prepare(`SELECT escritorio_id FROM app_users WHERE id = ?`).get(userId) as any;
   return !!row && row.escritorio_id === (req as any).user.escritorioId;
 }
-app.get("/api/users/:id/permissoes", requireAdmin, (req, res) => {
+app.get("/api/users/:id/permissoes", requireGestorUsuarios, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT * FROM colaborador_permissoes WHERE user_id = ?`).all(Number(req.params.id));
   res.json({ items: rows });
 });
-app.put("/api/users/:id/permissoes", requireAdmin, (req, res) => {
+app.put("/api/users/:id/permissoes", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const permissoes = req.body?.permissoes || {};
@@ -5699,9 +5736,13 @@ app.put("/api/users/:id/permissoes", requireAdmin, (req, res) => {
     `INSERT INTO colaborador_permissoes (user_id, modulo, pode_visualizar, pode_postar, pode_editar) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(user_id, modulo) DO UPDATE SET pode_visualizar=excluded.pode_visualizar, pode_postar=excluded.pode_postar, pode_editar=excluded.pode_editar`
   );
+  const eu = (req as any).user, ehAdm = eu.perfil === "Administrador";
+  const atual = new Map((sqlite.prepare(`SELECT * FROM colaborador_permissoes WHERE user_id = ?`).all(userId) as any[]).map((r) => [r.modulo, r]));
   for (const m of MODULOS) {
     const p = permissoes[m] || {};
-    stmt.run(userId, m, p.visualizar ? 1 : 0, p.postar ? 1 : 0, p.editar ? 1 : 0);
+    // Colaborador gestor só liga o que ele mesmo tem; o que ele não tem fica como estava (nem liga, nem desliga).
+    const v = (acao: "visualizar" | "postar" | "editar", col: string) => ehAdm || hasPermissao(eu, m as any, acao) ? (p[acao] ? 1 : 0) : (atual.get(m)?.[col] ? 1 : 0);
+    stmt.run(userId, m, v("visualizar", "pode_visualizar"), v("postar", "pode_postar"), v("editar", "pode_editar"));
   }
   res.json({ ok: true });
 });
@@ -5709,12 +5750,12 @@ const CONFIG_ABAS_VALIDAS = ["dominio", "email", "whatsapp", "fgts-digital", "nf
 // Abas de Relatórios que cada colaborador pode ver. Sem nenhuma linha = vê todas (padrão de antes).
 const RELATORIOS_ABAS_VALIDAS = ["balanco", "balancete", "dre", "faturamento", "razao", "comparativo", "entradas_saidas", "programacao_ferias", "folha", "retencoes", "pesquisa_pagamento"];
 sqlite.exec(`CREATE TABLE IF NOT EXISTS colaborador_relatorios_abas (user_id INTEGER NOT NULL, aba TEXT NOT NULL, PRIMARY KEY (user_id, aba))`);
-app.get("/api/users/:id/relatorios-abas", requireAdmin, (req, res) => {
+app.get("/api/users/:id/relatorios-abas", requireGestorUsuarios, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT aba FROM colaborador_relatorios_abas WHERE user_id = ?`).all(Number(req.params.id)) as any[];
   res.json({ abas: rows.map((r) => r.aba) });
 });
-app.put("/api/users/:id/relatorios-abas", requireAdmin, (req, res) => {
+app.put("/api/users/:id/relatorios-abas", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const abas: string[] = Array.isArray(req.body?.abas) ? req.body.abas.filter((a: string) => RELATORIOS_ABAS_VALIDAS.includes(a)) : [];
@@ -5723,16 +5764,23 @@ app.put("/api/users/:id/relatorios-abas", requireAdmin, (req, res) => {
   for (const aba of abas) stmt.run(userId, aba);
   res.json({ ok: true });
 });
-app.get("/api/users/:id/permissoes-especiais", requireAdmin, (req, res) => {
+app.get("/api/users/:id/permissoes-especiais", requireGestorUsuarios, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT chave FROM colaborador_permissoes_especiais WHERE user_id = ?`).all(Number(req.params.id)) as any[];
   res.json({ chaves: rows.map((r) => r.chave) });
 });
-app.put("/api/users/:id/permissoes-especiais", requireAdmin, (req, res) => {
+app.put("/api/users/:id/permissoes-especiais", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const validas: readonly string[] = PERMISSOES_ESPECIAIS;
-  const chaves: string[] = Array.isArray(req.body?.chaves) ? [...new Set<string>(req.body.chaves.filter((c: any) => validas.includes(String(c))).map(String))] : [];
+  let chaves: string[] = Array.isArray(req.body?.chaves) ? [...new Set<string>(req.body.chaves.filter((c: any) => validas.includes(String(c))).map(String))] : [];
+  const eu = (req as any).user;
+  if (eu.perfil !== "Administrador") {
+    // Sem escalada: só concede/remove as especiais que o próprio gestor tem; as demais ficam como estavam.
+    const minhas = new Set(validas.filter((c) => temPermissaoEspecial(eu, c as any)));
+    const atuais = (sqlite.prepare(`SELECT chave FROM colaborador_permissoes_especiais WHERE user_id = ?`).all(userId) as any[]).map((r) => r.chave);
+    chaves = [...new Set([...chaves.filter((c) => minhas.has(c)), ...atuais.filter((c: string) => !minhas.has(c))])];
+  }
   sqlite.prepare(`DELETE FROM colaborador_permissoes_especiais WHERE user_id = ?`).run(userId);
   const stmt = sqlite.prepare(`INSERT INTO colaborador_permissoes_especiais (user_id, chave) VALUES (?, ?)`);
   for (const c of chaves) stmt.run(userId, c);
@@ -5745,14 +5793,14 @@ app.get("/api/relatorios/abas-permitidas", blockCliente, requireAuth, (req, res)
   const rows = sqlite.prepare(`SELECT aba FROM colaborador_relatorios_abas WHERE user_id = ?`).all(user.id) as any[];
   res.json({ abas: rows.map((r) => r.aba) });
 });
-app.get("/api/users/:id/config-abas", requireAdmin, (req, res) => {
+app.get("/api/users/:id/config-abas", requireGestorUsuarios, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT aba FROM colaborador_config_abas WHERE user_id = ?`).all(Number(req.params.id)) as any[];
   res.json({ abas: rows.map((r) => r.aba) });
 });
 // Body { abas: [...] } vazio ou omitido = sem restrição (colaborador vê todas as abas de
 // Configurações) — só grava linhas quando o admin explicitamente restringe a algumas.
-app.put("/api/users/:id/config-abas", requireAdmin, (req, res) => {
+app.put("/api/users/:id/config-abas", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const abas: string[] = Array.isArray(req.body?.abas) ? req.body.abas.filter((a: string) => CONFIG_ABAS_VALIDAS.includes(a)) : [];
@@ -5766,7 +5814,7 @@ app.put("/api/users/:id/config-abas", requireAdmin, (req, res) => {
 // marcação silenciosamente — salvava, mas nunca gravava nada, e reabrir o modal mostrava desmarcado de
 // novo (porque de fato nunca tinha sido persistido).
 const PAGINAS_CLIENTE_VALIDAS = ["minha-paralegal", "minha-nfse", "minha-clientes", "meus-documentos", "solicitar-documentos", "documentos-recebidos", "minha-financeiro", "minha-assinatura", "notas-entrada", "minha-reforma", "minha-webdfe", "minha-conciliacao", "minha-empresa-config"];
-app.get("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
+app.get("/api/users/:id/paginas-cliente", requireGestorUsuarios, (req, res) => {
   if (!pertenceAoEscritorio(req, Number(req.params.id))) return res.status(404).json({ error: "Usuário não encontrado." });
   const rows = sqlite.prepare(`SELECT pagina FROM cliente_paginas_visiveis WHERE user_id = ?`).all(Number(req.params.id)) as any[];
   res.json({ paginas: rows.map((r) => r.pagina) });
@@ -5787,7 +5835,7 @@ function clienteModuloPagoOfertar(empresaId: number, moduloChave: string) {
 }
 // Body { paginas: [...] } vazio ou omitido = sem restrição (cliente vê todas as próprias páginas)
 // — só grava linhas quando o admin explicitamente restringe a algumas.
-app.put("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
+app.put("/api/users/:id/paginas-cliente", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   if (!pertenceAoEscritorio(req, userId)) return res.status(404).json({ error: "Usuário não encontrado." });
   const paginas: string[] = Array.isArray(req.body?.paginas) ? req.body.paginas.filter((p: string) => PAGINAS_CLIENTE_VALIDAS.includes(p)) : [];
@@ -5806,7 +5854,7 @@ app.put("/api/users/:id/paginas-cliente", requireAdmin, (req, res) => {
 // Empresas vinculadas a um usuário — pra Colaborador é a lista de acesso restrito (só relevante
 // quando acesso_todas_empresas=0); pra Cliente é a lista de empresas que ele pode operar (pode ter
 // mais de uma, trocando qual está ativa pela barra lateral — ver /api/auth/empresa-ativa).
-app.get("/api/users/:id/empresas", requireAdmin, (req, res) => {
+app.get("/api/users/:id/empresas", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   const user = sqlite.prepare(`SELECT perfil, escritorio_id FROM app_users WHERE id = ?`).get(userId) as any;
   if (!user || user.escritorio_id !== (req as any).user.escritorioId) return res.status(404).json({ error: "Usuário não encontrado." });
@@ -5814,7 +5862,7 @@ app.get("/api/users/:id/empresas", requireAdmin, (req, res) => {
   const rows = sqlite.prepare(`SELECT empresa_id as empresaId FROM ${tabela} WHERE user_id = ?`).all(userId) as any[];
   res.json({ empresaIds: rows.map((r) => r.empresaId) });
 });
-app.put("/api/users/:id/empresas", requireAdmin, (req, res) => {
+app.put("/api/users/:id/empresas", requireGestorUsuarios, (req, res) => {
   const userId = Number(req.params.id);
   const user = sqlite.prepare(`SELECT perfil, escritorio_id FROM app_users WHERE id = ?`).get(userId) as any;
   if (!user || user.escritorio_id !== (req as any).user.escritorioId) return res.status(404).json({ error: "Usuário não encontrado." });
@@ -19963,29 +20011,29 @@ const paralegal = registerParalegal(app, {
 sqlite.exec(`CREATE TABLE IF NOT EXISTS email_contas (
   id INTEGER PRIMARY KEY AUTOINCREMENT, escritorio_id INTEGER NOT NULL, nome TEXT NOT NULL, email TEXT NOT NULL,
   senha_cifrada TEXT NOT NULL, acesso TEXT NOT NULL DEFAULT 'financeiro', created_at TEXT NOT NULL DEFAULT (datetime('now')))`);
-function emailContaPermitida(user: any, acesso: string): boolean {
+// Quem vê cada conta adicional: Administrador sempre; os demais só se marcados em Usuários › editar › "Caixas de e-mail".
+sqlite.exec(`CREATE TABLE IF NOT EXISTS email_conta_usuarios (conta_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (conta_id, user_id))`);
+function emailContaPermitida(user: any, contaId: number): boolean {
   if (user?.perfil === "Administrador") return true;
-  if (acesso === "admin") return false;
-  if (acesso === "financeiro") return hasPermissao(user, "financeiro" as any, "visualizar");
-  return true;
+  return !!sqlite.prepare(`SELECT 1 FROM email_conta_usuarios WHERE conta_id = ? AND user_id = ?`).get(contaId, user?.id);
 }
 registerWebmail(app, {
   blockCliente,
   requirePermissao,
   credenciais: (escritorioId, contaId = 0, user = null) => {
     if (contaId) {
-      const r = sqlite.prepare(`SELECT email, senha_cifrada, acesso FROM email_contas WHERE id = ? AND escritorio_id = ?`).get(contaId, escritorioId) as any;
-      if (!r || (user && !emailContaPermitida(user, r.acesso))) return null;
+      const r = sqlite.prepare(`SELECT email, senha_cifrada FROM email_contas WHERE id = ? AND escritorio_id = ?`).get(contaId, escritorioId) as any;
+      if (!r || (user && !emailContaPermitida(user, contaId))) return null;
       try { return { email: r.email, senha: nfse.decifrarTexto(r.senha_cifrada) }; } catch { return null; }
     }
     const cfg = getEmailExtratosConfig(escritorioId);
     if (!cfg.email || !cfg.senha_app_cifrada) return null;
     try { return { email: cfg.email, senha: nfse.decifrarTexto(cfg.senha_app_cifrada) }; } catch { return null; }
   },
-  contas: (escritorioId, user) => (sqlite.prepare(`SELECT id, nome, email, acesso FROM email_contas WHERE escritorio_id = ? ORDER BY id`).all(escritorioId) as any[]).filter((r) => emailContaPermitida(user, r.acesso)),
+  contas: (escritorioId, user) => (sqlite.prepare(`SELECT id, nome, email, acesso FROM email_contas WHERE escritorio_id = ? ORDER BY id`).all(escritorioId) as any[]).filter((r) => emailContaPermitida(user, r.id)),
   salvarConta: (escritorioId, c) => Number(sqlite.prepare(`INSERT INTO email_contas (escritorio_id, nome, email, senha_cifrada, acesso) VALUES (?, ?, ?, ?, ?)`).run(escritorioId, c.nome, c.email, nfse.cifrarTexto(c.senha), c.acesso).lastInsertRowid),
   editarConta: (escritorioId, id, c) => { sqlite.prepare(`UPDATE email_contas SET nome = ?, acesso = ?${c.senha ? ", senha_cifrada = ?" : ""} WHERE id = ? AND escritorio_id = ?`).run(...([c.nome, c.acesso, ...(c.senha ? [nfse.cifrarTexto(c.senha)] : []), id, escritorioId] as any[])); },
-  excluirConta: (escritorioId, id) => { sqlite.prepare(`DELETE FROM email_contas WHERE id = ? AND escritorio_id = ?`).run(id, escritorioId); },
+  excluirConta: (escritorioId, id) => { if (sqlite.prepare(`DELETE FROM email_contas WHERE id = ? AND escritorio_id = ?`).run(id, escritorioId).changes) sqlite.prepare(`DELETE FROM email_conta_usuarios WHERE conta_id = ?`).run(id); },
   upload,
   corrigirNomeArquivo,
   sqlite,

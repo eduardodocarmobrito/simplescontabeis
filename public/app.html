@@ -2449,7 +2449,7 @@ const NAV = [
   { id:'dprh', label:'DP/RH', modulo:'dprh', roles:['Administrador','Colaborador'] },
   { id:'contabil', label:'Contabilidade', modulo:'contabil', roles:['Administrador','Colaborador'] },
   { id:'fiscal', label:'Fiscal', modulo:'fiscal', roles:['Administrador','Colaborador'] },
-  { id:'usuarios', label:'Usuários', modulo:'usuarios', roles:['Administrador'] },
+  { id:'usuarios', label:'Usuários', modulo:'usuarios', roles:['Administrador','Colaborador'] },
   { id:'email', label:'E-mail', modulo:'email', roles:['Administrador','Colaborador'] },
   { id:'configuracoes', label:'Configurações', modulo:'configuracoes', roles:['Administrador','Colaborador'] },
   { id:'integracoes', label:'Integrações (API)', modulo:null, roles:['Administrador'] },
@@ -5278,7 +5278,7 @@ async function pageEmail(){
   const ACESSO_TXT = { todos:'todos com acesso ao E-mail', financeiro:'só quem acessa o Financeiro', admin:'só Administrador' };
   main().innerHTML = `
     <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:8px; align-items:center;">
-      ${EML.contas.map(c=>`<button class="btn ${c.id===EML.conta?'primary':'ghost'} emlContaTab" data-id="${c.id}" style="font-size:12.5px; padding:6px 12px;" title="${esc(c.email)}${c.acesso?' · visível para '+esc(ACESSO_TXT[c.acesso]||c.acesso):''}">✉ ${esc(c.nome)}</button>`).join('')}
+      ${EML.contas.map(c=>`<button class="btn ${c.id===EML.conta?'primary':'ghost'} emlContaTab" data-id="${c.id}" style="font-size:12.5px; padding:6px 12px;" title="${esc(c.email)}">✉ ${esc(c.nome)}</button>`).join('')}
       ${st.podeGerenciar?`<button class="btn ghost" id="emlContaNova" style="font-size:12.5px; padding:6px 12px;">+ Adicionar conta</button>${EML.conta?`<button class="btn ghost" id="emlContaEditar" style="font-size:12.5px; padding:6px 10px;" title="Editar esta conta">⚙</button>`:''}`:''}
     </div>
     <div class="row" style="justify-content:space-between; align-items:flex-end; gap:10px; margin-bottom:10px;">
@@ -5333,13 +5333,11 @@ function emlContaModal(conta){
     <div class="field"><label>Nome da aba</label><input id="ecNome" maxlength="40" value="${esc(conta?.nome||'Financeiro')}"></div>
     <div class="field"><label>E-mail</label><input id="ecEmail" type="email" value="${esc(conta?.email||'')}" ${nova?'':'disabled'}></div>
     <div class="field"><label>Senha de app${nova?'':' (deixe em branco para manter)'}</label><input id="ecSenha" type="password" autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx"></div>
-    <div class="field"><label>Quem pode ver esta caixa</label><select id="ecAcesso">
-      <option value="financeiro" ${(conta?.acesso||'financeiro')==='financeiro'?'selected':''}>Só quem tem acesso ao Financeiro</option>
-      <option value="admin" ${conta?.acesso==='admin'?'selected':''}>Só o Administrador</option>
-      <option value="todos" ${conta?.acesso==='todos'?'selected':''}>Todos com acesso ao E-mail</option></select></div>
+    <input type="hidden" id="ecAcesso" value="usuarios">
+    <p style="font-size:12px; color:var(--ink-soft); margin:0 0 6px;"><b>Quem pode ver:</b> o Administrador sempre vê. Para liberar a outros usuários, vá em <b>Usuários › editar o usuário › Caixas de e-mail</b> e marque esta conta.</p>
     <div class="modal-actions">${nova?'':'<button class="btn danger" id="ecExcluir" style="margin-right:auto;">Remover conta</button>'}<button class="btn" id="ecCancelar">Cancelar</button><button class="btn primary" id="ecSalvar" ${nova?'':'disabled'}>${nova?'Testar e salvar':'Salvar'}</button></div>`, '520px');
   document.getElementById('ecCancelar').addEventListener('click', closeModal);
-  if(!nova) habilitarSalvarAoMudar('ecSalvar', ['ecNome','ecSenha','ecAcesso']);
+  if(!nova) habilitarSalvarAoMudar('ecSalvar', ['ecNome','ecSenha']);
   document.getElementById('ecSalvar').addEventListener('click', async ev=>{
     const b = ev.currentTarget; const body = { nome:document.getElementById('ecNome').value.trim(), email:document.getElementById('ecEmail').value.trim(), senha:document.getElementById('ecSenha').value, acesso:document.getElementById('ecAcesso').value };
     b.disabled = true; b.textContent = 'Testando…';
@@ -28281,6 +28279,8 @@ async function feriasMontar(box){
 }
 // ===================== Usuários =====================
 let USUARIOS_FILTRO = ''; // persiste a busca ao salvar/voltar pra página (padrão do sistema)
+// Colaborador com permissão "Usuários": não edita a própria conta nem conta de Administrador (o servidor também barra).
+function usBloqueado(u){ return STATE.user.perfil!=='Administrador' && !!u && (u.eu || u.id===STATE.user.id || u.perfil==='Administrador' || !can('usuarios','editar')); }
 async function pageUsuarios(){
   const { items } = await api('/users');
   main().innerHTML = `
@@ -28288,7 +28288,7 @@ async function pageUsuarios(){
     <p class="subtitle">Equipe do escritório e acessos dos clientes</p>
     <div class="row" style="margin-bottom:14px; gap:12px; align-items:center; flex-wrap:wrap;">
       <div class="field" style="margin:0; flex:1; min-width:240px; max-width:360px;"><input type="text" id="usFiltro" placeholder="Buscar por nome, e-mail ou empresa…" autocomplete="off" value="${esc(USUARIOS_FILTRO)}"></div>
-      <button class="btn primary" id="btnNovoUsuario">+ Novo usuário</button>
+      ${STATE.user.perfil==='Administrador' || can('usuarios','postar') ? '<button class="btn primary" id="btnNovoUsuario">+ Novo usuário</button>' : ''}
     </div>
     <div class="card" style="padding:0; overflow-x:auto;">
       <table class="data-table">
@@ -28308,7 +28308,7 @@ async function pageUsuarios(){
         <td><span class="tag muted">${u.perfil}</span>${u.painelTv?' <span class="tag ok">Painel de TV</span>':''}</td>
         <td>${u.totalEmpresas>1?`${u.totalEmpresas} empresas`:esc(u.empresaNome||'—')}</td>
         <td><span class="tag ${u.ativo?'ok':'bad'}">${u.ativo?'Ativo':'Inativo'}</span></td>
-        <td style="text-align:right; white-space:nowrap;">${!u.eu && u.sessoesAtivas>0 ? `<button class="btn small" data-act="deslogar" title="Encerra o login dele em todos os navegadores — a tela volta pro login">Deslogar</button> ` : ''}<button class="btn small" data-act="edit">Editar</button></td>
+        <td style="text-align:right; white-space:nowrap;">${usBloqueado(u) ? `<span class="tag muted" title="${u.eu?'Sua própria conta: só o Administrador altera o seu acesso.':'Conta de Administrador: só um Administrador altera.'}">só Administrador</span>` : !u.eu && u.sessoesAtivas>0 ? `<button class="btn small" data-act="deslogar" title="Encerra o login dele em todos os navegadores — a tela volta pro login">Deslogar</button> ` : ''}${usBloqueado(u)?'':'<button class="btn small" data-act="edit">Editar</button>'}</td>
       </tr>
     `).join('') : `<tr><td colspan="6"><div class="empty-state">Nenhum usuário encontrado.</div></td></tr>`;
     usersBody.querySelectorAll('[data-act="deslogar"]').forEach(b=>b.addEventListener('click', async e=>{
@@ -28326,12 +28326,14 @@ async function pageUsuarios(){
     // Clique em qualquer ponto da linha abre a edição (mesmo que o botão Editar); o Deslogar não.
     usersBody.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click', e=>{
       if(e.target.closest('[data-act="deslogar"]')) return;
-      usuarioModal(items.find(x=>x.id===Number(tr.dataset.id)));
+      const alvo = items.find(x=>x.id===Number(tr.dataset.id));
+      if(usBloqueado(alvo)){ toast(alvo.eu?'Você não pode alterar o seu próprio acesso — só o Administrador.':'Conta de Administrador só pode ser alterada por um Administrador.','err'); return; }
+      usuarioModal(alvo);
     }));
   }
   desenhaUsuarios(USUARIOS_FILTRO);
   document.getElementById('usFiltro').addEventListener('input', e=>{ USUARIOS_FILTRO = e.target.value; desenhaUsuarios(USUARIOS_FILTRO); });
-  document.getElementById('btnNovoUsuario').addEventListener('click', ()=>usuarioModal());
+  document.getElementById('btnNovoUsuario')?.addEventListener('click', ()=>usuarioModal());
 }
 const MODS = [['legislativo','Inteligência Legislativa'],['dashboard','Início'],['empresas','Empresas'],['solicitacoes','Solicitações de Documentos'],['envio','Envio de Documentos'],['nfse','NFS-e'],['nfe-busca','Busca de XML'],['reforma','Reforma Tributária'],['paralegal','Para-Legal'],['integracontador','Integra Contador'],['licencas','Licenças'],['financeiro','Financeiro'],['certificados','Certificados'],['contratos','Contratos'],['relatorios','Relatórios'],['crm','CRM'],['dprh','DP/RH'],['contabil','Contabilidade'],['fiscal','Fiscal'],['usuarios','Usuários'],['configuracoes','Configurações'],['email','E-mail'],['obrigacoes','Obrigações do Mês — marcar manual (ação "editar")'],['open_finance','Conciliação Bancária (Open Finance)'],['irpf_rural','IRPF · Atividade Rural']];
 // Lista de empresas com busca por texto — usada nos dois pickers de empresa do modal de usuário
@@ -28375,10 +28377,10 @@ async function usuarioModal(u){
     <div class="field"><label>Senha ${u?'(deixe em branco para manter)':''}</label><div class="pw-wrap"><input id="usSenha" type="password" autocomplete="new-password"><button type="button" class="pw-olho" data-alvo="usSenha" tabindex="-1" title="Mostrar/ocultar a senha">👁</button></div></div>
     <div class="field"><label>WhatsApp</label><input id="usTelefone" value="${u&&u.telefone?esc(u.telefone):''}" placeholder="DDD + número"></div>
     <p style="font-size:11.5px; color:var(--ink-soft); margin:-8px 0 4px;">Usado só pra avisar por WhatsApp quando chegar uma mensagem no chat interno e a pessoa estiver offline.</p>
-    ${!u? `<div class="field"><label>Perfil</label><select id="usPerfil"><option value="Colaborador">Colaborador (escritório)</option><option value="Administrador">Administrador</option><option value="Cliente">Cliente</option></select></div>`
+    ${!u? `<div class="field"><label>Perfil</label><select id="usPerfil"><option value="Colaborador">Colaborador (escritório)</option>${STATE.user.perfil==='Administrador'?'<option value="Administrador">Administrador</option>':''}<option value="Cliente">Cliente</option></select></div>`
         : (u.perfil==='Administrador' || u.perfil==='Colaborador')
           // Equipe do escritório: dá pra trocar entre Administrador e Colaborador (Cliente continua fixo).
-          ? `<div class="field"><label>Perfil</label><select id="usPerfil" ${u.id===STATE.user.id?'disabled':''}><option value="Colaborador" ${u.perfil==='Colaborador'?'selected':''}>Colaborador (escritório)</option><option value="Administrador" ${u.perfil==='Administrador'?'selected':''}>Administrador</option></select>
+          ? `<div class="field"><label>Perfil</label><select id="usPerfil" ${u.id===STATE.user.id || STATE.user.perfil!=='Administrador'?'disabled':''}><option value="Colaborador" ${u.perfil==='Colaborador'?'selected':''}>Colaborador (escritório)</option><option value="Administrador" ${u.perfil==='Administrador'?'selected':''}>Administrador</option></select>
               <div style="font-size:11.5px; color:var(--ink-soft); margin-top:3px;">${u.id===STATE.user.id?'Você não pode mudar o seu próprio perfil — peça a outro Administrador.':'Ao trocar o perfil e salvar, a pessoa é desconectada e entra de novo já com o perfil novo.'}</div></div>`
           : `<div class="field"><label>Perfil</label><input value="${esc(u.perfil)}" disabled></div>`}
     <div id="usEmpresaWrap" class="field hidden">
@@ -28396,7 +28398,7 @@ async function usuarioModal(u){
     </div>
     ${u? `<label class="checkbox-row"><input type="checkbox" id="usAtivo" ${u.ativo?'checked':''}> Ativo</label>`:''}
     <div id="usColabWrap" class="hidden">
-      ${u? `<label class="checkbox-row"><input type="checkbox" id="usIsentoAssinatura" ${u.isentoAssinatura?'checked':''}> Isento da cobrança por assento</label>
+      ${u? `<label class="checkbox-row"><input type="checkbox" id="usIsentoAssinatura" ${u.isentoAssinatura?'checked':''} ${STATE.user.perfil!=='Administrador'?'disabled title="Só o Administrador altera"':''}> Isento da cobrança por assento</label>
       <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 10px;">Colaboradores isentos não entram na contagem de assentos cobrados do escritório.</p>` : ''}
       <label class="checkbox-row"><input type="checkbox" id="usPainelTv" ${u?.painelTv?'checked':''}> Painel de TV</label>
       <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 10px;">Ao logar com esse usuário, abre direto em tela cheia mostrando os cards do Início, sem menu — pensado pra ficar ligado numa TV do escritório. A sessão dura muito mais tempo (não cai sozinha).</p>
@@ -28419,6 +28421,11 @@ async function usuarioModal(u){
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Ações sensíveis que só o Administrador faz. Marque pra liberar também pra este colaborador.</p>
         ${PERMISSOES_ESPECIAIS_UI.map(p=>`<label class="checkbox-row"><input type="checkbox" class="usPermEsp" value="${p.chave}"> ${esc(p.label)}</label>
         <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 8px 24px;">${esc(p.ajuda)}</p>`).join('')}
+      </div>
+      <div id="usEmailContasWrap" class="hidden" style="margin-top:14px;">
+        <div style="font-size:12px; font-weight:600; margin-bottom:4px;">Caixas de e-mail</div>
+        <p style="font-size:11.5px; color:var(--ink-soft); margin:-2px 0 8px;">Contas de e-mail adicionais do módulo E-mail (ex.: Financeiro) que este usuário pode abrir. A caixa principal segue a permissão do módulo E-mail.</p>
+        <div id="usEmailContasLista"></div>
       </div>
       <div id="usConfigAbasWrap" class="hidden" style="margin-top:14px;">
         ${usTituloGrupo('Abas de Configurações visíveis', 'usConfigAba')}
@@ -28530,6 +28537,13 @@ async function usuarioModal(u){
     acessoTodasEl.checked = !!u.acessoTodasEmpresas;
     listaColabEmp().forEach(c=>{ c.checked = acessoTodasEl.checked || empresaIds.includes(Number(c.value)); });
     document.querySelectorAll('.usConfigAba').forEach(c=>{ c.checked = configAbas.includes(c.value); });
+    try{
+      const ec = await api('/users/'+u.id+'/email-contas');
+      if(ec.contas.length && u.perfil==='Colaborador'){
+        document.getElementById('usEmailContasLista').innerHTML = ec.contas.map(c=>`<label class="checkbox-row"><input type="checkbox" class="usEmailConta" value="${c.id}" ${ec.marcadas.includes(c.id)?'checked':''}> ✉ ${esc(c.nome)} <span style="color:var(--ink-soft); font-size:12px;">(${esc(c.email)})</span></label>`).join('');
+        document.getElementById('usEmailContasWrap').classList.remove('hidden');
+      }
+    }catch(e){}
   }
   if(u && u.perfil==='Cliente'){
     const [{ empresaIds }, { paginas: paginasCliente }] = await Promise.all([
@@ -28644,6 +28658,7 @@ async function usuarioModal(u){
         await api('/users/'+userId+'/relatorios-abas', { method:'PUT', body:{ abas: relAbas } });
         const permEsp = [...document.querySelectorAll('.usPermEsp:checked')].map(c=>c.value);
         await api('/users/'+userId+'/permissoes-especiais', { method:'PUT', body:{ chaves: permEsp } });
+        if(document.querySelector('.usEmailConta')) await api('/users/'+userId+'/email-contas', { method:'PUT', body:{ ids: [...document.querySelectorAll('.usEmailConta:checked')].map(c=>Number(c.value)) } });
       }
       if(perfil==='Cliente'){
         const empresaIds = [...document.querySelectorAll('.usCliEmpCheck:checked')].map(c=>Number(c.value));
