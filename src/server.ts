@@ -2967,6 +2967,10 @@ try {
   for (const c of ["segmento", "nicho", "segmento_origem"]) {
     if (!colsEmp2.some((x) => x.name === c)) sqlite.exec(`ALTER TABLE empresas ADD COLUMN ${c} TEXT`);
   }
+  // Folha de Pagamento (planilha "quantidade_de_funcionarios_*.xlsx" do robô do Domínio Folha, lida da pasta de relatórios).
+  for (const c of ["folha_ativos INTEGER", "folha_ferias INTEGER", "folha_afastados INTEGER", "folha_total INTEGER", "folha_motivo TEXT", "folha_situacao_em TEXT"]) {
+    if (!colsEmp2.some((x) => x.name === c.split(" ")[0])) sqlite.exec(`ALTER TABLE empresas ADD COLUMN ${c}`);
+  }
 }
 // Migração leve: convite de cliente direto ganha a opção de já liberar um módulo (pagamento
 // combinado por fora, ex. Pix direto pelo Instagram) — sem isso o convidado teria que pagar de novo
@@ -5999,6 +6003,7 @@ app.get("/api/empresas", blockCliente, requirePermissao("empresas", "visualizar"
       segmento: r.segmento || null,
       nicho: r.nicho || null,
       segmentoOrigem: r.segmento_origem || null,
+      folha: r.folha_situacao_em ? { ativos: r.folha_ativos, ferias: r.folha_ferias, afastados: r.folha_afastados, total: r.folha_total, motivo: r.folha_motivo || null, situacaoEm: r.folha_situacao_em } : null,
       origem: r.origem,
       createdAt: r.created_at,
       temAnexos: empresaTemAnexos(r.id),
@@ -17065,6 +17070,38 @@ function domRelGravarControle(row: {
     );
 }
 type DomRelItem = { id: string; nome: string; modificadoEm: string | null; md5?: string | null; origem: "onedrive" | "gdrive"; baixar: () => Promise<Buffer> };
+sqlite.exec(`CREATE TABLE IF NOT EXISTS folha_qtd_import (escritorio_id INTEGER PRIMARY KEY, item_id TEXT, nome TEXT, modificado_em TEXT, md5 TEXT, importado_em TEXT, empresas INTEGER)`);
+// Lê a planilha (cabeçalho "Código | Empresa | Apelido | Ativos (trabalhando) | De férias | Afastados | Total | Motivo…")
+// e grava por código do Domínio. Total vem como fórmula =SUM(D:F) → recalcula. Empresa que saiu da planilha
+// fica zerada da folha (a planilha é a foto completa do Domínio Folha naquele momento).
+function folhaQtdImportar(escritorioId: number, buf: Buffer, nome: string): number {
+  const XLSX: any = require("xlsx");
+  const wb = XLSX.read(buf, { type: "buffer" });
+  const linhas: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null });
+  const iCab = linhas.findIndex((l) => String(l?.[0] ?? "").trim().toLowerCase().startsWith("código") || String(l?.[0] ?? "").trim().toLowerCase().startsWith("codigo"));
+  if (iCab < 0) throw new Error("Cabeçalho 'Código' não encontrado na planilha.");
+  const cab = linhas[iCab].map((c: any) => String(c ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase());
+  const col = (re: RegExp) => cab.findIndex((c: string) => re.test(c));
+  const cA = col(/^ativos/), cF = col(/ferias/), cAf = col(/^afastados/), cM = col(/motivo/);
+  if (cA < 0 || cF < 0 || cAf < 0) throw new Error("Colunas Ativos/De férias/Afastados não encontradas.");
+  const sit = String(linhas.slice(0, iCab).flat().find((v: any) => /situa[çc][ãa]o/i.test(String(v ?? ""))) ?? "");
+  const mSit = /(\d{2})\/(\d{2})\/(\d{4})(?:\D+(\d{2}):(\d{2}))?/.exec(sit);
+  const situacaoEm = mSit ? `${mSit[3]}-${mSit[2]}-${mSit[1]}${mSit[4] ? ` ${mSit[4]}:${mSit[5]}` : ""}` : (/(\d{2})(\d{2})(\d{4})/.exec(nome) ? (() => { const m = /(\d{2})(\d{2})(\d{4})/.exec(nome)!; return `${m[3]}-${m[2]}-${m[1]}`; })() : new Date().toISOString().slice(0, 10));
+  const num = (v: any) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n) : 0; };
+  const upd = sqlite.prepare(`UPDATE empresas SET folha_ativos = ?, folha_ferias = ?, folha_afastados = ?, folha_total = ?, folha_motivo = ?, folha_situacao_em = ? WHERE escritorio_id = ? AND TRIM(codigo_dominio) = ?`);
+  const vistos: string[] = [];
+  let n = 0;
+  for (const l of linhas.slice(iCab + 1)) {
+    const cod = String(l?.[0] ?? "").trim().replace(/\.0+$/, "");
+    if (!/^\d+$/.test(cod)) continue;
+    const a = num(l[cA]), f = num(l[cF]), af = num(l[cAf]);
+    vistos.push(cod);
+    n += Number(upd.run(a, f, af, a + f + af, cM >= 0 && l[cM] ? String(l[cM]).trim().slice(0, 300) : null, situacaoEm, escritorioId, cod).changes);
+  }
+  if (vistos.length) sqlite.prepare(`UPDATE empresas SET folha_ativos = NULL, folha_ferias = NULL, folha_afastados = NULL, folha_total = NULL, folha_motivo = NULL, folha_situacao_em = NULL
+    WHERE escritorio_id = ? AND folha_situacao_em IS NOT NULL AND TRIM(COALESCE(codigo_dominio,'')) NOT IN (${vistos.map(() => "?").join(",")})`).run(escritorioId, ...vistos);
+  return n;
+}
 async function dominioRelatoriosSincronizar(
   escritorioId: number,
   // somenteOrigens: usado pelo poll rápido do Drive (10s) pra não mexer no OneDrive a cada rodada — sem isso,
@@ -17096,6 +17133,7 @@ async function dominioRelatoriosSincronizar(
     itens.push(...brutos.map((it) => ({ id: `onedrive:${it.id}`, nome: it.nome, modificadoEm: it.modificadoEm, origem: "onedrive" as const, baixar: () => onedrive.baixarConteudoArquivo(token.accessToken, it.id) })));
   }
   let inicioVarreduraDrive: string | null = null;
+  const folhaQtdItens: { id: string; nome: string; modificadoEm: string; md5: string | null }[] = [];
   if (credDrive) {
     inicioVarreduraDrive = new Date().toISOString();
     // No poll rápido (10s), só pergunta ao Drive o que mudou DESDE a última varredura (com 2min de folga) — a
@@ -17108,11 +17146,27 @@ async function dominioRelatoriosSincronizar(
       const q = `'${cfg.relatorios_drive_pasta_id}' in parents and trashed=false` + (desde ? ` and modifiedTime > '${desde}'` : "");
       const j: any = await driveGet(escritorioId, credDrive, "files", { q, orderBy: "modifiedTime", pageSize: "200", fields: "nextPageToken,files(id,name,modifiedTime,md5Checksum)", ...(pagina ? { pageToken: pagina } : {}) });
       // robo_empregados_/robo_empresas_: temporarios do robo da Quantidade de Funcionarios, nao sao relatorio de cliente.
+      for (const f of j.files || []) if (/^quantidade_de_funcionarios_.*\.xlsx$/i.test(f.name)) folhaQtdItens.push({ id: f.id, nome: f.name, modificadoEm: f.modifiedTime, md5: f.md5Checksum || null });
       for (const f of j.files || []) if (/\.pdf$/i.test(f.name) && !/^robo_(empregados|empresas)_/i.test(f.name)) itens.push({ id: `gdrive:${f.id}`, nome: f.name, modificadoEm: f.modifiedTime, md5: f.md5Checksum || null, origem: "gdrive", baixar: () => driveBaixar(escritorioId, credDrive, f.id) });
       pagina = j.nextPageToken;
     } while (pagina);
   }
   if (opts.dryRun && opts.limite) itens = itens.slice(0, opts.limite);
+  // Planilha de Quantidade de Funcionários: pega a mais recente da pasta e, se mudou (data/MD5), alimenta a
+  // coluna "Folha de Pagamento" das empresas (Empresas › Relatório empresas). Mesmo poll dos relatórios.
+  if (!opts.dryRun && credDrive && folhaQtdItens.length) {
+    const ult = folhaQtdItens.sort((a, b) => (a.modificadoEm < b.modificadoEm ? 1 : -1))[0];
+    const st = sqlite.prepare(`SELECT item_id, modificado_em, md5 FROM folha_qtd_import WHERE escritorio_id = ?`).get(escritorioId) as any;
+    if (!st || st.item_id !== ult.id || st.modificado_em !== ult.modificadoEm || (ult.md5 && st.md5 !== ult.md5)) {
+      try {
+        const n = folhaQtdImportar(escritorioId, await driveBaixar(escritorioId, credDrive, ult.id), ult.nome);
+        sqlite.prepare(`INSERT INTO folha_qtd_import (escritorio_id, item_id, nome, modificado_em, md5, importado_em, empresas) VALUES (?, ?, ?, ?, ?, datetime('now'), ?)
+          ON CONFLICT(escritorio_id) DO UPDATE SET item_id = excluded.item_id, nome = excluded.nome, modificado_em = excluded.modificado_em, md5 = excluded.md5, importado_em = excluded.importado_em, empresas = excluded.empresas`)
+          .run(escritorioId, ult.id, ult.nome, ult.modificadoEm, ult.md5, n);
+        console.log(`[folha qtd] ${ult.nome}: ${n} empresa(s) atualizada(s).`);
+      } catch (e: any) { console.error(`[folha qtd] ${ult.nome}:`, e.message); }
+    }
+  }
 
   // Reconciliação: SÓ numa leitura completa (não no poll rápido do Drive, que só olha o que mudou nos
   // últimos minutos — comparar contra ele apagaria pendência válida por engano). Se um arquivo que
