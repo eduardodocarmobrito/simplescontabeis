@@ -30194,12 +30194,14 @@ async function renderCfgPrefeituraRedencao(box){
     <div class="card" style="max-width:980px;">
       <h3 style="margin-top:0;">🏛️ Portal Empresa Digital — Prefeitura de Redenção</h3>
       <p class="subtitle" style="margin-bottom:12px;">CNPJ e senha de acesso de cada empresa ao portal da prefeitura. O robô usa para consultar e baixar Alvará, Licença Sanitária e os boletos de renovação. A senha fica cifrada e não aparece de novo na tela.</p>
-      <div class="row" style="gap:12px; flex-wrap:wrap; align-items:flex-end;">
-        <div class="field" style="flex:2; min-width:280px;"><label>Empresa</label>
+      <div>
+        <div class="field"><label>Empresa</label>
           <input id="prBusca" placeholder="Buscar empresa (nome ou CNPJ)…" autocomplete="off" ${podeEditar?'':'disabled'}>
-          <select id="prEmpresa" size="5" style="margin-top:6px; width:100%;" ${podeEditar?'':'disabled'}>${ativas.map(e=>`<option value="${e.id}" data-cnpj="${esc(String(e.cnpj||'').replace(/\D/g,''))}" data-busca="${esc(normalizaTxt(e.nome+' '+(e.cnpj||'')+' '+String(e.cnpj||'').replace(/\D/g,'')))}">${esc(empresaComboLabel?empresaComboLabel(e):e.nome)}</option>`).join('')}</select></div>
-        <div class="field" style="width:200px;"><label>CNPJ de acesso</label><input id="prCnpj" inputmode="numeric" autocomplete="off" ${podeEditar?'':'disabled'}></div>
-        <div class="field" style="width:200px;"><label>Senha do portal</label><input id="prSenha" type="password" autocomplete="new-password" ${podeEditar?'':'disabled'}></div>
+          <select id="prEmpresa" size="12" style="margin-top:6px; width:100%; min-height:260px;" ${podeEditar?'':'disabled'}>${ativas.map(e=>`<option value="${e.id}" data-cnpj="${esc(String(e.cnpj||'').replace(/\D/g,''))}" data-busca="${esc(normalizaTxt(e.nome+' '+(e.cnpj||'')+' '+String(e.cnpj||'').replace(/\D/g,'')))}">${esc(empresaComboLabel?empresaComboLabel(e):e.nome)}</option>`).join('')}</select></div>
+      </div>
+      <div class="row" style="gap:12px; flex-wrap:wrap;">
+        <div class="field" style="width:240px;"><label>CNPJ de acesso</label><input id="prCnpj" inputmode="numeric" autocomplete="off" ${podeEditar?'':'disabled'}></div>
+        <div class="field" style="width:280px;"><label>Senha do portal</label><div style="position:relative;"><input id="prSenha" type="password" autocomplete="new-password" style="padding-right:40px;" ${podeEditar?'':'disabled'}><button type="button" id="prOlho" title="Mostrar/ocultar senha" style="position:absolute; right:6px; top:50%; transform:translateY(-50%); background:none; border:0; cursor:pointer; font-size:16px; padding:4px;">👁️</button></div></div>
       </div>
       ${podeEditar?`<div class="row" style="gap:8px;"><button class="btn primary" id="prSalvar" disabled>Salvar</button><button class="btn" id="prCancelar" disabled>Cancelar</button></div>`:''}
       <h4 style="margin:18px 0 6px;">Empresas com acesso cadastrado (${configs.length})</h4>
@@ -30216,6 +30218,7 @@ async function renderCfgPrefeituraRedencao(box){
   g('prEmpresa').addEventListener('change', ()=>{ const o = g('prEmpresa').selectedOptions[0]; const c = configs.find(x=>String(x.empresaId)===g('prEmpresa').value); g('prCnpj').value = fmtC(c ? c.cnpjLogin : (o?.dataset.cnpj||'')); g('prSenha').value=''; g('prSenha').placeholder = c ? '•••• já cadastrada — digite para trocar' : ''; sync(); });
   g('prCnpj').addEventListener('input', ()=>{ g('prCnpj').value = fmtC(g('prCnpj').value); sync(); });
   g('prSenha').addEventListener('input', sync);
+  g('prOlho').addEventListener('click', ()=>{ const s=g('prSenha'); const ver = s.type==='password'; s.type = ver?'text':'password'; g('prOlho').textContent = ver?'🙈':'👁️'; });
   g('prCancelar').addEventListener('click', ()=>renderCfgPrefeituraRedencao(box));
   g('prSalvar').addEventListener('click', async ()=>{
     const empresaId = g('prEmpresa').value, cnpjLogin = g('prCnpj').value.replace(/\D/g,''), senha = g('prSenha').value;
