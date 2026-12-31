@@ -18357,11 +18357,12 @@ async function renderFinMovTodos(){
     <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
       ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}<span style="width:10px;"></span>${chip('avencer')}${chip('vencidos')}
     </div>
-    <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 380px);">
+    <div class="kpi-grid" id="movRodape" style="margin-bottom:14px;"></div>
+    <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 300px); min-height:320px;">
       <table class="data-table"><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Emissão</th><th>Vencimento</th><th>Data baixa</th><th style="text-align:right;">Valor</th><th style="text-align:right;">Baixado</th><th style="text-align:right;">Saldo</th><th>Conta</th><th>Situação</th><th>Descrição</th><th></th></tr></thead>
         <tbody id="movTbody"><tr><td colspan="16"><div class="empty-state">Carregando…</div></td></tr></tbody></table>
     </div>
-    <div class="card" id="movRodape" style="margin-top:12px; display:flex; gap:24px; flex-wrap:wrap; justify-content:space-between; padding:14px 20px;"></div>`;
+`;
   setupDatePicker('movDe','movDe_text'); setupDatePicker('movAte','movAte_text');
   const ROT = { pendentes:'Pendentes', baixados:'Baixados', receitas:'Receitas', despesas:'Despesas', avencer:'A vencer', vencidos:'Vencidos' };
   const ligado = k => k==='avencer' ? f.prazo==='avencer' : k==='vencidos' ? f.prazo==='vencidos' : !!f[k];
@@ -18397,9 +18398,15 @@ async function renderFinMovTodos(){
     tb.querySelectorAll('[data-movabrir]').forEach(b=>b.addEventListener('click', ()=>{ const alvo = b.dataset.movabrir==='receber' ? FIN_RECEBER_EMPRESA_FILTRO : FIN_PAGAR_EMPRESA_FILTRO; const it = itens.find(x=>!x._hon && x._tipo===b.dataset.movabrir && String(x.id)===b.dataset.movid); alvo.busca = it ? (finNumeroNf(it)!=='—' ? finNumeroNf(it) : (it.clienteNome||it.fornecedor||'')) : ''; alvo.situacao=''; if(it && it.empresaId) FIN_EMPRESA_SELECIONADA = it.empresaId; FIN_MOV_MODO = b.dataset.movabrir; renderFinTabs(); }));
     const soma = (arr,fn)=>arr.reduce((s,i)=>s+fn(i),0);
     const rec = vis.filter(i=>i._tipo==='receber'), desp = vis.filter(i=>i._tipo==='pagar');
-    const tRec = soma(rec,i=>i.valor||0), tDesp = soma(desp,i=>i.valor||0), tBx = soma(vis,finBaixado), tAberto = soma(vis,i=>Math.max(0,(i.valor||0)-finBaixado(i)));
-    const bloco = (l,v,cor)=>`<div><div style="font-size:11px; color:var(--ink-soft);">${l}</div><div style="font-size:17px; font-weight:700; white-space:nowrap; ${cor?'color:'+cor+';':''}">${fmtMoney(v)}</div></div>`;
-    document.getElementById('movRodape').innerHTML = bloco('↘ Receita', tRec, '#059669') + bloco('↖ Despesa', tDesp, 'var(--debit)') + bloco('Saldo', tRec-tDesp, (tRec-tDesp)<0?'var(--debit)':'') + bloco('Total baixado', tBx) + bloco('Total em aberto', tAberto) + `<div><div style="font-size:11px; color:var(--ink-soft);">Títulos</div><div style="font-size:17px; font-weight:700;">${vis.length}</div></div>`;
+    // Totais no topo: acompanham os filtros aplicados (o que está na grade é o que está somado).
+    const aberto = i=>Math.max(0,(i.valor||0)-finBaixado(i));
+    const tRec = soma(rec,i=>i.valor||0), tDesp = soma(desp,i=>i.valor||0), aRec = soma(rec,aberto), aDesp = soma(desp,aberto);
+    const kpi = (l,v,sub,cor)=>`<div class="kpi"><div class="eyebrow">${l}</div><div class="val" ${cor?`style="color:${cor};"`:''}>${fmtMoney(v)}</div><div class="sub">${sub}</div></div>`;
+    document.getElementById('movRodape').innerHTML =
+      kpi('A receber', tRec, `${rec.length} título(s) · em aberto ${fmtMoney(aRec)} · baixado ${fmtMoney(tRec-aRec)}`, '#059669') +
+      kpi('A pagar', tDesp, `${desp.length} título(s) · em aberto ${fmtMoney(aDesp)} · baixado ${fmtMoney(tDesp-aDesp)}`, 'var(--debit)') +
+      kpi('Total em aberto', aRec-aDesp, `a receber ${fmtMoney(aRec)} − a pagar ${fmtMoney(aDesp)}`, (aRec-aDesp)<0?'var(--debit)':'') +
+      kpi('Saldo (receitas − despesas)', tRec-tDesp, `${vis.length} título(s) na lista`, (tRec-tDesp)<0?'var(--debit)':'');
   }
   function pintarContas(){
     const sel = document.getElementById('movConta'); if(!sel) return;
