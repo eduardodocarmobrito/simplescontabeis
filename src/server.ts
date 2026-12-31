@@ -31250,7 +31250,8 @@ function honAsaasCfgPublica(cfg: any) {
     geracaoAutomatica: !!cfg.geracao_automatica, diaGeracao: Number(cfg.dia_geracao) || 1, ultimaGeracao: cfg.ultima_geracao || "", multaPercentual: Number(cfg.multa_percentual) || 0, jurosPercentual: Number(cfg.juros_percentual) || 0, avisoAsaas: !!cfg.aviso_asaas,
     envioBoleto: !!cfg.envio_boleto, envioWhatsapp: !!cfg.envio_whatsapp, envioEmail: !!cfg.envio_email, avisoVencimento: !!cfg.aviso_vencimento, avisoAtrasoDias: Number(cfg.aviso_atraso_dias) || 0,
     protestoAtivo: !!cfg.protesto_ativo, protestoDias: Number(cfg.protesto_dias) || 30, protestoValorMinimo: Number(cfg.protesto_valor_minimo) || 0,
-    naoNegativar: (sqlite.prepare(`SELECT h.empresa_id FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND h.nao_negativar = 1`).all(cfg.escritorio_id) as any[]).map((x) => x.empresa_id) };
+    naoNegativar: (sqlite.prepare(`SELECT h.empresa_id FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND h.nao_negativar = 1`).all(cfg.escritorio_id) as any[]).map((x) => x.empresa_id),
+    empresasHonorarios: (sqlite.prepare(`SELECT e.id, e.nome, e.cnpj, (COALESCE(e.cep,'') <> '' AND COALESCE(e.endereco,'') <> '') temEndereco FROM honorarios h JOIN empresas e ON e.id = h.empresa_id WHERE e.escritorio_id = ? AND e.ativo = 1 AND h.ativo = 1 ORDER BY e.nome`).all(cfg.escritorio_id) as any[]) };
 }
 // Histórico dos envios automáticos (últimos 300) — pra conferir quem recebeu e quem ficou sem contato.
 app.get("/api/financeiro/honorarios-asaas/envios", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {

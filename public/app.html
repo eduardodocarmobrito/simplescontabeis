@@ -21246,7 +21246,29 @@ async function honAsaasCardRender(){
         <div class="field" style="width:220px;"><label>Dias após o vencimento</label><input id="haProtDias" type="number" min="5" max="365" value="${c.protestoDias}" ${admin?dis:'disabled'}></div>
         <div class="field" style="width:220px;"><label>Valor mínimo (R$)</label><input id="haProtMin" inputmode="decimal" value="${String(c.protestoValorMinimo).replace('.',',')}" ${admin?dis:'disabled'}></div>
       </div>
-      <div style="font-size:12px; color:var(--ink-soft);">Antes de pedir, o sistema simula no Asaas (que confere se pode e cobra a taxa dele). Exige CEP e endereço no cadastro da empresa. Pago o boleto, o Asaas retira a negativação. Só o Administrador altera. ${c.naoNegativar.length?`${c.naoNegativar.length} empresa(s) marcadas para não negativar.`:''}</div>
+      <div style="font-size:12px; color:var(--ink-soft);">Antes de pedir, o sistema simula no Asaas (que confere se pode e cobra a taxa dele). Exige CEP e endereço no cadastro da empresa. Pago o boleto, o Asaas retira a negativação. Só o Administrador altera.</div>
+      <details style="margin-top:8px; padding:10px 12px; border:1px solid var(--rule); border-radius:10px;" open>
+        <summary style="cursor:pointer; font-weight:600;">📋 Instrução de protesto — conferência do Financeiro</summary>
+        <div style="font-size:13px; line-height:1.55; margin-top:8px;">
+          <b>Regra do escritório:</b> boleto de honorários vencido há <b>${c.protestoDias} dias</b> ou mais${c.protestoValorMinimo?`, de valor a partir de <b>${fmtMoney(c.protestoValorMinimo)}</b>`:''}, sem pagamento, é negativado no Serasa pelo Asaas${c.protestoAtivo?' <b>automaticamente</b>':' (hoje: <b>automático desligado</b> — só pelo botão "Negativar" no lançamento)'}.<br>
+          <b>Antes de o prazo vencer (entre o dia 1 e o dia ${c.protestoDias} de atraso), o Financeiro confere:</b>
+          <ol style="margin:6px 0 6px 18px; padding:0;">
+            <li>O cliente recebeu o boleto e os lembretes (veja o Histórico de envios abaixo). "Sem contato" = corrigir o cadastro e reenviar.</li>
+            <li>O pagamento não foi feito por fora (Pix direto, dinheiro, depósito). Se foi, dê a baixa no lançamento — sem baixa, ele será negativado.</li>
+            <li>Não existe acordo, renegociação, contestação do valor ou serviço em discussão. Se existir, marque a empresa em "Não negativar" abaixo.</li>
+            <li>Valor e vencimento estão corretos e o boleto é do CNPJ/CPF certo.</li>
+            <li>O cadastro da empresa tem CEP e endereço (o Serasa exige). As empresas sem endereço aparecem com ⚠️ na lista abaixo.</li>
+            <li>Mande um último aviso ao cliente informando a data em que será negativado.</li>
+          </ol>
+          <b>Depois de negativado:</b> se o cliente pagar o boleto, o Asaas retira a negativação sozinho. Pagou por fora ou fez acordo → o Administrador clica em "Retirar" no lançamento e depois dá a baixa. Situação aparece na etiqueta ⚖️ do lançamento. Retirada indevida ou negativação de cliente que já pagou gera risco de dano moral — na dúvida, não negative e fale com o Administrador.
+        </div>
+      </details>
+      <div class="field" style="margin-top:10px;"><label>Não negativar estas empresas (${c.naoNegativar.length} marcada(s))</label>
+        <input id="haNegBusca" placeholder="Buscar empresa (nome ou CNPJ)…" ${admin?'':'disabled'}>
+        <div id="haNegLista" style="max-height:200px; overflow:auto; border:1px solid var(--rule); border-radius:8px; padding:6px 8px; margin-top:6px; font-size:13px;">
+          ${(c.empresasHonorarios||[]).map(e=>`<label class="checkbox-row" data-busca="${esc((e.nome+' '+(e.cnpj||'')+' '+(e.cnpj||'').replace(/\D/g,'')).toLowerCase())}" style="margin:2px 0;"><input type="checkbox" class="haNeg" value="${e.id}" ${c.naoNegativar.includes(e.id)?'checked':''} ${admin?dis:'disabled'}> ${esc(e.nome)}${e.temEndereco?'':' <span title="Sem CEP/endereço no cadastro — o Serasa exige" style="color:#b9770e;">⚠️ sem endereço</span>'}</label>`).join('') || '<span style="color:var(--ink-soft)">Nenhuma empresa com honorário ativo.</span>'}
+        </div>
+      </div>
       ${podeEditar?`<div class="row" style="margin-top:10px; gap:8px;"><button class="btn primary" id="haSalvar" disabled>Salvar regras dos boletos</button><button class="btn" id="haCancelar" disabled>Cancelar</button></div>`:''}
       <h4 style="margin:18px 0 6px;">Histórico de envios</h4><div id="haEnvios" style="font-size:12px;">Carregando…</div>
     </div>`;
@@ -21257,8 +21279,13 @@ async function honAsaasCardRender(){
   }).catch(()=>{});
   const haIds = ['haAuto','haDia','haMulta','haJuros','haAviso','haEnvio','haAvisoVenc','haAtrasoDias','haWhats','haEmail','haProt','haProtDias','haProtMin'];
   const haVal = id => { const el = document.getElementById(id); return el ? (el.type==='checkbox' ? el.checked : el.value) : null; };
-  const haIni = JSON.stringify(haIds.map(haVal));
-  const haSync = ()=>{ const mud = JSON.stringify(haIds.map(haVal)) !== haIni; ['haSalvar','haCancelar'].forEach(i=>{ const b=document.getElementById(i); if(b) b.disabled=!mud; }); };
+  const haNegIds = ()=>[...document.querySelectorAll('.haNeg:checked')].map(x=>Number(x.value));
+  const haSnap = ()=>JSON.stringify([haIds.map(haVal), haNegIds()]);
+  const haIni = haSnap();
+  document.querySelectorAll('.haNeg').forEach(el=>el.addEventListener('change',()=>haSync()));
+  const negBusca = document.getElementById('haNegBusca');
+  if(negBusca) negBusca.addEventListener('input', ()=>{ const q = negBusca.value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim(), qd = q.replace(/\D/g,''); document.querySelectorAll('#haNegLista [data-busca]').forEach(l=>{ const t = l.dataset.busca.normalize('NFD').replace(/[\u0300-\u036f]/g,''); l.style.display = !q || t.includes(q) || (qd && t.includes(qd)) ? '' : 'none'; }); });
+  const haSync = ()=>{ const mud = haSnap() !== haIni; ['haSalvar','haCancelar'].forEach(i=>{ const b=document.getElementById(i); if(b) b.disabled=!mud; }); };
   haIds.forEach(id=>{ const el=document.getElementById(id); if(el){ el.addEventListener('input',haSync); el.addEventListener('change',haSync); } });
   const cancelarHa = document.getElementById('haCancelar'); if(cancelarHa) cancelarHa.addEventListener('click', ()=>honAsaasCardRender());
   const conectar = document.getElementById('haConectar');
@@ -21279,7 +21306,7 @@ async function honAsaasCardRender(){
     try{
       const body = { geracaoAutomatica: g('haAuto').checked, diaGeracao: Number(g('haDia').value)||1, multaPercentual: g('haMulta').value, jurosPercentual: g('haJuros').value, avisoAsaas: g('haAviso').checked,
         envioBoleto: g('haEnvio').checked, avisoVencimento: g('haAvisoVenc').checked, avisoAtrasoDias: Number(g('haAtrasoDias').value)||0, envioWhatsapp: g('haWhats').checked, envioEmail: g('haEmail').checked };
-      if(admin) Object.assign(body, { protestoAtivo: g('haProt').checked, protestoDias: Number(g('haProtDias').value), protestoValorMinimo: g('haProtMin').value });
+      if(admin) Object.assign(body, { protestoAtivo: g('haProt').checked, protestoDias: Number(g('haProtDias').value), protestoValorMinimo: g('haProtMin').value, naoNegativar: haNegIds() });
       await api('/financeiro/honorarios-asaas/config', { method:'PUT', body });
       toast('Regras salvas.','ok');
     }catch(e){ toast(e.message,'err'); }
