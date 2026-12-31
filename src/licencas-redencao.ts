@@ -26,11 +26,26 @@ export class LoginRedencaoFalhouError extends Error {}
 
 export async function abrirNavegadorRedencao(): Promise<any> {
   const { chromium } = require("playwright");
-  return chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  // O portal bloqueia IP estrangeiro (403 para a VPS) — sai pelo mesmo túnel brasileiro da SEFA (liberado em 2026-12-31).
+  const proxy = (process.env.SEFA_PROXY || "").trim();
+  return chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(proxy ? { proxy: { server: proxy } } : {}) });
+}
+
+// Traduz qualquer falha técnica numa mensagem clara: o que houve e onde resolver.
+export function erroClaroRedencao(e: any): string {
+  const m = String(e?.message || e || "");
+  if (e instanceof LoginRedencaoFalhouError) return m;
+  if (/ERR_SOCKS|ERR_PROXY|ERR_TUNNEL/i.test(m)) return "Sem conexão com o túnel do Brasil (o portal da prefeitura só aceita acesso de dentro do país). Problema no servidor — avise o suporte do sistema.";
+  if (/403|Forbidden/i.test(m)) return "O portal da prefeitura bloqueou o acesso do nosso servidor (erro 403). Problema no servidor — avise o suporte do sistema.";
+  if (/ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ECONNRESET|ENOTFOUND/i.test(m)) return "Não consegui conectar ao portal da prefeitura (fora do ar ou instável). Tente de novo mais tarde.";
+  if (/Timeout|timed out/i.test(m)) return "O portal da prefeitura demorou demais para responder (lento ou fora do ar). Tente de novo mais tarde; se repetir, confira se o portal abre no navegador.";
+  return "Falha inesperada ao consultar o portal da prefeitura: " + m.split("\n")[0].slice(0, 200);
 }
 
 async function logar(page: any, cnpj: string, senha: string): Promise<void> {
-  await page.goto(URL_LOGIN, { waitUntil: "networkidle", timeout: 30000 });
+  const resp = await page.goto(URL_LOGIN, { waitUntil: "networkidle", timeout: 40000 });
+  if (resp && resp.status() === 403) throw new Error("403 Forbidden");
+  if (resp && resp.status() >= 500) throw new Error(`ERR_CONNECTION portal respondeu ${resp.status()}`);
   await page.waitForTimeout(1200);
   await page.click("text=CNPJ");
   await page.waitForTimeout(300);
@@ -44,7 +59,8 @@ async function logar(page: any, cnpj: string, senha: string): Promise<void> {
   await page.click("#botaoCapcthaCnpj");
   await page.waitForTimeout(3500);
   if (!/\/empresadigital\/(home\.jsf|pages\/)/.test(page.url())) {
-    throw new LoginRedencaoFalhouError("Não consegui entrar no portal da prefeitura — confira o CNPJ e a senha.");
+    const aviso = await page.evaluate(() => (document.querySelector(".ui-messages-error, .ui-growl-message, .alert-danger, .ui-message-error")?.textContent || "").trim()).catch(() => "");
+    throw new LoginRedencaoFalhouError(`O portal da prefeitura recusou o login${aviso ? ` ("${aviso.slice(0, 150)}")` : ""}. Confira o CNPJ e a senha em Configurações › Portal Prefeitura (Redenção) — teste a mesma senha no site da prefeitura.`);
   }
 }
 

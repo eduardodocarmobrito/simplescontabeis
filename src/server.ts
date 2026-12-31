@@ -19589,8 +19589,10 @@ async function licencaRedencaoConsultarEmpresa(
     sqlite.prepare(`UPDATE empresa_licenca_redencao_config SET ultima_consulta_em = datetime('now'), ultimo_erro = NULL WHERE empresa_id = ?`).run(empresa.id);
     return { ok: true, novos };
   } catch (e: any) {
-    sqlite.prepare(`UPDATE empresa_licenca_redencao_config SET ultima_consulta_em = datetime('now'), ultimo_erro = ? WHERE empresa_id = ?`).run(e.message, empresa.id);
-    return { ok: false, novos: 0, erro: e.message };
+    const msg = licencasRedencao.erroClaroRedencao(e);
+    console.error(`[licencas-redencao] ${empresa.nome}: ${String(e?.message || e).split("\n")[0]}`);
+    sqlite.prepare(`UPDATE empresa_licenca_redencao_config SET ultima_consulta_em = datetime('now'), ultimo_erro = ? WHERE empresa_id = ?`).run(msg, empresa.id);
+    return { ok: false, novos: 0, erro: msg };
   }
 }
 // Progresso em memória do "Executar agora" (geral) — por escritório, pra um botão poder acompanhar
