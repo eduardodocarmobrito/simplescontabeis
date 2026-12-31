@@ -30186,6 +30186,12 @@ async function renderCfgBuscas(box){
 }
 // Acesso ao Portal Empresa Digital (Prefeitura de Redenção-PA) por empresa: CNPJ + senha da PRÓPRIA empresa,
 // guardada cifrada (nunca volta pra tela). Mesma credencial da aba Licenças da empresa — aqui fica tudo num lugar só.
+// Erro técnico antigo (gravado antes das mensagens claras) → linguagem simples, dizendo o que fazer.
+function prErroFacil(m){
+  if(!m) return '';
+  if(/page\.|locator|Call log|Timeout \d+ms|net::|ERR_/i.test(m)) return 'O portal da prefeitura não respondeu na última tentativa. Clique em "Consultar agora" para tentar de novo.';
+  return m;
+}
 async function renderCfgPrefeituraRedencao(box){
   const podeEditar = can('empresas','editar');
   const [{ items: configs }, { items: empresas }, { items: taxas }] = await Promise.all([ api('/licenca-redencao/configs'), api('/empresas'), api('/licenca-redencao/taxas') ]);
@@ -30205,10 +30211,15 @@ async function renderCfgPrefeituraRedencao(box){
       </div>
       ${podeEditar?`<div class="row" style="gap:8px;"><button class="btn primary" id="prSalvar" disabled>Salvar</button><button class="btn" id="prCancelar" disabled>Cancelar</button></div>`:''}
       <h4 style="margin:18px 0 6px;">Empresas com acesso cadastrado (${configs.length})</h4>
-      <div id="prLista">${configs.length ? `<table class="table"><thead><tr><th>Empresa</th><th>CNPJ de acesso</th><th>Última consulta</th><th>Situação</th><th></th></tr></thead><tbody>${configs.map(c=>`<tr>
-        <td>${esc(c.nome)}</td><td>${esc(fmtCnpjCpf(c.cnpjLogin))}</td><td>${c.ultimaConsultaEm?esc(fmtDateHora(c.ultimaConsultaEm)):'—'}</td>
-        <td>${(c.ultimoErro||c.extratoErro)?`<span style="color:var(--debit)">${esc(c.ultimoErro||c.extratoErro)}</span>`:(c.ultimaConsultaEm?'✅ ok':'aguardando 1ª consulta')}</td>
-        <td style="white-space:nowrap;">${podeEditar?`<button class="btn small" data-pr-consultar="${c.empresaId}">Consultar agora</button> <button class="btn small danger" data-pr-remover="${c.empresaId}">Remover</button>`:''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty-state">Nenhuma empresa com acesso cadastrado ainda.</div>'}</div>
+      <div id="prLista">${configs.length ? configs.map(c=>{ const erro = prErroFacil(c.ultimoErro||c.extratoErro); return `<div style="border:1px solid var(--rule); border-radius:10px; padding:12px 14px; margin-bottom:8px; display:flex; gap:16px; align-items:center; flex-wrap:wrap;">
+        <div style="flex:1; min-width:280px; line-height:1.7; font-size:13px;">
+          <div style="font-weight:600; font-size:14px;">${esc(c.nome)}</div>
+          <div><span style="color:var(--ink-soft)">CNPJ de acesso:</span> <span style="white-space:nowrap;">${esc(fmtCnpjCpf(c.cnpjLogin))}</span></div>
+          <div><span style="color:var(--ink-soft)">Última consulta:</span> ${c.ultimaConsultaEm?esc(fmtDateHora(c.ultimaConsultaEm)):'ainda não consultado'}</div>
+          <div><span style="color:var(--ink-soft)">Situação:</span> ${erro?`<span style="color:var(--debit)">❌ ${esc(erro)}</span>`:(c.ultimaConsultaEm?'<span style="color:var(--credit)">✅ Acesso funcionando</span>':'Aguardando a primeira consulta')}</div>
+        </div>
+        ${podeEditar?`<div style="display:flex; gap:8px; white-space:nowrap;"><button class="btn small" data-pr-consultar="${c.empresaId}">Consultar agora</button><button class="btn small danger" data-pr-remover="${c.empresaId}">Remover</button></div>`:''}
+      </div>`; }).join('') : '<div class="empty-state">Nenhuma empresa com acesso cadastrado ainda.</div>'}</div>
       <h4 style="margin:18px 0 6px;">Taxas de alvará e vigilância sanitária no portal (${taxas.filter(x=>!x.quitada).length} em aberto)</h4>
       <div style="font-size:12px; color:var(--ink-soft); margin-bottom:6px;">Atualiza sozinho, sem clicar: de 02/01 a 31/03 (época da renovação) o robô entra no portal todo dia, a partir das 7h, lê o Extrato Financeiro e procura o alvará novo de cada empresa cadastrada acima.</div>
       ${taxas.length ? `<div style="max-height:360px; overflow:auto;"><table class="table"><thead><tr><th>Empresa</th><th>Taxa</th><th>Processo</th><th>Vencimento</th><th>Valor</th><th>Situação</th></tr></thead><tbody>${taxas.map(x=>`<tr>
