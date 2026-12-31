@@ -18342,6 +18342,7 @@ async function renderFinMovTodos(){
   const box = document.getElementById('finContent');
   const empresas = await empresasAtivas();
   const f = FIN_MOV_FILTRO;
+  f.prazo = ''; // os filtros "A vencer"/"Vencidos" saíram da tela: nada fica preso de uma visita anterior
   const chip = (k,l)=>`<span class="tag movChip" data-movchip="${k}" style="cursor:pointer; user-select:none; padding:6px 12px; border-radius:999px; font-size:13px;"></span>`;
   box.innerHTML = `
     <div class="row" style="margin-bottom:12px; align-items:flex-end; gap:10px; flex-wrap:wrap;">
@@ -18355,7 +18356,7 @@ async function renderFinMovTodos(){
       ${can('financeiro','postar')?`<button class="btn primary" id="movNovoReceber" title="Lançar manualmente um título a receber">+ Lançar a receber</button><button class="btn primary" id="movNovoPagar" title="Lançar manualmente um título a pagar">+ Lançar a pagar</button>`:''}
     </div>
     <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
-      ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}<span style="width:10px;"></span>${chip('avencer')}${chip('vencidos')}
+      ${chip('pendentes')}${chip('baixados')}<span style="width:10px;"></span>${chip('receitas')}${chip('despesas')}
     </div>
     <div class="kpi-grid" id="movRodape" style="margin-bottom:14px;"></div>
     <div class="card" style="padding:0; overflow:auto; max-height:calc(100vh - 300px); min-height:320px;">
