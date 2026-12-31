@@ -27972,8 +27972,12 @@ app.get("/api/financeiro/empresas/:empresaId/relatorios/csv", blockCliente, requ
 // (nem na grade nem nos totais). Serve pra deixar de fora o passado que não é cobrança de verdade. Um por escritório.
 try { sqlite.exec(`ALTER TABLE escritorios ADD COLUMN fin_mov_corte TEXT`); } catch { /* já existe */ }
 app.get("/api/financeiro/mov-corte", blockCliente, requirePermissao("financeiro", "visualizar"), (req, res) => {
-  const r = sqlite.prepare(`SELECT fin_mov_corte FROM escritorios WHERE id = ?`).get((req as any).user.escritorioId) as any;
-  res.json({ desde: r?.fin_mov_corte && /^\d{4}-\d{2}-\d{2}$/.test(r.fin_mov_corte) ? r.fin_mov_corte : null });
+  const user = (req as any).user;
+  const r = sqlite.prepare(`SELECT fin_mov_corte, empresa_id, cnpj FROM escritorios WHERE id = ?`).get(user.escritorioId) as any;
+  // Empresa do PRÓPRIO escritório (mesmo CNPJ do escritório): a Movimentação Financeira já abre filtrada nela.
+  const cnpjEsc = String(r?.cnpj || "").replace(/\D/g, "");
+  const propria = (cnpjEsc ? (sqlite.prepare(`SELECT id FROM empresas WHERE escritorio_id = ? AND replace(replace(replace(cnpj,'.',''),'/',''),'-','') = ? ORDER BY ativo DESC, id LIMIT 1`).get(user.escritorioId, cnpjEsc) as any)?.id : null) || r?.empresa_id || null;
+  res.json({ desde: r?.fin_mov_corte && /^\d{4}-\d{2}-\d{2}$/.test(r.fin_mov_corte) ? r.fin_mov_corte : null, empresaEscritorioId: propria && podeAcessarEmpresa(user, propria) ? propria : null });
 });
 app.put("/api/financeiro/mov-corte", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const bruto = String(req.body?.desde || "").trim();

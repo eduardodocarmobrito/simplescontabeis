@@ -18635,6 +18635,9 @@ async function renderFinMovTodos(){
     finTituloEmp(); carregar(); });
   function finTituloEmp(){ const el=document.getElementById('finTituloEmp'); if(!el) return; const e=f.empresa==='todas'?null:empresas.find(x=>x.id===f.empresa);
     el.innerHTML = e ? '— '+esc(e.nome)+(typeof matrizFilialHtmlPorId==='function'?' '+matrizFilialHtmlPorId(e.id):'') : '— Todas as empresas'; }
+  // Ao entrar no sistema o Financeiro abre sempre filtrado na empresa do próprio escritório (o usuário pode trocar depois).
+  if(f.empresa==null){ try{ const r = await api('/financeiro/mov-corte'); f.empresa = r.empresaEscritorioId || 'todas'; }catch(_){ f.empresa = 'todas'; } if(f.empresa!=='todas') FIN_EMPRESA_SELECIONADA = f.empresa; }
+  if(!document.getElementById('finMovEmpresaCombo')) return;
   if(f.empresa!=='todas' && !empresas.some(e=>e.id===f.empresa)) f.empresa = 'todas';
   { const combo = document.getElementById('finMovEmpresaCombo'); combo.querySelector('.combo-input').value = f.empresa==='todas' ? 'Todas as empresas' : (empresas.find(e=>e.id===f.empresa)||{}).nome||''; combo.querySelector('.combo-value').value = f.empresa; }
   finTituloEmp(); pintarChips(); carregar();
@@ -19965,7 +19968,7 @@ async function renderMinhaAssinatura(moduloFiltro){
 // ===================== Financeiro =====================
 let FIN_TAB='lancamentos';
 let FIN_MOV_MODO='todos'; // todos | receber | pagar | honorarios
-let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'', conta:'', empresa:'todas' };
+let FIN_MOV_FILTRO = { pendentes:true, baixados:false, receitas:true, despesas:true, prazo:'', dataDe:'', dataAte:'', busca:'', conta:'', empresa:null };  // empresa null = ainda não escolhida nesta sessão → abre na empresa do próprio escritório
 async function pageFinanceiro(){
   main().innerHTML = `
     <h1>Financeiro<span id="finTituloEmp" style="font-size:.55em; font-weight:600; color:var(--muted); margin-left:12px;"></span></h1>
