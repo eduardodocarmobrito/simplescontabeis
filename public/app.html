@@ -18429,12 +18429,31 @@ async function renderFinMovTodos(){
     // Totais no topo: acompanham os filtros aplicados (o que está na grade é o que está somado).
     const aberto = i=>Math.max(0,(i.valor||0)-finBaixado(i));
     const tRec = soma(rec,i=>i.valor||0), tDesp = soma(desp,i=>i.valor||0), aRec = soma(rec,aberto), aDesp = soma(desp,aberto);
-    const kpi = (l,v,sub,cor)=>`<div class="kpi"><div class="eyebrow">${l}</div><div class="val" ${cor?`style="color:${cor};"`:''}>${fmtMoney(v)}</div><div class="sub">${sub}</div></div>`;
+    const kpi = (l,v,sub,cor)=>`<div class="kpi" data-movkpi="${l}" style="cursor:pointer;" title="Clique para ver os títulos deste total"><div class="eyebrow">${l}</div><div class="val" ${cor?`style="color:${cor};"`:''}>${fmtMoney(v)}</div><div class="sub">${sub}</div></div>`;
     document.getElementById('movRodape').innerHTML =
       kpi('A receber', tRec, `${rec.length} título(s) · em aberto ${fmtMoney(aRec)} · baixado ${fmtMoney(tRec-aRec)}`, '#059669') +
       kpi('A pagar', tDesp, `${desp.length} título(s) · em aberto ${fmtMoney(aDesp)} · baixado ${fmtMoney(tDesp-aDesp)}`, 'var(--debit)') +
       kpi('Total em aberto', aRec-aDesp, `a receber ${fmtMoney(aRec)} − a pagar ${fmtMoney(aDesp)}`, (aRec-aDesp)<0?'var(--debit)':'') +
       kpi('Saldo (receitas − despesas)', tRec-tDesp, `${vis.length} título(s) na lista`, (tRec-tDesp)<0?'var(--debit)':'');
+    // Clique no card: abre a relação dos títulos que compõem aquele total.
+    const grupos = { 'A receber': rec, 'A pagar': desp, 'Total em aberto': vis.filter(i=>aberto(i)>0.004), 'Saldo (receitas − despesas)': vis };
+    document.querySelectorAll('#movRodape [data-movkpi]').forEach(c=>c.addEventListener('click', ()=>{
+      const nome = c.dataset.movkpi, lista = grupos[nome]||[], soAberto = nome==='Total em aberto';
+      const sinal = i=> i._tipo==='receber' ? 1 : -1, misto = nome==='Total em aberto' || nome.startsWith('Saldo');
+      const val = i=> soAberto ? aberto(i) : (i.valor||0);
+      const total = lista.reduce((t,i)=>t + (misto?sinal(i):1)*val(i), 0);
+      const emp = f.empresa==='todas' ? 'Todas as empresas' : ((empresas.find(e=>e.id===f.empresa)||{}).nome||'');
+      openModal(`<h3>${esc(nome)} — ${lista.length} título(s)</h3>
+        <p class="hint" style="margin:0 0 10px;">${esc(emp)} · conforme os filtros da tela${soAberto?' · valor = saldo em aberto':''}</p>
+        <div style="max-height:min(560px, calc(100vh - 260px)); overflow:auto; border:1px solid var(--border); border-radius:10px;">
+        <table style="width:100%;"><thead><tr><th></th><th>Nº</th><th>Empresa</th><th>Nº NF</th><th>Cliente / Fornecedor</th><th>Natureza</th><th>Vencimento</th><th style="text-align:right;">${soAberto?'Saldo':'Valor'}</th><th>Situação</th></tr></thead><tbody>
+        ${lista.length ? lista.map(i=>{ const rc=i._tipo==='receber', falta=finFalta(i), venc=String(i.vencimento||'').slice(0,10);
+          const sit = !falta ? ['Baixado','ok'] : (venc && venc<hoje) ? ['Vencido','bad'] : ['A vencer','warn'];
+          return `<tr><td><span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${rc?'#059669':'#d64545'};"></span></td><td>${i._hon?'H':''}${i.id}</td><td>${esc(i.empresaNome||'')}</td><td>${esc(finNumeroNf(i))}</td><td>${esc(rc?(i.clienteNome||'—'):(i.fornecedor||'—'))}</td><td>${esc(i.naturezaNome||'—')}</td><td style="white-space:nowrap;">${d(i.vencimento)}</td><td style="text-align:right; white-space:nowrap; color:${rc?'#059669':'var(--debit)'};">${fmtMoney(val(i))}</td><td><span class="tag ${sit[1]}">${sit[0]}</span></td></tr>`; }).join('')
+          : `<tr><td colspan="9"><div class="empty-state">Nenhum título.</div></td></tr>`}
+        </tbody></table></div>
+        <div class="row" style="justify-content:space-between; align-items:center; margin-top:12px;"><b style="white-space:nowrap;">Total: ${fmtMoney(total)}</b><button class="btn" onclick="closeModal()">Fechar</button></div>`, '1100px');
+    }));
   }
   function pintarContas(){
     const sel = document.getElementById('movConta'); if(!sel) return;
