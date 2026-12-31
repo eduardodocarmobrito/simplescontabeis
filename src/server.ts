@@ -19262,43 +19262,89 @@ setInterval(() => {
 // ---------- Aba "Buscas" (Configurações): catálogo de TODAS as rotinas automáticas do sistema ----------
 // Fonte única pra tela: o que roda sozinho, de quanto em quanto tempo, pra onde sai e se tem custo.
 // Ao criar/alterar um setInterval, atualize aqui também.
-const ROTINAS_CATALOGO: { chave: string; grupo: string; nome: string; frequencia: string; destino: string; custo?: string; executar?: boolean }[] = [
+const ROTINAS_CATALOGO: { chave: string; intervaloMin?: number; grupo: string; nome: string; frequencia: string; destino: string; custo?: string; executar?: boolean }[] = [
   { chave: "cnd_estadual", grupo: "Certidões (Infosimples)", nome: "CND Estadual (SEFA-PA)", frequencia: "1× por mês (dia configurado, a partir das 08h) — só vencidas/sem certidão", destino: "Infosimples", custo: "~R$ 0,20 por consulta", executar: true },
   { chave: "cnd_federal", grupo: "Certidões (Infosimples)", nome: "CND Federal (Receita/PGFN)", frequencia: "1× por mês (dia configurado, a partir das 08h) — 1 consulta por CNPJ base", destino: "Infosimples", custo: "~R$ 0,30 por consulta", executar: true },
   { chave: "cnd_fgts", grupo: "Certidões (Infosimples)", nome: "CRF — Certidão FGTS (Caixa)", frequencia: "1× por mês (dia configurado, a partir das 08h)", destino: "Infosimples", custo: "pago por consulta", executar: true },
-  { chave: "cnd_municipal", grupo: "Certidões", nome: "CND Municipal (Redenção-PA)", frequencia: "A cada 1 hora — só vencidas; pausa 24 h se todas falharem", destino: "Portal da Prefeitura de Redenção", custo: "gratuito", executar: true },
+  { chave: "cnd_municipal", intervaloMin: 60, grupo: "Certidões", nome: "CND Municipal (Redenção-PA)", frequencia: "A cada 1 hora — só vencidas; pausa 24 h se todas falharem", destino: "Portal da Prefeitura de Redenção", custo: "gratuito", executar: true },
   { chave: "licenca_redencao", grupo: "Certidões", nome: "Alvará / Licença Sanitária (Redenção)", frequencia: "1× por mês, a partir do dia 15", destino: "Portal Empresa Digital (Redenção)", custo: "gratuito" },
   { chave: "efd_sefa", grupo: "Fiscal", nome: "EFD omissa / débitos na SEFA", frequencia: "1× por dia, de madrugada (a partir de 01h)", destino: "Portal SEFA-PA (certificado)", custo: "gratuito" },
-  { chave: "nfe_busca", grupo: "Fiscal", nome: "Busca automática de XML (NF-e/CT-e)", frequencia: "A cada 65 minutos", destino: "SEFAZ (Distribuição DF-e)", custo: "gratuito", executar: true },
-  { chave: "nfe_cancelamento", grupo: "Fiscal", nome: "Eventos de cancelamento de NF-e", frequencia: "A cada 5 minutos", destino: "SEFAZ", custo: "gratuito" },
-  { chave: "extratonfe", grupo: "Fiscal", nome: "Extrato NFE", frequencia: "A cada 15 minutos (varredura completa de hora em hora)", destino: "extratonfe.com.br", executar: true },
+  { chave: "nfe_busca", intervaloMin: 65, grupo: "Fiscal", nome: "Busca automática de XML (NF-e/CT-e)", frequencia: "A cada 65 minutos", destino: "SEFAZ (Distribuição DF-e)", custo: "gratuito", executar: true },
+  { chave: "nfe_cancelamento", intervaloMin: 5, grupo: "Fiscal", nome: "Eventos de cancelamento de NF-e", frequencia: "A cada 5 minutos", destino: "SEFAZ", custo: "gratuito" },
+  { chave: "extratonfe", intervaloMin: 15, grupo: "Fiscal", nome: "Extrato NFE", frequencia: "A cada 15 minutos (varredura completa de hora em hora)", destino: "extratonfe.com.br", executar: true },
   { chave: "nfse_agendamento", grupo: "Fiscal", nome: "Emissão automática de NFS-e", frequencia: "1× por mês, no dia/hora configurado por empresa", destino: "Emissor Nacional NFS-e" },
-  { chave: "reforma_tabelas", grupo: "Reforma Tributária", nome: "Tabelas oficiais IBS/CBS", frequencia: "Verifica a cada 6 h; baixa a cada 15 dias", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
-  { chave: "reforma_regras", grupo: "Reforma Tributária", nome: "Robô de regras da Reforma", frequencia: "A cada 6 horas", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
-  { chave: "reforma_notif", grupo: "Reforma Tributária", nome: "Notificação da auditoria ao cliente", frequencia: "A cada 1 hora", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "reforma_tabelas", intervaloMin: 360, grupo: "Reforma Tributária", nome: "Tabelas oficiais IBS/CBS", frequencia: "Verifica a cada 6 h; baixa a cada 15 dias", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
+  { chave: "reforma_regras", intervaloMin: 360, grupo: "Reforma Tributária", nome: "Robô de regras da Reforma", frequencia: "A cada 6 horas", destino: "API da Calculadora RFB", custo: "gratuito", executar: true },
+  { chave: "reforma_notif", intervaloMin: 60, grupo: "Reforma Tributária", nome: "Notificação da auditoria ao cliente", frequencia: "A cada 1 hora", destino: "E-mail / WhatsApp do cliente" },
   { chave: "integra_busca", grupo: "Integra Contador (Serpro)", nome: "Busca automática (DAS, declarações, SITFIS, caixa postal)", frequencia: "", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
   { chave: "das_nao_pago", grupo: "Integra Contador (Serpro)", nome: "DAS não pago", frequencia: "1× por mês, a partir do dia 23 às 08h", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
   { chave: "dctfweb", grupo: "Integra Contador (Serpro)", nome: "DCTFWeb transmitida (e-CAC)", frequencia: "1× por mês, no dia/hora configurado", destino: "Integra Contador (Serpro)", custo: "pago por chamada" },
-  { chave: "pesquisa_pagamento", grupo: "Integra Contador (Serpro)", nome: "Pesquisa de pagamento (DAS/DARF)", frequencia: "Envio a cada 5 min; coleta a cada 1 min", destino: "WhatsApp do cliente" },
-  { chave: "assinaturas", grupo: "Financeiro", nome: "Captura de assinaturas por e-mail", frequencia: "A cada 1 hora", destino: "E-mail do escritório" },
-  { chave: "asaas_cobrancas", grupo: "Financeiro", nome: "Conferência de cobranças Asaas", frequencia: "A cada 10 minutos", destino: "Asaas" },
-  { chave: "hon_asaas", grupo: "Financeiro", nome: "Honorários — conferência / extrato / negativações", frequencia: "15 min / 30 min / 1 hora", destino: "Asaas" },
-  { chave: "hon_envios", grupo: "Financeiro", nome: "Envio de boletos de honorários", frequencia: "A cada 10 minutos (geração automática 1× por competência)", destino: "E-mail / WhatsApp do cliente" },
-  { chave: "asaas_pagamentos", grupo: "Financeiro", nome: "Pagamentos Asaas (status e recorrentes)", frequencia: "Status a cada 10 min; recorrentes a cada 1 hora", destino: "Asaas" },
-  { chave: "email_extratos", grupo: "Financeiro", nome: "Importação de extratos por e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
-  { chave: "regularize", grupo: "Financeiro", nome: "Avisos do Regularize (PGFN) no e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
-  { chave: "reajuste_ipca", grupo: "Financeiro", nome: "Reajuste de módulos pelo IPCA", frequencia: "Verifica a cada 6 horas", destino: "IBGE (IPCA)" },
-  { chave: "onedrive_xml", grupo: "Exportação / Importação", nome: "Exportar XML para OneDrive / Google Drive", frequencia: "A cada 5 minutos", destino: "OneDrive / Google Drive" },
-  { chave: "dominio_relatorios", grupo: "Exportação / Importação", nome: "Relatórios do Domínio (OneDrive / Drive)", frequencia: "OneDrive a cada 5 min; Drive a cada 10 s", destino: "OneDrive / Google Drive" },
-  { chave: "central_envio", grupo: "Exportação / Importação", nome: "Central de Envio — leitura da pasta e envios agendados", frequencia: "A cada 10 segundos", destino: "Google Drive / e-mail / WhatsApp" },
+  { chave: "pesquisa_pagamento", intervaloMin: 5, grupo: "Integra Contador (Serpro)", nome: "Pesquisa de pagamento (DAS/DARF)", frequencia: "Envio a cada 5 min; coleta a cada 1 min", destino: "WhatsApp do cliente" },
+  { chave: "assinaturas", intervaloMin: 60, grupo: "Financeiro", nome: "Captura de assinaturas por e-mail", frequencia: "A cada 1 hora", destino: "E-mail do escritório" },
+  { chave: "asaas_cobrancas", intervaloMin: 10, grupo: "Financeiro", nome: "Conferência de cobranças Asaas", frequencia: "A cada 10 minutos", destino: "Asaas" },
+  { chave: "hon_asaas", intervaloMin: 15, grupo: "Financeiro", nome: "Honorários — conferência / extrato / negativações", frequencia: "15 min / 30 min / 1 hora", destino: "Asaas" },
+  { chave: "hon_envios", intervaloMin: 10, grupo: "Financeiro", nome: "Envio de boletos de honorários", frequencia: "A cada 10 minutos (geração automática 1× por competência)", destino: "E-mail / WhatsApp do cliente" },
+  { chave: "asaas_pagamentos", intervaloMin: 10, grupo: "Financeiro", nome: "Pagamentos Asaas (status e recorrentes)", frequencia: "Status a cada 10 min; recorrentes a cada 1 hora", destino: "Asaas" },
+  { chave: "email_extratos", intervaloMin: 15, grupo: "Financeiro", nome: "Importação de extratos por e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
+  { chave: "regularize", intervaloMin: 15, grupo: "Financeiro", nome: "Avisos do Regularize (PGFN) no e-mail", frequencia: "A cada 15 minutos", destino: "E-mail do escritório" },
+  { chave: "reajuste_ipca", intervaloMin: 360, grupo: "Financeiro", nome: "Reajuste de módulos pelo IPCA", frequencia: "Verifica a cada 6 horas", destino: "IBGE (IPCA)" },
+  { chave: "onedrive_xml", intervaloMin: 5, grupo: "Exportação / Importação", nome: "Exportar XML para OneDrive / Google Drive", frequencia: "A cada 5 minutos", destino: "OneDrive / Google Drive" },
+  { chave: "dominio_relatorios", intervaloMin: 5, grupo: "Exportação / Importação", nome: "Relatórios do Domínio (OneDrive / Drive)", frequencia: "OneDrive a cada 5 min; Drive a cada 10 s", destino: "OneDrive / Google Drive" },
+  { chave: "central_envio", intervaloMin: 1, grupo: "Exportação / Importação", nome: "Central de Envio — leitura da pasta e envios agendados", frequencia: "A cada 10 segundos", destino: "Google Drive / e-mail / WhatsApp" },
   { chave: "entradas_saidas", grupo: "Relatórios ao cliente", nome: "Envio mensal de Entradas/Saídas", frequencia: "1× por mês, no dia/hora configurado", destino: "E-mail / WhatsApp do cliente" },
   { chave: "ferias", grupo: "Relatórios ao cliente", nome: "Programação de Férias (envio)", frequencia: "1× por mês, no dia/hora configurado", destino: "E-mail / WhatsApp do cliente" },
-  { chave: "paralegal", grupo: "Relatórios ao cliente", nome: "Para-Legal (prazos e avisos)", frequencia: "A cada 30 minutos", destino: "E-mail / WhatsApp" },
-  { chave: "atendimento", grupo: "Atendimento (deskcomm)", nome: "Lembretes, mensagens agendadas, pesquisas, fila", frequencia: "De 1 a 5 minutos", destino: "WhatsApp (deskcomm)" },
-  { chave: "deskcomm_sync", grupo: "Atendimento (deskcomm)", nome: "Sincronização de empresas / notas de situação", frequencia: "1 min (novos) / 6 h (completa) / 20 min (notas)", destino: "deskcomm" },
-  { chave: "segmento", grupo: "Cadastro", nome: "Segmento / Nicho pelo CNAE", frequencia: "A cada 6 horas — só empresas sem segmento", destino: "BrasilAPI (Receita)", custo: "gratuito", executar: true },
+  { chave: "paralegal", intervaloMin: 30, grupo: "Relatórios ao cliente", nome: "Para-Legal (prazos e avisos)", frequencia: "A cada 30 minutos", destino: "E-mail / WhatsApp" },
+  { chave: "atendimento", intervaloMin: 1, grupo: "Atendimento (deskcomm)", nome: "Lembretes, mensagens agendadas, pesquisas, fila", frequencia: "De 1 a 5 minutos", destino: "WhatsApp (deskcomm)" },
+  { chave: "deskcomm_sync", intervaloMin: 1, grupo: "Atendimento (deskcomm)", nome: "Sincronização de empresas / notas de situação", frequencia: "1 min (novos) / 6 h (completa) / 20 min (notas)", destino: "deskcomm" },
+  { chave: "segmento", intervaloMin: 360, grupo: "Cadastro", nome: "Segmento / Nicho pelo CNAE", frequencia: "A cada 6 horas — só empresas sem segmento", destino: "BrasilAPI (Receita)", custo: "gratuito", executar: true },
   { chave: "envio_rollover", grupo: "Cadastro", nome: "Virada de ano do Envio de Documentos", frequencia: "1× por ano, 1º de janeiro após 03h10", destino: "interno" },
 ];
+// Próxima execução de cada rotina. setInterval conta a partir da subida do processo (ROTINAS_INICIO_MS);
+// as de agenda (dia/hora) são calculadas pela mesma regra do agendador. Devolve ISO ou texto.
+const ROTINAS_INICIO_MS = Date.now();
+function brtParaIso(ano: number, mes: number, dia: number, hora: number, minuto = 0): string { return new Date(Date.UTC(ano, mes - 1, dia, hora + 3, minuto)).toISOString(); }
+function proximoMensal(diaMes: number, hora: number, jaRodouMes: string | null, minuto = 0): string {
+  const a = agoraBrasilia(), mes = `${a.ano}-${String(a.mes).padStart(2, "0")}`;
+  if (jaRodouMes !== mes) {
+    if (a.dia > diaMes || (a.dia === diaMes && a.hora >= hora)) return new Date(Date.now() + 30 * 60_000).toISOString(); // devido: próximo tick
+    return brtParaIso(a.ano, a.mes, diaMes, hora, minuto);
+  }
+  const pm = a.mes === 12 ? { ano: a.ano + 1, mes: 1 } : { ano: a.ano, mes: a.mes + 1 };
+  return brtParaIso(pm.ano, pm.mes, diaMes, hora, minuto);
+}
+function rotinaProxima(r: any, esc: number): string | null {
+  const a = agoraBrasilia();
+  if (r.chave.startsWith("cnd_") && r.chave !== "cnd_municipal") {
+    const c = sqlite.prepare(`SELECT ativo, token_cifrado, dia_mes, mes_ultima_auto FROM infosimples_config WHERE escritorio_id = ?`).get(esc) as any;
+    if (!c?.ativo || !c?.token_cifrado) return "desligada";
+    return proximoMensal(Math.min(28, c.dia_mes || 1), 8, c.mes_ultima_auto);
+  }
+  if (r.chave === "integra_busca") {
+    const c = sqlite.prepare(`SELECT busca_mensal_dia, busca_mensal_mes FROM integracontador_config WHERE escritorio_id = 1`).get() as any;
+    if (!c) return "desligada";
+    const ag = getAgendaBusca(1), horas = [...ag.horas].sort();
+    if (!horas.length || !ag.dias.length) return "sem agenda";
+    const [hh, mm] = horas[0].split(":").map(Number);
+    if (c.busca_mensal_dia) return proximoMensal(c.busca_mensal_dia, hh, c.busca_mensal_mes, mm);
+    for (let k = 0; k < 8; k++) {
+      const d = new Date(Date.UTC(a.ano, a.mes - 1, a.dia + k));
+      if (!ag.dias.includes(d.getUTCDay())) continue;
+      for (const h of horas) {
+        const [h1, m1] = h.split(":").map(Number);
+        const iso = brtParaIso(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), h1, m1);
+        if (new Date(iso).getTime() > Date.now() && !sqlite.prepare(`SELECT 1 FROM integracontador_busca_slots WHERE slot = ?`).get(`${d.toISOString().slice(0, 10)} ${h}`)) return iso;
+      }
+    }
+    return null;
+  }
+  const mesAtual = `${a.ano}-${String(a.mes).padStart(2, "0")}`;
+  if (r.chave === "das_nao_pago") return proximoMensal(DAS_ROTINA_DIA, 8, sqlite.prepare(`SELECT 1 FROM integracontador_das_rotina WHERE mes = ?`).get(mesAtual) ? mesAtual : null);
+  if (r.chave === "licenca_redencao") return proximoMensal(LICENCA_REDENCAO_ROTINA_DIA, 0, (sqlite.prepare(`SELECT mes FROM licenca_redencao_rotina WHERE escritorio_id = ?`).get(esc) as any)?.mes || null);
+  if (r.chave === "efd_sefa") { const amanha = new Date(Date.UTC(a.ano, a.mes - 1, a.dia + (a.hora >= EFD_SEFA_HORA_INICIO ? 1 : 0))); return brtParaIso(amanha.getUTCFullYear(), amanha.getUTCMonth() + 1, amanha.getUTCDate(), EFD_SEFA_HORA_INICIO); }
+  if (r.chave === "envio_rollover") return brtParaIso(a.ano + 1, 1, 1, 3, 10);
+  if (r.intervaloMin) { const iv = r.intervaloMin * 60_000; return new Date(ROTINAS_INICIO_MS + Math.ceil((Date.now() - ROTINAS_INICIO_MS + 1) / iv) * iv).toISOString(); }
+  return "conforme a configuração da própria tela";
+}
 app.get("/api/rotinas", blockCliente, requireAdmin, (req, res) => {
   const user = (req as any).user;
   const ult = new Map((sqlite.prepare(`SELECT chave, ultima_em, resultado FROM rotinas_execucao WHERE escritorio_id IN (0, ?)`).all(user.escritorioId) as any[]).map((r) => [r.chave, r]));
@@ -19306,7 +19352,7 @@ app.get("/api/rotinas", blockCliente, requireAdmin, (req, res) => {
   res.json({
     infosimples: { ativo: !!info?.ativo, temToken: !!info?.token_cifrado, diaMes: info?.dia_mes || 1, mesUltimaAuto: info?.mes_ultima_auto || null, ultimaExecucao: info?.ultima_execucao_em || null },
     integraBusca: (() => { const c = sqlite.prepare(`SELECT busca_mensal_dia, busca_mensal_mes, sitfis_frequencia_dias FROM integracontador_config WHERE escritorio_id = 1`).get() as any; const ag = getAgendaBusca(1); return { diaMes: c?.busca_mensal_dia || null, mesUltima: c?.busca_mensal_mes || null, horas: ag.horas, dias: ag.dias, sitfisDias: c?.sitfis_frequencia_dias || 15 }; })(),
-    itens: ROTINAS_CATALOGO.map((r) => ({ ...r, ...(r.chave === "integra_busca" ? { frequencia: integraBuscaFrequenciaTexto() } : {}), ultimaEm: (ult.get(r.chave) as any)?.ultima_em || null, resultado: (ult.get(r.chave) as any)?.resultado || null, rodando: rotinaRodando.has(`${r.chave}:${user.escritorioId}`) })),
+    itens: ROTINAS_CATALOGO.map((r) => ({ ...r, ...(r.chave === "integra_busca" ? { frequencia: integraBuscaFrequenciaTexto() } : {}), ultimaEm: (ult.get(r.chave) as any)?.ultima_em || null, resultado: (ult.get(r.chave) as any)?.resultado || null, rodando: rotinaRodando.has(`${r.chave}:${user.escritorioId}`), proxima: (() => { try { return rotinaProxima(r, user.escritorioId); } catch { return null; } })() })),
   });
 });
 function integraBuscaFrequenciaTexto(): string {
