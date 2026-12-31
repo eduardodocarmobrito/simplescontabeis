@@ -21341,8 +21341,9 @@ async function renderHonorariosRobo(){
   const [cfg, { items: empresas }] = await Promise.all([ api('/financeiro/honorarios-robo/config'), api('/financeiro/honorarios-robo/empresas') ]);
   const selecionados = empresas.filter(e=>e.participa).map(e=>e.id);
   box.innerHTML = `
-    <div class="card" style="max-width:820px; margin-bottom:16px;" id="honAsaasCard"><div class="empty-state">Carregando…</div></div>
-    <div class="card" style="max-width:820px;">
+    <div style="display:grid; grid-template-columns:minmax(0,820px) minmax(320px,1fr); gap:16px; align-items:stretch;" class="hrGrade">
+    <div class="card" style="margin-bottom:0;" id="honAsaasCard"><div class="empty-state">Carregando…</div></div>
+    <div class="card" id="hrCard" style="display:flex; flex-direction:column; margin-bottom:0;">
       <h3 style="margin-top:0;">Cobrança automática de honorários pelo WhatsApp</h3>
       <p class="subtitle" style="margin-bottom:12px;">Quando um cliente marcado abaixo manda mensagem com honorários em atraso, o robô responde
         sozinho, antes de tudo, com o aviso de cobrança e o boleto em atraso (o gerado no Asaas ou o anexado à mão) — uma vez por dia. A conversa <b>não é travada</b>:
@@ -21355,7 +21356,13 @@ async function renderHonorariosRobo(){
         ${podeEditar?`<div class="row" style="margin-top:10px;"><button class="btn primary" id="btnHrSalvarEmpresas">Salvar empresas marcadas</button></div>`:''}
       </div>
     </div>
+    </div>
+    <style>@media (max-width:1100px){ .hrGrade{ grid-template-columns:1fr !important; } }</style>
   `;
+  // Quadro das empresas na lateral, esticado até o fim do card da esquerda: a lista rola por dentro.
+  { const sec = document.querySelector('#hrCard > div:last-of-type'); const lista = document.querySelector('.hrEmpLinha')?.parentElement;
+    if(sec){ sec.style.cssText += 'display:flex; flex-direction:column; flex:1 1 auto; min-height:0;'; }
+    if(lista){ lista.style.maxHeight = 'none'; lista.style.flex = '1 1 0'; lista.style.minHeight = '300px'; } }
   setupChecklistFiltro('hrEmp');
   honAsaasCardRender();
   if(podeEditar){
