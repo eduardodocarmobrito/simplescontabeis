@@ -31683,16 +31683,18 @@ const ASSINATURAS_CATALOGO: { chave: string; nome: string; fornecedor: string; f
     detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL,
   },
   {
-    chave: "asaas", nome: "Asaas", fornecedor: "Asaas", tipo: "consumo", link: "https://www.asaas.com",
-    finalidade: "Cobranças por boleto, Pix e cartão (tarifa por cobrança recebida)",
-    detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL && !!process.env.ASAAS_API_KEY,
-  },
-  {
     chave: "autentique", nome: "Autentique", fornecedor: "Autentique", tipo: "mensal", link: "https://www.autentique.com.br",
     finalidade: "Assinatura eletrônica de contratos e propostas",
     detecta: (id) => id === ASSINATURAS_ESCRITORIO_PRINCIPAL && !!process.env.AUTENTIQUE_API_TOKEN,
   },
 ];
+// Asaas saiu das Assinaturas (pedido do usuário 2026-12-30): é conta de cobrança, não serviço que o escritório paga
+// pra operar. Remove a linha semeada (e os meses dela) uma vez.
+for (const a of sqlite.prepare(`SELECT id FROM financeiro_assinaturas WHERE integracao = 'asaas'`).all() as any[]) {
+  for (const m of sqlite.prepare(`SELECT boleto_path FROM financeiro_assinaturas_meses WHERE assinatura_id = ?`).all(a.id) as any[]) { if (m.boleto_path) { try { fs.unlinkSync(m.boleto_path); } catch {} } }
+  sqlite.prepare(`DELETE FROM financeiro_assinaturas_meses WHERE assinatura_id = ?`).run(a.id);
+  sqlite.prepare(`DELETE FROM financeiro_assinaturas WHERE id = ?`).run(a.id);
+}
 function assinaturasSemear(escritorioId: number): void {
   if (sqlite.prepare(`SELECT 1 FROM financeiro_assinaturas_seed WHERE escritorio_id = ?`).get(escritorioId)) return;
   for (const c of ASSINATURAS_CATALOGO) {
