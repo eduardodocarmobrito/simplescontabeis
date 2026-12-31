@@ -27411,6 +27411,42 @@ app.post("/api/financeiro/minha-empresa/ofx/:id/ignorar", requireCliente, requir
 });
 // Vínculo opcional com um documento (NF-e/NFC-e recebida) — só referência pra conferência, não muda
 // nada no título nem no status da conciliação (dá pra vincular mesmo numa transação já conciliada).
+// Vincular documento fiscal a uma transação do extrato também DÁ BAIXA no título daquele documento (achado 2026-12-31:
+// o pagamento da SIEG ficou vinculado à nota, mas o título da nota seguia "Pendente" em A Pagar, porque a conciliação
+// tinha criado um título avulso "do extrato" e o vínculo só gravava o id do documento). Regras:
+// - só age se o documento tem título em aberto (A Pagar p/ saída de dinheiro, A Receber p/ entrada) de MESMO valor;
+// - o título do documento vira pago/recebido na data e conta da transação, e a transação passa a apontar pra ele;
+// - o título avulso criado pela conciliação (origem 'ofx') é apagado, pra não contar o mesmo pagamento duas vezes;
+// - se a transação apontava pro título de OUTRA nota (troca de documento), aquele título volta a ficar em aberto.
+function finOfxBaixarTituloDoDocumento(ofxId: number): { tituloBaixado: boolean; aviso?: string } {
+  const o = sqlite.prepare(`SELECT * FROM financeiro_ofx_transacoes WHERE id = ?`).get(ofxId) as any;
+  if (!o || !o.documento_vinculado_id) return { tituloBaixado: false };
+  const tab = Number(o.valor) < 0 ? "financeiro_pagar" : "financeiro_receber", colData = tab === "financeiro_pagar" ? "data_pagamento" : "data_recebimento";
+  const tit = sqlite.prepare(`SELECT * FROM ${tab} WHERE empresa_id = ? AND nfe_documento_id = ? AND status <> 'cancelado' ORDER BY (status IN ('pendente','atrasado')) DESC, id LIMIT 1`).get(o.empresa_id, o.documento_vinculado_id) as any;
+  if (!tit) return { tituloBaixado: false };
+  if (o.vinculo_tabela === tab && o.vinculo_id === tit.id) return { tituloBaixado: false };
+  if (!["pendente", "atrasado"].includes(tit.status)) return { tituloBaixado: false, aviso: "O título desta nota já estava baixado por outro pagamento." };
+  if (Math.abs(Math.abs(Number(o.valor)) - Number(tit.valor)) > 0.01) return { tituloBaixado: false, aviso: `O valor do pagamento (${Math.abs(Number(o.valor)).toFixed(2)}) é diferente do título da nota (${Number(tit.valor).toFixed(2)}) — dê a baixa manual em ${tab === "financeiro_pagar" ? "A Pagar" : "A Receber"}.` };
+  const antigo = o.vinculo_tabela === tab && o.vinculo_id ? (sqlite.prepare(`SELECT * FROM ${tab} WHERE id = ?`).get(o.vinculo_id) as any) : null;
+  sqlite.prepare(`UPDATE ${tab} SET status = ?, ${colData} = ?, conta_id = COALESCE(?, conta_id), natureza_id = COALESCE(natureza_id, ?), forma_pagamento_id = COALESCE(forma_pagamento_id, ?) WHERE id = ?`)
+    .run("pago", o.data, o.conta_id, antigo?.natureza_id ?? null, antigo?.forma_pagamento_id ?? null, tit.id);
+  sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET vinculo_tabela = ?, vinculo_id = ?, status = 'conciliado' WHERE id = ?`).run(tab, tit.id, o.id);
+  if (antigo && antigo.id !== tit.id) {
+    const outros = (sqlite.prepare(`SELECT COUNT(*) n FROM financeiro_ofx_transacoes WHERE vinculo_tabela = ? AND vinculo_id = ?`).get(tab, antigo.id) as any).n;
+    if (!outros) {
+      if (antigo.origem === "ofx" && !antigo.nfe_documento_id) sqlite.prepare(`DELETE FROM ${tab} WHERE id = ?`).run(antigo.id);
+      else if (antigo.nfe_documento_id) sqlite.prepare(`UPDATE ${tab} SET status = 'pendente', ${colData} = NULL WHERE id = ?`).run(antigo.id);
+    }
+  }
+  return { tituloBaixado: true };
+}
+setTimeout(() => {
+  try {
+    const pend = sqlite.prepare(`SELECT o.id FROM financeiro_ofx_transacoes o WHERE o.documento_vinculado_id IS NOT NULL AND o.status = 'conciliado'`).all() as any[];
+    let n = 0; for (const x of pend) if (finOfxBaixarTituloDoDocumento(x.id).tituloBaixado) n++;
+    if (n) console.log(`[financeiro-ofx] ${n} título(s) de nota baixado(s) por vínculo de documento já existente`);
+  } catch (e: any) { console.error("[financeiro-ofx] baixa por vínculo:", e.message); }
+}, 60_000);
 app.put("/api/financeiro/minha-empresa/ofx/:id/vincular-documento", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
   const ofxRow = sqlite.prepare(`SELECT id FROM financeiro_ofx_transacoes WHERE id = ? AND empresa_id = ?`).get(Number(req.params.id), user.empresaId) as any;
@@ -27421,7 +27457,7 @@ app.put("/api/financeiro/minha-empresa/ofx/:id/vincular-documento", requireClien
     if (!doc) return res.status(404).json({ error: "Documento não encontrado." });
   }
   sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET documento_vinculado_id = ? WHERE id = ?`).run(documentoId, ofxRow.id);
-  res.json({ ok: true });
+  res.json({ ok: true, ...finOfxBaixarTituloDoDocumento(ofxRow.id) });
 });
 app.put("/api/financeiro/minha-empresa/ofx/:id/vincular-cadastro", requireCliente, requireModuloAtivo('financeiro'), (req, res) => {
   const user = (req as any).user;
@@ -27550,7 +27586,7 @@ app.put("/api/financeiro/empresas/:empresaId/ofx/:id/vincular-documento", blockC
     if (!doc) return res.status(404).json({ error: "Documento não encontrado." });
   }
   sqlite.prepare(`UPDATE financeiro_ofx_transacoes SET documento_vinculado_id = ? WHERE id = ?`).run(documentoId, ofxRow.id);
-  res.json({ ok: true });
+  res.json({ ok: true, ...finOfxBaixarTituloDoDocumento(ofxRow.id) });
 });
 app.put("/api/financeiro/empresas/:empresaId/ofx/:id/vincular-cadastro", blockCliente, requirePermissao("financeiro", "editar"), (req, res) => {
   const user = (req as any).user;

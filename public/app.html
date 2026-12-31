@@ -17875,9 +17875,9 @@ async function finOfxVincularDocumentoModal(ofxId, onDone, basePath){
   document.getElementById('ofxVincSalvar').addEventListener('click', async ()=>{
     const v = documentoEscolhido;
     try{
-      await api(basePath+'/ofx/'+ofxId+'/vincular-documento', { method:'PUT', body:{ documentoId: v?Number(v):null } });
+      const rv = await api(basePath+'/ofx/'+ofxId+'/vincular-documento', { method:'PUT', body:{ documentoId: v?Number(v):null } });
       closeModal();
-      toast('Documento vinculado.','ok');
+      toast(rv.tituloBaixado ? 'Documento vinculado e título da nota baixado.' : rv.aviso ? 'Documento vinculado. Atenção: '+rv.aviso : 'Documento vinculado.', rv.aviso?'err':'ok');
       onDone();
     }catch(e){ toast(e.message,'err'); }
   });
